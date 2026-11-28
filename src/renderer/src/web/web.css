@@ -206,6 +206,16 @@ button.web-connection {
   letter-spacing: .15em;
 }
 
+.web-page > .filter-chips {
+  width: fit-content;
+  max-width: 100%;
+  margin-bottom: 10px;
+}
+
+.web-page > .filter-chips button {
+  min-height: 36px;
+}
+
 .web-search {
   display: flex;
   align-items: center;
@@ -316,6 +326,10 @@ button.web-connection {
   background: transparent;
 }
 
+.web-track-play:has(.track-flag) {
+  grid-template-columns: 28px minmax(0, 1fr) auto auto;
+}
+
 .web-track-symbol {
   color: var(--faint);
   font-size: 11px;
@@ -342,7 +356,13 @@ button.web-connection {
 
 .web-track-copy strong { font-size: 13px; font-weight: 600; }
 .web-track-copy > span { color: var(--muted); font-size: 11px; }
-.web-track-play time { color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.web-track-play time {
+  justify-self: end;
+  color: var(--muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 
 .web-track-detail {
   min-width: 50px;
@@ -602,6 +622,16 @@ button.web-connection {
 
 @media (min-width: 560px) {
   .web-page { padding: 26px 24px 36px; }
+  .web-page:has(> .filter-chips) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(220px, 320px);
+    column-gap: 12px;
+  }
+  .web-page:has(> .filter-chips) > :not(.filter-chips):not(.web-search) { grid-column: 1 / -1; }
+  .web-page:has(> .filter-chips) > .web-page-heading { margin-bottom: 14px; }
+  .web-page > .filter-chips,
+  .web-page:has(> .filter-chips) > .web-search { margin-bottom: 14px; }
+  .web-page:has(> .filter-chips) > .web-search { max-width: none; }
   .web-playlist-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .web-list-status > span:last-child { display: inline; }
   .web-detail-heading { flex-wrap: nowrap; align-items: center; }
@@ -681,6 +711,7 @@ button.web-connection {
   .web-heading-actions { gap: 5px; }
   .web-shell > .player-bar .transport-buttons { gap: 9px; }
   .web-track-play { grid-template-columns: 23px minmax(0, 1fr) auto; gap: 6px; padding-left: 7px; }
+  .web-track-play:has(.track-flag) { grid-template-columns: 23px minmax(0, 1fr) auto auto; }
   .web-track-detail { min-width: 44px; padding: 0 5px; }
   .web-main .ai-center-tabs > button { padding: 0 6px; font-size: 11px; }
 }

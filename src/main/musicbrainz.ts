@@ -1,34 +1,8 @@
-import { execFile } from 'child_process'
-import { existsSync } from 'fs'
 import { get as httpsGet } from 'https'
-import type { TrackDetail } from '../shared/ipc'
-import { validateLocalTrackFile } from './local-track-file'
+import type { MusicBrainzCandidate, TrackIdentificationResult } from '../shared/ipc'
 
 // MusicBrainz 单曲候选识别核心（只查询、只返回候选，不写库；候选须由用户在 UI 确认后再入库）。
 // 直连 musicbrainz.org：本机代理对 MB 返回 503，必须走 node:https 直连（https 模块不读代理环境变量）。
-
-export interface MusicBrainzCandidate {
-  id: string
-  title: string
-  artist: string | null
-  /** artist-credit 里的 MusicBrainz 艺术家 id（有时缺失）。 */
-  artistId: string | null
-  durationSec: number | null
-  firstReleaseDate: string | null
-  score: number
-  album: string | null
-  /** 专辑（release）的 MB id，用于取封面与跳转链接。 */
-  releaseId: string | null
-  /** Cover Art Archive 的正面图地址；由 releaseId 推出，可能没有封面。 */
-  coverUrl: string | null
-}
-
-export interface MusicBrainzLookupResult {
-  /** 本地文件时长（秒，取整）；ffprobe 不可用/探测失败时为 null，标题查询照常继续。 */
-  localDurationSec: number | null
-  /** 各查询合并去重后的最多 10 个候选（score 为 MB 原始分），供用户人工确认。 */
-  candidates: MusicBrainzCandidate[]
-}
 
 // MB 要求匿名请求带「应用名/版本 (联系方式)」UA；改版本时同步更新。
 const USER_AGENT = 'corner/0.0.27 (macos-player; https://github.com/lenohard/macos-player)'
@@ -38,7 +12,6 @@ const REQUEST_TIMEOUT_MS = 15_000
 const REQUEST_DEADLINE_MS = 20_000
 // 响应体上限（搜索结果 JSON 正常远小于此）
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024
-const FFPROBE_TIMEOUT_MS = 8_000
 // 匿名接口限速 ≤1 req/s，全局串行排队并保证间隔
 const MIN_REQUEST_INTERVAL_MS = 1_100
 // 排队等待上限：并发查找多时不让单个请求无限排队（HTTP 本身另有超时）
@@ -49,7 +22,6 @@ const BUSY_RETRY_DELAY_MS = 1_500
 const SEARCH_LIMIT = 25
 const MAX_CANDIDATES = 10
 const MAX_QUERIES_PER_LOOKUP = 3
-const FFPROBE_PATHS = ['/opt/homebrew/bin/ffprobe', '/usr/local/bin/ffprobe']
 
 /**
  * 查询单曲的 MusicBrainz 候选。完整标题优先查询；标题含「歌名 - 歌手」等分隔符时
@@ -58,14 +30,12 @@ const FFPROBE_PATHS = ['/opt/homebrew/bin/ffprobe', '/usr/local/bin/ffprobe']
  * 错误以带中文说明的 Error 抛出；ffprobe 失败不算错误。
  */
 export async function lookupMusicBrainz(
-  path: string,
   title: string,
-  artist: string | null
-): Promise<MusicBrainzLookupResult> {
+  artist: string | null,
+  localDurationSec: number | null
+): Promise<TrackIdentificationResult> {
   const trimmed = title.trim()
   if (!trimmed) throw new Error('MusicBrainz 查询失败：标题为空，无法构造查询。')
-
-  const localDurationSec = await probeLocalDurationSec(path)
 
   const merged = new Map<string, MusicBrainzCandidate>()
   let lastError: unknown = null
@@ -84,36 +54,6 @@ export async function lookupMusicBrainz(
   }
   if (lastError && merged.size === 0) throw lastError
   return { localDurationSec, candidates: rankCandidates([...merged.values()], localDurationSec) }
-}
-
-export async function lookupDesktopTrack(track: Pick<TrackDetail, 'path' | 'sourceId' | 'title' | 'artist'>): Promise<MusicBrainzLookupResult> {
-  // Duration is only a ranking hint. Do not download cloud audio or make
-  // desktop imports depend on the Web service's dedicated music root.
-  const file = track.sourceId === 'local' ? await validateLocalTrackFile(track.path).catch(() => null) : null
-  return lookupMusicBrainz(file?.path ?? '', track.title, track.artist)
-}
-
-// ---------- 本地时长探测（ffprobe，execFile 不走 shell，限时） ----------
-
-async function probeLocalDurationSec(path: string): Promise<number | null> {
-  if (!path) return null
-  const bin = FFPROBE_PATHS.find(existsSync) ?? 'ffprobe'
-  return probeWith(bin, path)
-}
-
-function probeWith(bin: string, path: string): Promise<number | null> {
-  return new Promise(resolve => {
-    execFile(
-      bin,
-      ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', path],
-      { timeout: FFPROBE_TIMEOUT_MS },
-      (error, stdout) => {
-        if (error) return resolve(null)
-        const sec = Number.parseFloat(String(stdout).trim())
-        resolve(Number.isFinite(sec) && sec > 0 ? Math.round(sec) : null)
-      }
-    )
-  })
 }
 
 // ---------- 查询构造（Lucene 清洗/转义，支持中文与文件名式标题） ----------
@@ -294,14 +234,31 @@ function sleep(ms: number): Promise<void> {
 /** 503（服务繁忙）时有限重试；其余错误直接抛出。 */
 async function searchRecordings(query: string): Promise<MusicBrainzCandidate[]> {
   const url = `${SEARCH_URL}?query=${encodeURIComponent(query)}&fmt=json&limit=${SEARCH_LIMIT}`
+  return parseRecordings(await requestMusicBrainz(url, BUSY_RETRIES))
+}
+
+async function requestMusicBrainz(url: string, retries: number): Promise<unknown> {
   for (let attempt = 0; ; attempt++) {
     try {
-      return parseRecordings(await scheduleRequest(() => httpsGetJson(url)))
+      return await scheduleRequest(() => httpsGetJson(url))
     } catch (error) {
-      if (attempt >= BUSY_RETRIES || (error as MbHttpError)?.mbStatus !== 503) throw error
+      if (attempt >= retries || (error as MbHttpError)?.mbStatus !== 503) throw error
       await sleep(BUSY_RETRY_DELAY_MS)
     }
   }
+}
+
+/** Resolve AcoustID recording IDs using the same MusicBrainz queue and parser. */
+export async function lookupMatchingRecordings(matches: ReadonlyArray<{ id: string; score: number }>): Promise<MusicBrainzCandidate[]> {
+  const results = await Promise.allSettled(matches.map(async hit => {
+    const response = await requestMusicBrainz(`${SEARCH_URL}${hit.id}?fmt=json&inc=artists+releases`, 1)
+    return parseRecordings({ recordings: [{ ...asRecord(response), score: hit.score }] })
+  }))
+  const candidates: MusicBrainzCandidate[] = []
+  for (const result of results) if (result.status === 'fulfilled') candidates.push(...result.value)
+  const failure = results.find(result => result.status === 'rejected')
+  if (!candidates.length && failure) throw failure.reason
+  return candidates
 }
 
 // ---------- 响应解析与排序 ----------

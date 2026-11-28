@@ -33,6 +33,7 @@ import {
   type TrackContextMenuRequest,
   type TrackDetail,
   type TrackIdentification,
+  type TrackIdentificationMethod,
   type TracksPage,
   type UpdateSnapshot,
   type WebDAVConfig,
@@ -148,8 +149,8 @@ const api: IPCApi = {
   },
   trackDownload: (trackId: string, dest?: string): Promise<TrackDownloadResult> =>
     ipcRenderer.invoke(IPC_CHANNELS.trackDownload, trackId, dest),
-  musicBrainzLookup: (trackId: string): Promise<MusicBrainzLookupResult> =>
-    ipcRenderer.invoke(IPC_CHANNELS.musicBrainzLookup, trackId),
+  musicBrainzLookup: (trackId: string, method: TrackIdentificationMethod = 'auto'): Promise<MusicBrainzLookupResult> =>
+    ipcRenderer.invoke(IPC_CHANNELS.musicBrainzLookup, trackId, method),
   trackApplyIdentification: (trackId: string, identification: TrackIdentification): Promise<TrackDetail> =>
     ipcRenderer.invoke(IPC_CHANNELS.trackApplyIdentification, trackId, identification),
   aiGetConfig: (): Promise<AiConfig> => ipcRenderer.invoke(IPC_CHANNELS.aiGetConfig),

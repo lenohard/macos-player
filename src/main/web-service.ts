@@ -5,7 +5,7 @@ import { AiService } from './ai'
 import { startCliServer } from './cli-server'
 import { openLibraryDatabase } from './library-db'
 import { LibraryService } from './library'
-import { scanLocalLibrary } from './local-library-scan'
+import { scanLocalLibrary, type LocalLibraryScanResult } from './local-library-scan'
 import { SongInfoService } from './song-info'
 
 app.setName('Corner Web')
@@ -25,24 +25,37 @@ if (!app.requestSingleInstanceLock()) {
   void app.whenReady().then(() => {
     const library = new LibraryService(openLibraryDatabase())
     const ai = new AiService()
+
+    let scanInFlight: Promise<LocalLibraryScanResult> | null = null
+    // 定时器与手动请求共用同一条扫描链路：进行中时手动请求直接复用当前 Promise。
+    const runScan = (): Promise<LocalLibraryScanResult> => {
+      if (scanInFlight) return scanInFlight
+      scanInFlight = scanLocalLibrary(library, process.env.CORNER_MUSIC_DIR || '/Volumes/Mote/music')
+        .then(result => {
+          console.log(`[Local library] indexed ${result.tracksUpserted} files; ${result.issues.length} issues`)
+          for (const issue of result.issues) {
+            console.error(`[Local library] issue (${issue.operation}) ${issue.path}: ${issue.message}`)
+          }
+          return result
+        })
+        .finally(() => { scanInFlight = null })
+      return scanInFlight
+    }
+    const logScanFailure = (error: unknown): void => {
+      console.error('[Local library] scan failed:', error)
+    }
+    void runScan().catch(logScanFailure)
+    const scanTimer = setInterval(() => {
+      void runScan().catch(logScanFailure)
+    }, 60 * 60 * 1000)
+    scanTimer.unref()
+
     app.once('before-quit', startCliServer({
       library,
       songInfo: new SongInfoService(library, () => ai.getConfig()),
-      endpointDir: process.env.CORNER_ENDPOINT_DIR || legacyProfile
+      endpointDir: process.env.CORNER_ENDPOINT_DIR || legacyProfile,
+      rescanLocalLibrary: runScan
     }))
-
-    let scanning = false
-    const runScan = (): void => {
-      if (scanning) return
-      scanning = true
-      void scanLocalLibrary(library, process.env.CORNER_MUSIC_DIR || '/Volumes/Mote/music')
-        .then(result => console.log(`[Local library] indexed ${result.tracksUpserted} files; ${result.issues.length} issues`))
-        .catch(error => console.error('[Local library] scan failed:', error))
-        .finally(() => { scanning = false })
-    }
-    runScan()
-    const scanTimer = setInterval(runScan, 60 * 60 * 1000)
-    scanTimer.unref()
   }).catch(error => {
     console.error('[Corner Web] startup failed:', error)
     app.exit(1)

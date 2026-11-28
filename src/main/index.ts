@@ -42,7 +42,7 @@ import { WebDAVService } from './webdav'
 import { syncWebDAVDirectory, resyncWebDAVDirectory } from './webdav-sync'
 import { SongInfoService } from './song-info'
 import { downloadTrack } from './download'
-import { lookupDesktopTrack } from './musicbrainz'
+import { identifyMethod, identifyTrack } from './track-identification'
 import { setPlaybackState, startCliServer } from './cli-server'
 import { DesktopPlaybackCommands, installDesktopCli } from './desktop-cli'
 
@@ -451,10 +451,10 @@ ipcMain.handle(IPC_CHANNELS.songInfoRetryTask, (_event, id: string) => getSongIn
 ipcMain.handle(IPC_CHANNELS.songInfoDeleteTask, (_event, id: string) => getSongInfo().deleteTask(id))
 
 // MusicBrainz 识别：候选检索不写库，用户确认后由 trackApplyIdentification 写入。
-ipcMain.handle(IPC_CHANNELS.musicBrainzLookup, async (_event, trackId: string) => {
+ipcMain.handle(IPC_CHANNELS.musicBrainzLookup, async (_event, trackId: string, method: unknown) => {
   const track = getLibrary().getTrackDetail(trackId)
   if (!track) throw new Error('曲目不存在。')
-  return lookupDesktopTrack(track)
+  return identifyTrack(track, identifyMethod(method), { baidu: baiduService, webdav: webdavService })
 })
 ipcMain.handle(IPC_CHANNELS.trackApplyIdentification, (_event, trackId: string, identification: TrackIdentification) =>
   getLibrary().applyIdentification(trackId, identification))

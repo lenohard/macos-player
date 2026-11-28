@@ -1,9 +1,10 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type {
   IPCApi,
   MusicBrainzCandidate,
-  MusicBrainzLookupResult,
-  TrackDetail
+  TrackDetail,
+  TrackIdentificationMethod,
+  TrackIdentificationResult
 } from '@shared/ipc'
 import ActionNotice, { problemHint } from './ActionNotice'
 import AppDialog from './AppDialog'
@@ -38,33 +39,65 @@ function durationHint(localSec: number | null, candidateSec: number | null): str
 export default function MusicBrainzIdentify({ detail, api = window.api, onApplied }: MusicBrainzIdentifyProps) {
   const [open, setOpen] = useState(false)
   const [loading, setLoading] = useState(false)
+  const [requestedMethod, setRequestedMethod] = useState<TrackIdentificationMethod>('fingerprint')
   const [error, setError] = useState<string | null>(null)
-  const [result, setResult] = useState<MusicBrainzLookupResult | null>(null)
+  const [result, setResult] = useState<TrackIdentificationResult | null>(null)
   const [applyingId, setApplyingId] = useState<string | null>(null)
   const [applied, setApplied] = useState<string | null>(null)
+  const requestGenerationRef = useRef(0)
+  const lookupInFlightRef = useRef(false)
+  const applyInFlightRef = useRef(false)
+  const detailId = detail?.id
+  const defaultMethod: TrackIdentificationMethod = 'fingerprint'
 
-  async function runLookup(): Promise<void> {
-    if (!detail || loading) return
+  useEffect(() => {
+    requestGenerationRef.current += 1
+    lookupInFlightRef.current = false
+    applyInFlightRef.current = false
+    setOpen(false)
+    setLoading(false)
+    setError(null)
+    setResult(null)
+    setApplyingId(null)
+    setApplied(null)
+    return () => { requestGenerationRef.current += 1 }
+  }, [detailId])
+
+  async function runLookup(method: TrackIdentificationMethod = defaultMethod): Promise<void> {
+    const trackId = detail?.id
+    if (!trackId || applyInFlightRef.current) return
+    const generation = ++requestGenerationRef.current
+    lookupInFlightRef.current = true
+    setRequestedMethod(method)
     setLoading(true)
     setError(null)
     setApplied(null)
     try {
-      const found = await api.musicBrainzLookup(detail.id)
+      const found = await api.musicBrainzLookup(trackId, method)
+      if (generation !== requestGenerationRef.current) return
       setResult(found)
     } catch (problem) {
-      setError(problemHint(problem))
+      if (generation !== requestGenerationRef.current) return
+      const message = problem instanceof Error ? problem.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '') : ''
+      setError(message || problemHint(problem))
       setResult(null)
     } finally {
-      setLoading(false)
+      if (generation === requestGenerationRef.current) {
+        lookupInFlightRef.current = false
+        setLoading(false)
+      }
     }
   }
 
   async function applyCandidate(candidate: MusicBrainzCandidate): Promise<void> {
-    if (!detail || applyingId) return
+    const trackId = detail?.id
+    if (!trackId || applyInFlightRef.current || lookupInFlightRef.current) return
+    const generation = requestGenerationRef.current
+    applyInFlightRef.current = true
     setApplyingId(candidate.id)
     setError(null)
     try {
-      const updated = await api.trackApplyIdentification(detail.id, {
+      const updated = await api.trackApplyIdentification(trackId, {
         recordingId: candidate.id,
         releaseId: candidate.releaseId,
         artistId: candidate.artistId,
@@ -74,19 +107,23 @@ export default function MusicBrainzIdentify({ detail, api = window.api, onApplie
         title: candidate.title,
         artist: candidate.artist
       })
+      if (generation !== requestGenerationRef.current) return
       onApplied(updated)
-      setApplied(candidate.title)
+      setApplied(candidate.title || '未知曲名')
       setOpen(false)
     } catch (problem) {
-      setError(problemHint(problem))
+      if (generation === requestGenerationRef.current) setError(problemHint(problem))
     } finally {
-      setApplyingId(null)
+      if (generation === requestGenerationRef.current) {
+        applyInFlightRef.current = false
+        setApplyingId(null)
+      }
     }
   }
 
   function openDialog(): void {
     setOpen(true)
-    if (!result && !loading) void runLookup()
+    if (!result && !loading) void runLookup(defaultMethod)
   }
 
   if (!detail) return null
@@ -95,16 +132,16 @@ export default function MusicBrainzIdentify({ detail, api = window.api, onApplie
     <>
       <div className="mb-identify-header">
         <div>
-          <h3>MusicBrainz 识别</h3>
+          <h3>歌曲识别</h3>
           <p className="ai-field-note">
             {detail.identifiedAt
               ? `已识别于 ${new Date(detail.identifiedAt).toLocaleString()}`
-              : '检索 MusicBrainz 数据库，保存专辑、封面与编号。'}
+              : '预览文字或音频识别候选，确认后保存专辑、封面与编号。'}
           </p>
         </div>
         <button type="button" className={detail.identifiedAt ? 'quiet-button' : 'primary-button'}
           onClick={openDialog} disabled={loading}>
-          {detail.identifiedAt ? '重新识别' : '识别 / MusicBrainz'}
+          {detail.identifiedAt ? '重新识别' : '识别歌曲'}
         </button>
       </div>
       {detail.identifiedAt && (
@@ -127,27 +164,45 @@ export default function MusicBrainzIdentify({ detail, api = window.api, onApplie
         <ActionNotice title="已保存识别结果" message={applied} tone="success" onDismiss={() => setApplied(null)} />
       )}
       {open && (
-        <AppDialog title="识别 / MusicBrainz" onClose={() => setOpen(false)} footer={
-          <button type="button" className="quiet-button" onClick={() => void runLookup()} disabled={loading}>
-            {loading ? '检索中…' : '重新检索'}
-          </button>
+        <AppDialog title="歌曲识别" onClose={() => setOpen(false)} footer={
+          <>
+            <button type="button" className="quiet-button" onClick={() => void runLookup('text')}
+              disabled={applyingId !== null}>MusicBrainz 文字搜索</button>
+            <button type="button" className="primary-button" onClick={() => void runLookup('fingerprint')}
+              disabled={applyingId !== null}>AcoustID 音频指纹</button>
+          </>
         }>
           <div className="mb-identify">
             <p className="ai-field-note">
-              分数只表示搜索相关度；确认候选后才会写入音乐库，不会改动音频文件标签。
+              候选仅供预览，确认后才写入音乐库，不改动音频文件标签。分数仅供排序参考。
+            </p>
+            <p className="ai-field-note">
+              音频识别会临时读取或下载音频；AcoustID 只接收指纹和时长，不接收原始音频。它识别的是录音，同一录音可能对应多个专辑。
             </p>
             {error && (
-              <ActionNotice title="MusicBrainz 识别失败" message={error}
-                action={{ label: '重试', run: () => void runLookup() }} onDismiss={() => setError(null)} />
+              <ActionNotice title="歌曲识别失败" message={error}
+                action={{ label: '重试', run: () => void runLookup(requestedMethod) }} onDismiss={() => setError(null)} />
             )}
             {loading && (
               <div className="mb-identify-loading" role="status">
                 <span className="notice-spinner" aria-hidden="true" />
-                <strong>正在检索 MusicBrainz 数据库…</strong>
+                <strong>{requestedMethod === 'fingerprint'
+                  ? '正在读取音频并识别指纹…'
+                  : requestedMethod === 'text' ? '正在用文字搜索…' : '正在识别歌曲…'}</strong>
               </div>
             )}
+            {!loading && result?.matchedBy && (
+              <p className="ai-field-note mb-identify-result-note">
+                本次方式：{result.matchedBy === 'fingerprint' ? '音频指纹' : '文字搜索'}
+              </p>
+            )}
+            {!loading && result?.notice && (
+              <p className="ai-field-note mb-identify-result-note" role="status">{result.notice}</p>
+            )}
             {!loading && result?.candidates.length === 0 && (
-              <p className="song-info-empty">没有找到候选结果，可以换关键词重试。</p>
+              <p className="song-info-empty">{result.matchedBy === 'fingerprint'
+                ? '音频识别没有找到候选，可改用文字搜索。'
+                : '没有找到候选结果，可换一种识别方式重试。'}</p>
             )}
             {!loading && result && result.candidates.length > 0 && (
               <ol className="mb-identify-list">
@@ -156,17 +211,17 @@ export default function MusicBrainzIdentify({ detail, api = window.api, onApplie
                     <CoverImage className="mb-candidate-cover" fallbackClassName="mb-candidate-cover-empty"
                       src={candidate.coverUrl} loading="lazy" />
                     <div className="mb-candidate-copy">
-                      <strong>{candidate.title}</strong>
+                      <strong>{candidate.title || '未知曲名'}</strong>
                       <span>{candidate.artist || '未知艺术家'}</span>
                       <span className="mb-candidate-meta">
                         {candidate.album || '未知专辑'} · {candidate.firstReleaseDate || '发行日期未知'}
                       </span>
                       <span className="mb-candidate-meta">
-                        本地 {formatDuration(result.localDurationSec)} · 候选 {formatDuration(candidate.durationSec)}
+                        当前 {formatDuration(result.localDurationSec)} · 候选 {formatDuration(candidate.durationSec)}
                         {' · '}
                         {durationHint(result.localDurationSec, candidate.durationSec)}
                         {' · '}
-                        相关度 {candidate.score}
+                        匹配分 {candidate.score}
                       </span>
                     </div>
                     <button type="button" className="quiet-button"

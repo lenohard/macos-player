@@ -201,6 +201,18 @@ function formatTime(seconds) {
 function formatHuman(data) {
   if (!data) return ''
 
+  if (Array.isArray(data.candidates)) {
+    const lines = []
+    if (data.matchedBy) lines.push(`识别方式：${data.matchedBy === 'fingerprint' ? '音频指纹' : '文字搜索'}`)
+    if (data.notice) lines.push(data.notice)
+    if (data.candidates.length === 0) lines.push('未找到候选，曲库未修改。')
+    for (const [index, candidate] of data.candidates.entries()) {
+      lines.push(`${index + 1}. ${candidate.title} — ${candidate.artist || '未知歌手'}` +
+        `${candidate.album ? ` · ${candidate.album}` : ''} · ${candidate.id}`)
+    }
+    return lines.join('\n')
+  }
+
   // song metadata
   if (typeof data.intro === 'string' && data.lyrics !== undefined && data.found !== undefined) {
     const lines = []
@@ -351,6 +363,10 @@ Both targets (desktop by default; add --web for the Web library):
   corner favorite <trackId>               add to favorites
   corner unfavorite <trackId>             remove from favorites
   corner history [limit]                  show recently played tracks
+  corner track identify <trackId> [--method auto|text|fingerprint]
+                                          preview candidates; fingerprint can read cloud audio
+  corner track apply-identification <trackId> <recordingId> --from <preview.json>
+                                          save one confirmed candidate from identify --json
   corner track edit <trackId> [--title <title>] [--artist <artist>|--clear-artist]
                                           edit library metadata (does not write file tags)
   corner track delete <trackId> --yes     move local file to Trash and soft-delete index
@@ -604,11 +620,39 @@ async function main() {
       case 'track': {
         const [sub, ...subArgs] = flags
         const trackId = subArgs[0]
-        if (!trackId) {
-          console.error('Usage: corner track <edit|delete> <trackId> ...')
-          process.exit(1)
-        }
-        if (sub === 'edit') {
+        const usage = 'Usage: corner track <identify|apply-identification|edit|delete> <trackId> ...'
+        if (!trackId || trackId.startsWith('--')) throw new Error(usage)
+        const trackUrl = `/tracks/${encodeURIComponent(trackId)}`
+        if (sub === 'identify') {
+          const method = subArgs[1] === '--method' ? subArgs[2] : 'auto'
+          if ((subArgs.length !== 1 && (subArgs.length !== 3 || subArgs[1] !== '--method')) ||
+              !['auto', 'text', 'fingerprint'].includes(method)) {
+            throw new Error('Usage: corner track identify <trackId> [--method auto|text|fingerprint]')
+          }
+          const data = await request(`${trackUrl}/identify?method=${method}`)
+          if (method === 'fingerprint' && data.matchedBy !== 'fingerprint') {
+            throw new Error('当前目标未执行音频指纹识别，请确认目标运行的是支持指纹识别的开发版。')
+          }
+          print({ ...data, trackId, mode: cliTarget }, useJson)
+        } else if (sub === 'apply-identification') {
+          const [, recordingId, fromFlag, previewPath] = subArgs
+          if (subArgs.length !== 4 || fromFlag !== '--from' || previewPath.startsWith('--')) {
+            throw new Error('Usage: corner track apply-identification <trackId> <recordingId> --from <preview.json>')
+          }
+          const preview = JSON.parse(readFileSync(previewPath, 'utf8'))
+          if (preview?.mode !== cliTarget || preview.trackId !== trackId || !Array.isArray(preview.candidates)) {
+            throw new Error('识别预览与目标曲库或曲目不匹配，请用同一目标的 track identify --json 重新生成。')
+          }
+          const selected = preview.candidates.find(candidate => candidate?.id === recordingId)
+          if (!selected) throw new Error('识别预览不含指定的录音 ID，曲库未修改。')
+          const data = await request(trackUrl, 'PATCH', { identification: {
+            recordingId: selected.id, releaseId: selected.releaseId, artistId: selected.artistId,
+            album: selected.album, coverUrl: selected.coverUrl, score: selected.score,
+            title: selected.title, artist: selected.artist
+          } })
+          if (useJson) print(data, true)
+          else console.log(`Identified: ${data.title} — ${data.artist || 'unknown'} (id: ${data.id})`)
+        } else if (sub === 'edit') {
           const valueAfter = flag => {
             const index = args.indexOf(flag)
             if (index < 0 || index + 1 >= args.length || args[index + 1].startsWith('--')) return undefined
@@ -626,12 +670,12 @@ async function main() {
             console.error('--artist and --clear-artist are mutually exclusive')
             process.exit(1)
           }
-          const current = await request(`/tracks/${encodeURIComponent(trackId)}`)
+          const current = await request(trackUrl)
           const body = {
             title: title === undefined ? current.title : title,
             artist: clearArtist ? null : (artist === undefined ? current.artist : artist)
           }
-          const data = await request(`/tracks/${encodeURIComponent(trackId)}`, 'PATCH', body)
+          const data = await request(trackUrl, 'PATCH', body)
           if (useJson) print(data, true)
           else console.log(`Updated: ${data.title} — ${data.artist || 'unknown'} (id: ${data.id})`)
         } else if (sub === 'delete') {
@@ -639,12 +683,11 @@ async function main() {
             console.error('Refusing to delete without explicit confirmation. Re-run with --yes to move the original file to Trash.')
             process.exit(1)
           }
-          const data = await request(`/tracks/${encodeURIComponent(trackId)}`, 'DELETE')
+          const data = await request(trackUrl, 'DELETE')
           if (useJson) print(data, true)
           else console.log(`Moved to Trash: ${data.track.title} — ${data.track.artist || 'unknown'}\n${data.track.path}`)
         } else {
-          console.error('Usage: corner track <edit|delete> <trackId> ...')
-          process.exit(1)
+          throw new Error(usage)
         }
         break
       }

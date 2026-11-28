@@ -1,18 +1,20 @@
 import type {
   IPCApi,
-  MusicBrainzLookupResult,
+  LocalLibraryScanSummary,
   PlaylistSummary,
   SongInfoMeta,
   SongInfoTask,
   Track,
   TrackDetail,
   TrackIdentification,
+  TrackIdentificationMethod,
+  TrackIdentificationResult,
   TracksPage
 } from '@shared/ipc'
 
-export type WebPlaylistSummary = PlaylistSummary & { builtin?: boolean }
+export type { TrackIdentificationResult } from '@shared/ipc'
 
-export type TrackIdentificationResult = MusicBrainzLookupResult
+export type WebPlaylistSummary = PlaylistSummary & { builtin?: boolean }
 
 export type CornerWebApi = Pick<IPCApi,
   | 'listTracksPage'
@@ -37,7 +39,8 @@ export type CornerWebApi = Pick<IPCApi,
   listRandomTracks(count: number): Promise<TracksPage>
   trackUpdate(id: string, title: string, artist: string | null): Promise<Track>
   trackDelete(id: string): Promise<{ ok: true }>
-  trackIdentify(id: string): Promise<TrackIdentificationResult>
+  trackIdentify(id: string, method?: TrackIdentificationMethod): Promise<TrackIdentificationResult>
+  rescanLibrary(): Promise<LocalLibraryScanSummary>
 }
 
 type ConnectionListener = (reachable: boolean) => void
@@ -65,7 +68,12 @@ export function createCornerWebApi(onConnection: ConnectionListener): CornerWebA
 
   async function decode<T>(response: Response): Promise<T> {
     if (!response.ok) {
-      const message = await response.text()
+      const body = await response.text()
+      let message = body
+      try {
+        const json = JSON.parse(body)
+        if (typeof json?.error === 'string') message = json.error
+      } catch { /* the proxy can return a plain-text error */ }
       throw new Error(message || `请求失败（${response.status}）`)
     }
     return await response.json() as T
@@ -87,6 +95,12 @@ export function createCornerWebApi(onConnection: ConnectionListener): CornerWebA
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
     }
+  }
+
+  async function identify(id: string, method: TrackIdentificationMethod = 'auto'): Promise<TrackIdentificationResult> {
+    return request<TrackIdentificationResult>(
+      `./api/tracks/${encodeURIComponent(id)}/identify?method=${method}`
+    )
   }
 
   return {
@@ -122,12 +136,11 @@ export function createCornerWebApi(onConnection: ConnectionListener): CornerWebA
       )
     },
 
-    async trackIdentify(id) {
-      return request<TrackIdentificationResult>(`./api/tracks/${encodeURIComponent(id)}/identify`)
-    },
+    trackIdentify: identify,
+    musicBrainzLookup: identify,
 
-    async musicBrainzLookup(trackId) {
-      return request<MusicBrainzLookupResult>(`./api/tracks/${encodeURIComponent(trackId)}/identify`)
+    async rescanLibrary() {
+      return request<LocalLibraryScanSummary>('./api/library/rescan', mutation('POST'))
     },
 
     async trackApplyIdentification(trackId, identification: TrackIdentification) {

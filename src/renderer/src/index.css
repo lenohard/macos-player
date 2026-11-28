@@ -1866,6 +1866,10 @@ img.detail-cover {
   color: var(--muted);
 }
 
+.mb-identify-result-note {
+  margin: 10px 0 0;
+}
+
 .mb-identify-list {
   display: flex;
   flex-direction: column;

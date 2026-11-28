@@ -140,7 +140,6 @@ export default function WebApp() {
   const queueRef = useRef<Track[]>([])
   const currentIndexRef = useRef(-1)
   const playOrderRef = useRef<number[]>([])
-  const deferredTrackUpdatesRef = useRef(new Map<string, Track>())
   const [showTrackPicker, setShowTrackPicker] = useState(false)
   const [aiInitialTab, setAiInitialTab] = useState<'running' | 'history'>('running')
   const [aiViewKey, setAiViewKey] = useState(0)
@@ -158,6 +157,7 @@ export default function WebApp() {
   const [randomFetching, setRandomFetching] = useState(false)
   const [randomResult, setRandomResult] = useState<{ count: number; tracks: Track[] } | null>(null)
   const [randomReload, setRandomReload] = useState(0)
+  const [rescanning, setRescanning] = useState(false)
 
   const { tasks: aiTasks, loading: aiLoading, loadError: aiLoadError, refresh: refreshAiTasks } = useSongInfoTasks(api)
   const completedAiIdsRef = useRef<Set<string> | null>(null)
@@ -174,13 +174,7 @@ export default function WebApp() {
     void Promise.all([...changedIds].map(id => api.trackGetDetail(id).catch(() => null))).then(updates => {
       for (const updated of updates) {
         if (!updated) continue
-        const merge = (track: Track): Track => track.id === updated.id ? { ...track, ...updated } : track
-        setDetailTrack(track => track?.id === updated.id ? merge(track) : track)
-        if (queueRef.current[currentIndexRef.current]?.id === updated.id) {
-          deferredTrackUpdatesRef.current.set(updated.id, updated)
-        } else {
-          setQueue(tracks => tracks.map(merge))
-        }
+        mergeUpdatedTrack(updated)
       }
     })
   }, [aiTasks, aiLoading, aiLoadError, api])
@@ -196,23 +190,6 @@ export default function WebApp() {
   const randomCountValid = Number.isInteger(parsedRandomCount) && parsedRandomCount >= 1 && parsedRandomCount <= 500
   const randomReady = randomCountValid && randomResult !== null && randomResult.count === parsedRandomCount
     && randomResult.tracks.length > 0
-
-  useEffect(() => {
-    const pending = deferredTrackUpdatesRef.current
-    if (pending.size === 0) return
-    setQueue(tracks => {
-      let changed = false
-      const next = tracks.map(track => {
-        if (track.id === currentTrack?.id) return track
-        const updated = pending.get(track.id)
-        if (!updated) return track
-        pending.delete(track.id)
-        changed = true
-        return { ...track, ...updated }
-      })
-      return changed ? next : tracks
-    })
-  }, [currentTrack?.id])
 
   useEffect(() => {
     const search = query.trim()
@@ -422,6 +399,37 @@ export default function WebApp() {
     setRepeatMode(mode => mode === 'off' ? 'all' : mode === 'all' ? 'one' : 'off')
   }
 
+  /** 把更新后的曲目合并进详情/列表/选择列表/播放队列（含正在播放项；
+   * PlayerBar 的播放 effect 仅依赖 id/playbackUrl，元数据变化不会重载音频）。 */
+  function mergeUpdatedTrack(updated: Track): void {
+    const mergeTrack = (item: Track): Track => item.id === updated.id ? { ...item, ...updated } : item
+    setDetailTrack(current => current?.id === updated.id ? { ...current, ...updated } : current)
+    setLibraryTracks(tracks => tracks.map(mergeTrack))
+    setSelectionTracks(tracks => tracks.map(mergeTrack))
+    setQueue(tracks => tracks.map(mergeTrack))
+  }
+
+  async function rescanLibrary(): Promise<void> {
+    if (rescanning) return
+    setRescanning(true)
+    try {
+      const result = await api.rescanLibrary()
+      setLibraryReload(value => value + 1)
+      setSelectionReload(value => value + 1)
+      setNotice({
+        title: '音乐库已更新',
+        message: result.issueCount > 0
+          ? `重新扫描完成，扫描到 ${result.audioFilesFound} 首曲目；${result.issueCount} 个扫描问题。`
+          : `重新扫描完成，扫描到 ${result.audioFilesFound} 首曲目。`,
+        tone: 'success'
+      })
+    } catch (error) {
+      setNotice({ title: '未能更新音乐库', message: readableRequestError(error), tone: 'error' })
+    } finally {
+      setRescanning(false)
+    }
+  }
+
   async function loadMore(): Promise<void> {
     if (libraryLoadingMore || libraryLoading || query.trim() !== loadedQuery) return
     const generation = libraryGenerationRef.current
@@ -508,18 +516,7 @@ export default function WebApp() {
     setTrackMutationError(null)
     try {
       const updated = await api.trackUpdate(track.id, title, editArtist.trim() || null)
-      const mergeTrack = (item: Track): Track => item.id === updated.id ? { ...item, ...updated } : item
-      setDetailTrack(current => current?.id === updated.id ? { ...current, ...updated } : current)
-      setLibraryTracks(tracks => tracks.map(mergeTrack))
-      setSelectionTracks(tracks => tracks.map(mergeTrack))
-      const playingId = queueRef.current[currentIndexRef.current]?.id
-      if (playingId === updated.id) {
-        // Keep the current object stable so PlayerBar does not reload and lose progress.
-        deferredTrackUpdatesRef.current.set(updated.id, updated)
-      } else {
-        deferredTrackUpdatesRef.current.delete(updated.id)
-        setQueue(tracks => tracks.map(mergeTrack))
-      }
+      mergeUpdatedTrack(updated)
       setLibraryReload(value => value + 1)
       setSelectionReload(value => value + 1)
       setTrackDialog(null)
@@ -538,7 +535,6 @@ export default function WebApp() {
     setTrackMutationError(null)
     try {
       await api.trackDelete(track.id)
-      deferredTrackUpdatesRef.current.delete(track.id)
       const removedIndex = queueRef.current.findIndex(item => item.id === track.id)
       if (removedIndex >= 0) {
         const nextQueue = queueRef.current.filter(item => item.id !== track.id)
@@ -593,8 +589,8 @@ export default function WebApp() {
           <div><p className="web-eyebrow">YOUR MUSIC</p><h1 id="web-library-title">音乐库</h1>
             <p>{libraryTotal} 首曲目{loadedQuery && ` · “${loadedQuery}”的搜索结果`}</p></div>
           <div className="web-heading-actions">
-            <button type="button" className="quiet-button" disabled={libraryLoading}
-              onClick={() => setLibraryReload(value => value + 1)}>{libraryLoading ? '刷新中' : '刷新'}</button>
+            <button type="button" className="quiet-button" disabled={libraryLoading || rescanning}
+              onClick={() => void rescanLibrary()}>{rescanning ? '扫描中…' : '更新音乐库'}</button>
             <button type="button" className="quiet-button" disabled={libraryLoading && !loadedQuery}
               onClick={() => { setRandomError(null); setRandomResult(null); setShowRandomPicker(true) }}>随机播放</button>
             <button type="button" className="primary-button" disabled={libraryTracks.length === 0}
@@ -777,7 +773,10 @@ export default function WebApp() {
                 setDetailTrack(null)
               }}
               onBack={() => setDetailTrack(null)} onPlay={() => startQueue([detailTrack], 0)}
-              onLibraryChanged={() => setLibraryReload(current => current + 1)} />
+              onLibraryChanged={updated => {
+                setLibraryReload(current => current + 1)
+                if (updated) mergeUpdatedTrack(updated)
+              }} />
           </section>
         ) : activeTab === 'library' ? renderLibrary() : activeTab === 'playlists' ? renderPlaylists() : renderAi()}
       </main>
@@ -879,7 +878,7 @@ export default function WebApp() {
               }} />
             {trackEditNotice && <p className="web-edit-fill-notice" role="status">{trackEditNotice}</p>}
             <p>只修改音乐库中显示的信息，不会写入音频文件标签。</p>
-            <p>专辑、封面与 MusicBrainz 编号请在曲目详情页的「MusicBrainz 识别」中保存。</p>
+            <p>专辑、封面与 MusicBrainz 编号请在曲目详情页的「歌曲识别」中保存。</p>
             {trackMutationError && <ActionNotice title="未能保存曲目信息" message={trackMutationError}
               onDismiss={() => setTrackMutationError(null)} />}
           </form>

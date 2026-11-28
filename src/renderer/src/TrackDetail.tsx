@@ -19,8 +19,8 @@ interface TrackDetailProps {
   onRefreshTasks(): void
   onBack(): void
   onPlay(): void
-  /** 识别结果写入后通知外层刷新曲库列表。 */
-  onLibraryChanged?(): void
+  /** 曲库信息变更（识别写入、编辑、重扫）时通知外层，携带更新后的曲目供列表/队列即时合并。 */
+  onLibraryChanged?(updated?: Track): void
 }
 
 function formatDuration(seconds: number | null): string {
@@ -247,7 +247,7 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
           <MusicBrainzIdentify detail={detail} api={api} onApplied={updated => {
             setDetail(updated)
             setDetailRequest(key => key + 1)
-            onLibraryChanged?.()
+            onLibraryChanged?.(updated)
           }} />
           <div className="song-info-header">
             <div>

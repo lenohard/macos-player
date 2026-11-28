@@ -54,6 +54,14 @@ npm run dist:web  # 打包独立后台应用到 dist/web（macOS，不上传）
 
 在「设置 → 大模型」中配置 pi-web 地址和默认模型。连接测试会检查模型目录；模型和凭据由 pi-web 服务管理。
 
+## 曲目识别（开发版）
+
+从曲目详情打开「识别歌曲」：默认使用 AcoustID 音频指纹，也可随时切换到 MusicBrainz 文字搜索。桌面的百度网盘与 WebDAV 曲目使用指纹时会临时下载音频（最多 256 MiB，下载等待上限 120 秒）。查询只返回候选；确认后才更新当前曲库，不改原文件。指纹对应的是录音，不一定能确定来自哪张专辑。
+
+- 运行识别的主机需有 `ffprobe`（用于读标签）及 [Chromaprint 的 `fpcalc`](https://github.com/acoustid/chromaprint/releases)（用于算指纹；macOS 可 `brew install ffmpeg chromaprint`）。如启动环境找不到 `fpcalc`，为对应进程设置 `CORNER_FPCALC_PATH` 为可执行文件的绝对路径。
+- 向 [AcoustID 注册应用](https://acoustid.org/new-application)获取应用 key。运行主进程时可用 `CORNER_ACOUSTID_CLIENT_KEY` 覆盖；在 macOS 上也可将 key 单独保存在 `~/Library/Application Support/corner/acoustid-client-key`（文件归当前用户所有，权限 `600`）。桌面和同一用户下的 Corner Web 会在识别时读取该文件，不须重启。不要把 key 放进仓库、浏览器或 CLI 参数里。AcoustID 只收到音频指纹、时长与应用 key，不收到原音频或文件路径；Corner 再向 MusicBrainz 查询匹配录音的元数据。
+- 当前正式版尚未包含此功能；开发版没有配置指纹依赖也仍可做文字搜索。网页和桌面各自维护曲库，不会访问对方曲库。
+
 ### Corner 命令行（CLI）
 
 在桌面版「设置 → 关于」里安装 `corner`。`corner <命令>` 默认管理桌面曲库，必要时启动桌面播放器；`corner --web <命令>` 只连接已运行的 Corner Web 后台服务。两者不回退到另一套库；自动化请按目标库查出新的曲目或歌单 ID，再用该 ID 操作。
@@ -64,7 +72,15 @@ corner library update '<已导入的网盘根目录>' --json  # 桌面网盘同�
 corner --web playlists --json                      # 网页曲库
 ```
 
-两边均可管理各自的歌单、收藏和检索任务。播放控制和网盘同步仅支持桌面；网页版在浏览器内播放，本地曲库在后台自动扫描。AI 检索的 `--model` 接受 `服务商:模型 ID`，省略时使用目标端的默认模型。
+两边均可管理各自的歌单、收藏和检索任务。播放控制和网盘同步仅支持桌面；网页版在浏览器内播放，本地曲库在后台自动扫描。开发版中可用 CLI 预览和保存识别候选；两条命令的目标曲库必须相同（网页两条都加 `--web`）：
+
+```bash
+node scripts/corner-cli.mjs track identify '<曲目 ID>' --json > preview.json
+node scripts/corner-cli.mjs track identify '<曲目 ID>' --method fingerprint
+node scripts/corner-cli.mjs track apply-identification '<曲目 ID>' '<已确认的候选录音 ID>' --from preview.json
+```
+
+AI 检索的 `--model` 接受 `服务商:模型 ID`，省略时使用目标端的默认模型。
 
 ```bash
 corner song-info --prompt "Cesária Évora - Sodade"

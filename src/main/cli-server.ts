@@ -3,8 +3,10 @@ import { mkdirSync, renameSync, writeFileSync, unlinkSync } from 'fs'
 import { randomBytes, timingSafeEqual } from 'crypto'
 import { join } from 'path'
 import { rowToTrack, type LibraryService, type TrackEditInput } from './library'
-import { LocalTrackFileError, validateLocalTrackFile } from './local-track-file'
-import { lookupDesktopTrack, lookupMusicBrainz } from './musicbrainz'
+import { LocalTrackFileError } from './local-track-file'
+import type { LocalLibraryScanResult } from './local-library-scan'
+import { FingerprintError } from './acoustid'
+import { identifyMethod, identifyTrack } from './track-identification'
 import type { BaiduImportResult, PlaybackState, RemoteCommand, Track, TrackIdentification } from '../shared/ipc'
 import type { SongInfoService } from './song-info'
 import { downloadTrack, type DownloadTrackDeps } from './download'
@@ -16,6 +18,8 @@ const RANDOM_PLAY_MAX = 500
 interface CliServerContext extends DownloadTrackDeps {
   songInfo: SongInfoService
   endpointDir: string
+  /** Web 模式：手动触发一次本地音乐目录重扫（与启动/定时扫描同一条链路）。 */
+  rescanLocalLibrary?: () => Promise<LocalLibraryScanResult>
   desktop?: {
     sendCommand: (command: RemoteCommand) => Promise<boolean>
     resyncLibrary: (rootPath: string) => Promise<BaiduImportResult>
@@ -257,11 +261,11 @@ async function handleRequest(
       const track = ctx.library.getTrackDetail(identifyMatch[1])
       if (!track || (!desktop && track.sourceId !== 'local')) return jsonReply(res, 404, { error: '曲目不存在。' })
       try {
-        if (desktop) return jsonReply(res, 200, await lookupDesktopTrack(track))
-        const file = await validateLocalTrackFile(track.path)
-        return jsonReply(res, 200, await lookupMusicBrainz(file.path, track.title, track.artist))
+        const method = identifyMethod(url.searchParams.get('method'))
+        return jsonReply(res, 200, await identifyTrack(track, method, desktop ? ctx : undefined))
       } catch (error) {
-        return jsonReply(res, error instanceof LocalTrackFileError ? error.statusCode : 502, {
+        const status = error instanceof LocalTrackFileError ? error.statusCode : error instanceof FingerprintError ? error.status : 502
+        return jsonReply(res, status, {
           error: error instanceof Error ? error.message : '曲目识别失败。'
         })
       }
@@ -309,6 +313,33 @@ async function handleRequest(
             error: error instanceof Error ? error.message : '曲目删除失败。'
           })
         }
+      }
+    }
+
+    // POST /library/rescan — 手动重扫本地音乐目录（Web 模式专用）
+    if (method === 'POST' && path === '/library/rescan') {
+      if (!ctx.rescanLocalLibrary) {
+        return jsonReply(res, 404, { error: '桌面模式请使用 /libraries/update。' })
+      }
+      try {
+        const result = await ctx.rescanLocalLibrary()
+        // 响应只回数量汇总：目录与 issue 明细含路径，仅写入服务端日志。
+        return jsonReply(res, 200, {
+          ok: true,
+          directoriesScanned: result.directoriesScanned,
+          audioFilesFound: result.audioFilesFound,
+          tracksUpserted: result.tracksUpserted,
+          skippedSymlinks: result.skippedSymlinks,
+          issueCount: result.issues.length
+        })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : '扫描失败。'
+        // 根目录不可用（音乐盘未挂载）映射 422：代理会把 5xx 转成通用 502，
+        // 前端需要区分「未挂载」与「服务故障」；响应不回传含路径的原始消息。
+        if (message.includes('本地音乐目录不可用')) {
+          return jsonReply(res, 422, { error: '本地音乐目录不可用（可能未挂载），请挂载音乐盘后重试。' })
+        }
+        return jsonReply(res, 500, { error: '扫描未能完成，请稍后重试。' })
       }
     }
 

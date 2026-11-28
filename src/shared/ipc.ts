@@ -137,11 +137,20 @@ export interface MusicBrainzCandidate {
   coverUrl: string | null
 }
 
-export interface MusicBrainzLookupResult {
+export type TrackIdentificationMethod = 'auto' | 'text' | 'fingerprint'
+
+export interface TrackIdentificationResult {
   /** 本地文件时长（秒）；探测失败时为 null。 */
   localDurationSec: number | null
   candidates: MusicBrainzCandidate[]
+  /** 实际产出候选的方式；旧服务端可能不返回。 */
+  matchedBy?: 'text' | 'fingerprint'
+  /** 自动降级等需要用户知晓的说明。 */
+  notice?: string
 }
+
+/** @deprecated 新代码使用 TrackIdentificationResult。 */
+export type MusicBrainzLookupResult = TrackIdentificationResult
 
 /** 保存识别结果时写入曲目的字段。 */
 export interface TrackIdentification {
@@ -283,6 +292,15 @@ export interface SyncProgress {
   directoriesDone: number
   tracksUpserted: number
   message?: string
+}
+
+/** Web 模式手动重扫本地音乐目录的结果（与 /library/rescan 响应一致，仅数量汇总，无路径明细）。 */
+export interface LocalLibraryScanSummary {
+  directoriesScanned: number
+  audioFilesFound: number
+  tracksUpserted: number
+  skippedSymlinks: number
+  issueCount: number
 }
 
 export type UpdateStatus =
@@ -473,8 +491,8 @@ export interface IPCApi {
   /** 任务列表稳定变化时触发（进度事件可合并），返回取消订阅函数。 */
   onSongInfoTasksChanged(listener: () => void): () => void
   trackDownload(trackId: string, dest?: string): Promise<TrackDownloadResult>
-  /** MusicBrainz 候选检索（只读，不写库）。 */
-  musicBrainzLookup(trackId: string): Promise<MusicBrainzLookupResult>
+  /** 单曲候选识别（只读，不写库）；本地 auto 按标签质量选择文字或指纹。 */
+  musicBrainzLookup(trackId: string, method?: TrackIdentificationMethod): Promise<TrackIdentificationResult>
   /** 保存识别结果：标题/艺术家/专辑/封面/MB id 写入曲目。 */
   trackApplyIdentification(trackId: string, identification: TrackIdentification): Promise<TrackDetail>
   aiGetConfig(): Promise<AiConfig>

@@ -142,7 +142,10 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
     if (playbackRequest > 0 && audio.paused) {
       void audio.play().then(() => setIsPlaying(true)).catch(() => setIsPlaying(false))
     }
-  }, [currentTrack, playbackRequest])
+  }, [
+    // 依赖仅限 id/playbackUrl/playbackRequest：元数据（标题/艺术家）更新不应重载音频。
+    currentTrack?.id, currentTrack?.playbackUrl, playbackRequest
+  ])
 
   useEffect(() => {
     if (audioRef.current) audioRef.current.volume = volume

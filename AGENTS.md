@@ -127,7 +127,7 @@ Transport and cloud library sync are desktop-only. `desktop-cli.ts` waits for th
 - Static assets: `src/renderer/public/`; use **relative** `./…` URLs in production (`file://`).
 - Branding: the desktop icon is hand-made — `src/renderer/public/corner-logo.png` is the source of truth and `npm run icon` re-derives `build/icon.icns` from it. The web service has its own logo: `build/corner-web.svg` → `npm run icon:web` rewrites `build/corner-web.icns` and `src/renderer/web-public/corner-logo.png`. Keep the desktop runtime name `corner` despite the bundle ID change to preserve the existing app data and credentials.
 - Large libraries (~10k tracks): use `listTracksPage` (UI page size 100), not loading full lists into React state.
-- MusicBrainz 识别（桌面与网页共用 `MusicBrainzIdentify.tsx`）：桌面 IPC 与 CLI 支持网盘和本地曲目，查曲名/歌手，不下载网盘音频；网页 REST `GET /tracks/:id/identify` + `PATCH /tracks/:id` 仍仅允许独立网页曲库里的本地曲目。可用的本地文件时长仅用于排序，不做音频指纹。确认后才写入曲库（标题、艺术家、专辑、远端封面 URL、MusicBrainz 录音/发行/艺术家编号、分数与时间），不改文件本身；网盘同步保留已确认的歌名。图片访问仅放行 Cover Art Archive 及其 Internet Archive 代理，缺图时显示占位。
+- MusicBrainz 识别（桌面与网页共用 `MusicBrainzIdentify.tsx`）：桌面 IPC 和回环 REST（`GET /tracks/:id/identify?method=auto|text|fingerprint`）共用主进程实现，CLI `track identify` 只预览，`track apply-identification` 和界面确认候选才写入曲库，不改原文件。网页始终只处理其专用音乐根目录下的本地曲目。默认使用 AcoustID 指纹，也可选 MusicBrainz 文字搜索；桌面网盘指纹识别会限时、限量地临时下载，不能把原音频或路径发给识别服务。详细配置见 [README](./README.md#曲目识别开发版)。网盘同步保留已确认的歌名；远端封面仅放行 Cover Art Archive 与其 Internet Archive 代理，缺图时显示占位。
 
 ## Build / native deps
 
@@ -177,6 +177,8 @@ Detailed checklist and decisions: `local/task/progress.md` (may be gitignored by
 - 恢复队列时过滤已删曲目并重映射 `currentIndex` / `playOrder`（main `loadPlaybackQueue`）。
 
 ### Packaging & hot update (M6)
+
+- 日常修复默认只改代码和做针对性验证，需要时用开发版验收。等用户明确确认发版后，再集中升版本、打包、走发布 CI、公证和发 Release。
 
 - **不必照搬** [deepchat](~/projects/deepchat) 的 channel、releaseAssembly、updater-metadata-consumer；corner 用 **最小链路**：`electron-builder` + `electron-updater` + GitHub Releases。
 - **可对齐 deepchat 的主进程模式**：`autoDownload = false`、`autoInstallOnAppQuit = true`、`compare-versions` 过滤 `<=` 当前版、`quitAndInstall(false, true)`、releaseNotes/releaseDate 格式化。
