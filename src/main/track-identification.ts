@@ -136,9 +136,10 @@ function identifyFingerprint(track: TrackDetail, path: string | null, format: st
     const read = (file: string) => matchFingerprint(tool, file, format)
     const { duration, matches } = path ? await read(path) : await withCloudFile(track, cloud!, read)
     try {
-      const candidates = await lookupMatchingRecordings(matches)
+      const { candidates, incomplete } = await lookupMatchingRecordings(matches)
       return { localDurationSec: duration, candidates, matchedBy: 'fingerprint',
-        ...(!candidates.length && { notice: 'AcoustID 没有找到可关联的 MusicBrainz 录音。' }) }
+        ...(incomplete ? { incomplete: true, notice: '部分 MusicBrainz 录音资料未能读取，可稍后重试。' }
+          : !candidates.length ? { notice: 'AcoustID 没有找到可关联的 MusicBrainz 录音。' } : {}) }
     } catch {
       throw new FingerprintError('已有音频指纹匹配，但暂时无法读取 MusicBrainz 录音资料，请重试。')
     }

@@ -4,9 +4,13 @@ import { join } from 'node:path'
 import { AiService } from './ai'
 import { startCliServer } from './cli-server'
 import { openLibraryDatabase } from './library-db'
+import { getDataDir } from './data-path'
 import { LibraryService } from './library'
 import { scanLocalLibrary, type LocalLibraryScanResult } from './local-library-scan'
 import { SongInfoService } from './song-info'
+import { webSongInfoSettings } from './web-song-info-settings'
+import { AutoIdentificationService } from './auto-identification'
+import { identifyTrack } from './track-identification'
 
 app.setName('Corner Web')
 
@@ -25,6 +29,10 @@ if (!app.requestSingleInstanceLock()) {
   void app.whenReady().then(() => {
     const library = new LibraryService(openLibraryDatabase())
     const ai = new AiService()
+    const autoIdentification = new AutoIdentificationService(library, {
+      identify: track => identifyTrack(track, 'fingerprint'),
+      dataDir: getDataDir()
+    })
 
     let scanInFlight: Promise<LocalLibraryScanResult> | null = null
     // 定时器与手动请求共用同一条扫描链路：进行中时手动请求直接复用当前 Promise。
@@ -53,6 +61,8 @@ if (!app.requestSingleInstanceLock()) {
     app.once('before-quit', startCliServer({
       library,
       songInfo: new SongInfoService(library, () => ai.getConfig()),
+      songInfoSettings: webSongInfoSettings(ai),
+      autoIdentification,
       endpointDir: process.env.CORNER_ENDPOINT_DIR || legacyProfile,
       rescanLocalLibrary: runScan
     }))

@@ -145,8 +145,27 @@ export interface TrackIdentificationResult {
   candidates: MusicBrainzCandidate[]
   /** 实际产出候选的方式；旧服务端可能不返回。 */
   matchedBy?: 'text' | 'fingerprint'
+  /** 部分指纹匹配无法解析，不能视为唯一候选。 */
+  incomplete?: boolean
   /** 自动降级等需要用户知晓的说明。 */
   notice?: string
+}
+
+export interface AutoIdentificationPending {
+  trackId: string
+  title: string
+  artist: string | null
+  result: TrackIdentificationResult
+}
+
+export interface AutoIdentificationState {
+  enabled: boolean
+  pending: AutoIdentificationPending[]
+}
+
+export interface AutoIdentificationMutation {
+  state: AutoIdentificationState
+  track?: Track
 }
 
 /** @deprecated 新代码使用 TrackIdentificationResult。 */

@@ -8,11 +8,14 @@ import PlayerBar, { type PlayerBarHandle } from '../PlayerBar'
 import TrackDetail from '../TrackDetail'
 import useSongInfoTasks from '../useSongInfoTasks'
 import { createCornerWebApi, type WebPlaylistSummary } from './api'
+import AutoIdentificationReview from './AutoIdentificationReview'
+import useAutoIdentification from './useAutoIdentification'
+import WebSettings from './WebSettings'
 
 const PAGE_SIZE = 50
 const FAVORITES_ID = '__favorites__'
 
-type Tab = 'library' | 'playlists' | 'ai'
+type Tab = 'library' | 'playlists' | 'ai' | 'settings'
 type Connection = 'connecting' | 'online' | 'offline'
 type Selection = { id: string; name: string }
 type Notice = { title: string; message?: string; tone: 'success' | 'error' }
@@ -89,7 +92,10 @@ function NavIcon({ tab }: { tab: Tab }) {
   if (tab === 'playlists') {
     return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h11M4 11h11M4 16h7M17 16V6l4 1M17 16a3 3 0 1 0 3 3" /></svg>
   }
-  return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 1.6 5.4L19 10l-5.4 1.6L12 17l-1.6-5.4L5 10l5.4-1.6L12 3ZM19 16l.7 2.3L22 19l-2.3.7L19 22l-.7-2.3L16 19l2.3-.7L19 16Z" /></svg>
+  if (tab === 'ai') {
+    return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 1.6 5.4L19 10l-5.4 1.6L12 17l-1.6-5.4L5 10l5.4-1.6L12 3ZM19 16l.7 2.3L22 19l-2.3.7L19 22l-.7-2.3L16 19l2.3-.7L19 16Z" /></svg>
+  }
+  return <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3" /><path d="M19 13.5v-3l-2-.6a7 7 0 0 0-.8-1.8l1-1.8-2.2-2.2-1.8 1a7 7 0 0 0-1.8-.8l-.6-2h-3l-.6 2a7 7 0 0 0-1.8.8l-1.8-1-2.2 2.2 1 1.8a7 7 0 0 0-.8 1.8l-2 .6v3l2 .6a7 7 0 0 0 .8 1.8l-1 1.8 2.2 2.2 1.8-1a7 7 0 0 0 1.8.8l.6 2h3l.6-2a7 7 0 0 0 1.8-.8l1.8 1 2.2-2.2-1-1.8a7 7 0 0 0 .8-1.8l2-.6Z" /></svg>
 }
 
 export default function WebApp() {
@@ -151,6 +157,7 @@ export default function WebApp() {
   const [editArtist, setEditArtist] = useState('')
   const [trackEditNotice, setTrackEditNotice] = useState<string | null>(null)
   const [showRandomPicker, setShowRandomPicker] = useState(false)
+  const [showAutoIdentificationReview, setShowAutoIdentificationReview] = useState(false)
   const [randomCount, setRandomCount] = useState('20')
   const [randomError, setRandomError] = useState<string | null>(null)
   const [randomFailed, setRandomFailed] = useState(false)
@@ -183,6 +190,8 @@ export default function WebApp() {
     [aiTasks]
   )
   const currentTrack = currentIndex >= 0 ? queue[currentIndex] : undefined
+  const actualPlaybackRef = useRef<{ trackId: string | null; isPlaying: boolean }>({ trackId: null, isPlaying: false })
+  actualPlaybackRef.current = { trackId: currentTrack?.id ?? null, isPlaying }
   queueRef.current = queue
   currentIndexRef.current = currentIndex
   playOrderRef.current = playOrder
@@ -409,6 +418,12 @@ export default function WebApp() {
     setQueue(tracks => tracks.map(mergeTrack))
   }
 
+  const autoIdentification = useAutoIdentification(api, updated => {
+    mergeUpdatedTrack(updated)
+    setLibraryReload(value => value + 1)
+    setSelectionReload(value => value + 1)
+  }, trackId => actualPlaybackRef.current.isPlaying && actualPlaybackRef.current.trackId === trackId)
+
   async function rescanLibrary(): Promise<void> {
     if (rescanning) return
     setRescanning(true)
@@ -579,6 +594,7 @@ export default function WebApp() {
     setLibraryReload(value => value + 1)
     setSelectionReload(value => value + 1)
     void refreshMetadata()
+    void autoIdentification.refresh()
     refreshAiTasks()
   }
 
@@ -589,6 +605,15 @@ export default function WebApp() {
           <div><p className="web-eyebrow">YOUR MUSIC</p><h1 id="web-library-title">音乐库</h1>
             <p>{libraryTotal} 首曲目{loadedQuery && ` · “${loadedQuery}”的搜索结果`}</p></div>
           <div className="web-heading-actions">
+            <button type="button" className="quiet-button web-auto-review-button"
+              data-testid="auto-identification-review"
+              aria-label={`待确认（${autoIdentification.state.pending.length}）`}
+              onClick={() => {
+                setShowAutoIdentificationReview(true)
+                void autoIdentification.refresh()
+              }}>
+              待确认 <span data-testid="auto-identification-pending-count">{autoIdentification.state.pending.length}</span>
+            </button>
             <button type="button" className="quiet-button" disabled={libraryLoading || rescanning}
               onClick={() => void rescanLibrary()}>{rescanning ? '扫描中…' : '更新音乐库'}</button>
             <button type="button" className="quiet-button" disabled={libraryLoading && !loadedQuery}
@@ -745,10 +770,10 @@ export default function WebApp() {
       </header>
 
       <nav className="web-navigation" data-testid="navigation" aria-label="主要导航">
-        {(['library', 'playlists', 'ai'] as Tab[]).map(tab => (
+        {(['library', 'playlists', 'ai', 'settings'] as Tab[]).map(tab => (
           <button type="button" key={tab} data-testid={`nav-${tab}`} aria-current={activeTab === tab && !detailTrack ? 'page' : undefined}
             className={activeTab === tab ? 'is-active' : ''} onClick={() => { setActiveTab(tab); setDetailTrack(null) }}>
-            <NavIcon tab={tab} /><span>{tab === 'library' ? '音乐库' : tab === 'playlists' ? '歌单' : 'AI'}</span>
+            <NavIcon tab={tab} /><span>{tab === 'library' ? '音乐库' : tab === 'playlists' ? '歌单' : tab === 'ai' ? 'AI' : '设置'}</span>
           </button>
         ))}
       </nav>
@@ -778,7 +803,8 @@ export default function WebApp() {
                 if (updated) mergeUpdatedTrack(updated)
               }} />
           </section>
-        ) : activeTab === 'library' ? renderLibrary() : activeTab === 'playlists' ? renderPlaylists() : renderAi()}
+        ) : activeTab === 'library' ? renderLibrary() : activeTab === 'playlists' ? renderPlaylists()
+          : activeTab === 'ai' ? renderAi() : <WebSettings api={api} auto={autoIdentification} />}
       </main>
 
       <PlayerBar
@@ -792,6 +818,7 @@ export default function WebApp() {
         repeatMode={repeatMode}
         playlists={playlists}
         onPlayingChange={setIsPlaying}
+        onTrackPlaying={autoIdentification.identifyPlaying}
         onVolumeChange={() => {}}
         onPositionChange={() => {}}
         onShuffleChange={changeShuffle}
@@ -883,6 +910,12 @@ export default function WebApp() {
               onDismiss={() => setTrackMutationError(null)} />}
           </form>
         </AppDialog>
+      )}
+      {showAutoIdentificationReview && (
+        <AutoIdentificationReview pending={autoIdentification.state.pending} resolving={autoIdentification.resolving}
+          error={autoIdentification.error} onResolve={autoIdentification.resolve}
+          onClose={() => setShowAutoIdentificationReview(false)} onRefresh={autoIdentification.refresh}
+          onDismissError={autoIdentification.clearError} />
       )}
       {notice && <div className="web-toast"><ActionNotice {...notice} onDismiss={() => setNotice(null)} /></div>}
     </div>

@@ -12,6 +12,8 @@ import type { SongInfoService } from './song-info'
 import { downloadTrack, type DownloadTrackDeps } from './download'
 import { audioContentType, streamLocalAudio } from './track-stream'
 import { serveWebAsset, serveWebAudio } from './web-serving'
+import { SongInfoModelSettingError, type WebSongInfoSettings } from './web-song-info-settings'
+import { AutoIdentificationError, AutoIdentificationService } from './auto-identification'
 
 const RANDOM_PLAY_MAX = 500
 
@@ -20,6 +22,9 @@ interface CliServerContext extends DownloadTrackDeps {
   endpointDir: string
   /** Web 模式：手动触发一次本地音乐目录重扫（与启动/定时扫描同一条链路）。 */
   rescanLocalLibrary?: () => Promise<LocalLibraryScanResult>
+  songInfoSettings?: WebSongInfoSettings
+  /** 自动指纹识别（仅 Web 模式；桌面模式不提供）。 */
+  autoIdentification?: AutoIdentificationService
   desktop?: {
     sendCommand: (command: RemoteCommand) => Promise<boolean>
     resyncLibrary: (rootPath: string) => Promise<BaiduImportResult>
@@ -228,6 +233,27 @@ async function handleRequest(
     if (!desktop && read && path.startsWith('/web/')) {
       return await serveWebAsset(path, req, res)
     }
+    if (ctx.songInfoSettings && path === '/settings/song-info-model') {
+      if (method === 'GET') return jsonReply(res, 200, ctx.songInfoSettings.get())
+      if (method === 'PATCH') {
+        try {
+          const body = await readJsonBody(req, 1024) as { defaultModel?: unknown } | null
+          return jsonReply(res, 200, ctx.songInfoSettings.set(body?.defaultModel))
+        } catch (error) {
+          if (error instanceof RequestBodyTooLargeError) return jsonReply(res, 413, { error: '请求体过大。' })
+          if (error instanceof SongInfoModelSettingError) return jsonReply(res, 400, { error: error.message })
+          if (error instanceof Error && error.message === 'Invalid JSON body') return jsonReply(res, 400, { error: '请求格式无效。' })
+          return jsonReply(res, 500, { error: '无法保存歌曲资料模型。' })
+        }
+      }
+    }
+    if (ctx.songInfoSettings && method === 'GET' && path === '/settings/song-info-models') {
+      try {
+        return jsonReply(res, 200, await ctx.songInfoSettings.listModels())
+      } catch {
+        return jsonReply(res, 424, { error: '暂时无法读取 pi-web 的模型目录，请稍后重试。' })
+      }
+    }
     if (method === 'GET' && path === '/tracks') {
       const requestedSourceId = url.searchParams.get('sourceId') ?? 'all'
       if (!['all', 'local'].includes(requestedSourceId) && !(desktop && ['baidu', 'quark'].includes(requestedSourceId))) {
@@ -340,6 +366,55 @@ async function handleRequest(
           return jsonReply(res, 422, { error: '本地音乐目录不可用（可能未挂载），请挂载音乐盘后重试。' })
         }
         return jsonReply(res, 500, { error: '扫描未能完成，请稍后重试。' })
+      }
+    }
+
+    // ---- 自动指纹识别（仅 Web 模式）----
+    const autoIdent = !desktop && ctx.autoIdentification ? ctx.autoIdentification : null
+    if (autoIdent && path === '/auto-identification') {
+      if (method === 'GET') return jsonReply(res, 200, autoIdent.state())
+      if (method === 'PATCH') {
+        try {
+          const body = (await readJsonBody(req, 1024)) as { enabled?: unknown } | null
+          if (!body || typeof body.enabled !== 'boolean') {
+            return jsonReply(res, 400, { error: 'enabled 必须是布尔值。' })
+          }
+          return jsonReply(res, 200, autoIdent.setEnabled(body.enabled))
+        } catch (error) {
+          if (error instanceof RequestBodyTooLargeError) return jsonReply(res, 413, { error: '请求体过大。' })
+          if (error instanceof Error && error.message === 'Invalid JSON body') {
+            return jsonReply(res, 400, { error: '请求格式无效。' })
+          }
+          return jsonReply(res, 500, { error: '无法保存自动识别设置。' })
+        }
+      }
+    }
+    if (autoIdent && method === 'POST' && path === '/auto-identification/play') {
+      const body = (await readJsonBody(req, 1024)) as { trackId?: unknown } | null
+      if (typeof body?.trackId !== 'string' || !body.trackId) {
+        return jsonReply(res, 400, { error: '缺少 trackId。' })
+      }
+      try {
+        return jsonReply(res, 200, await autoIdent.identifyPlaying(body.trackId))
+      } catch (error) {
+        const status = error instanceof AutoIdentificationError ? error.status
+          : error instanceof FingerprintError ? error.status : 500
+        const message = error instanceof Error ? error.message : '自动识别未能完成。'
+        return jsonReply(res, status, { error: message })
+      }
+    }
+    if (autoIdent && method === 'POST' && path === '/auto-identification/resolve') {
+      const body = (await readJsonBody(req, 1024)) as { trackId?: unknown; recordingId?: unknown } | null
+      if (typeof body?.trackId !== 'string' || !body.trackId ||
+          (body.recordingId !== null && typeof body.recordingId !== 'string')) {
+        return jsonReply(res, 400, { error: 'trackId 必须是字符串，recordingId 必须是字符串或 null。' })
+      }
+      try {
+        return jsonReply(res, 200, autoIdent.resolve(body.trackId, body.recordingId ?? null))
+      } catch (error) {
+        const status = error instanceof AutoIdentificationError ? error.status
+          : error instanceof FingerprintError ? error.status : 500
+        return jsonReply(res, status, { error: error instanceof Error ? error.message : '未能保存所选识别结果。' })
       }
     }
 

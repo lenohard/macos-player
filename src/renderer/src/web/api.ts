@@ -1,4 +1,7 @@
 import type {
+  AiModelInfo,
+  AutoIdentificationMutation,
+  AutoIdentificationState,
   IPCApi,
   LocalLibraryScanSummary,
   PlaylistSummary,
@@ -41,7 +44,16 @@ export type CornerWebApi = Pick<IPCApi,
   trackDelete(id: string): Promise<{ ok: true }>
   trackIdentify(id: string, method?: TrackIdentificationMethod): Promise<TrackIdentificationResult>
   rescanLibrary(): Promise<LocalLibraryScanSummary>
+  getAutoIdentification(): Promise<AutoIdentificationState>
+  setAutoIdentificationEnabled(enabled: boolean): Promise<AutoIdentificationState>
+  autoIdentifyPlaying(trackId: string, signal?: AbortSignal): Promise<AutoIdentificationMutation>
+  resolveAutoIdentification(trackId: string, recordingId: string | null): Promise<AutoIdentificationMutation>
+  getSongInfoModel(): Promise<SongInfoModelConfig>
+  listSongInfoModels(): Promise<AiModelInfo[]>
+  setSongInfoModel(defaultModel: string): Promise<SongInfoModelConfig>
 }
+
+type SongInfoModelConfig = { defaultModel: string }
 
 type ConnectionListener = (reachable: boolean) => void
 
@@ -54,15 +66,15 @@ function withAudio<T extends Track>(track: T): T {
 }
 
 export function createCornerWebApi(onConnection: ConnectionListener): CornerWebApi {
-  async function fetchApi(path: string, init?: RequestInit): Promise<Response> {
+  async function fetchApi(path: string, init?: RequestInit, reportConnection = true): Promise<Response> {
     let response: Response
     try {
       response = await fetch(path, { ...init, cache: 'no-store' })
     } catch (error) {
-      onConnection(false)
+      if (reportConnection && !init?.signal?.aborted) onConnection(false)
       throw error
     }
-    onConnection(![502, 503, 504].includes(response.status))
+    if (reportConnection) onConnection(![502, 503, 504].includes(response.status))
     return response
   }
 
@@ -74,7 +86,7 @@ export function createCornerWebApi(onConnection: ConnectionListener): CornerWebA
         const json = JSON.parse(body)
         if (typeof json?.error === 'string') message = json.error
       } catch { /* the proxy can return a plain-text error */ }
-      throw new Error(message || `请求失败（${response.status}）`)
+      throw Object.assign(new Error(message || `请求失败（${response.status}）`), { status: response.status })
     }
     return await response.json() as T
   }
@@ -103,7 +115,20 @@ export function createCornerWebApi(onConnection: ConnectionListener): CornerWebA
     )
   }
 
+  async function autoIdentificationMutation(path: string, body: object, signal?: AbortSignal): Promise<AutoIdentificationMutation> {
+    const response = await fetchApi(path, { ...mutation('POST', body), signal }, path !== './api/auto-identification/play')
+    const result = await decode<AutoIdentificationMutation>(response)
+    return result.track ? { ...result, track: withAudio(result.track) } : result
+  }
+
   return {
+    getAutoIdentification: () => request<AutoIdentificationState>('./api/auto-identification'),
+    setAutoIdentificationEnabled: enabled => request<AutoIdentificationState>('./api/auto-identification', mutation('PATCH', { enabled })),
+    autoIdentifyPlaying: (trackId, signal) => autoIdentificationMutation('./api/auto-identification/play', { trackId }, signal),
+    resolveAutoIdentification: (trackId, recordingId) => autoIdentificationMutation('./api/auto-identification/resolve', { trackId, recordingId }),
+    getSongInfoModel: () => request<SongInfoModelConfig>('./api/settings/song-info-model'),
+    listSongInfoModels: async () => decode<AiModelInfo[]>(await fetchApi('./api/settings/song-info-models', undefined, false)),
+    setSongInfoModel: defaultModel => request<SongInfoModelConfig>('./api/settings/song-info-model', mutation('PATCH', { defaultModel })),
     async listTracksPage(sourceId, offset, limit, search = '', identified = 'all') {
       const params = new URLSearchParams({
         sourceId,

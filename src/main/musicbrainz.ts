@@ -249,7 +249,7 @@ async function requestMusicBrainz(url: string, retries: number): Promise<unknown
 }
 
 /** Resolve AcoustID recording IDs using the same MusicBrainz queue and parser. */
-export async function lookupMatchingRecordings(matches: ReadonlyArray<{ id: string; score: number }>): Promise<MusicBrainzCandidate[]> {
+export async function lookupMatchingRecordings(matches: ReadonlyArray<{ id: string; score: number }>): Promise<{ candidates: MusicBrainzCandidate[]; incomplete: boolean }> {
   const results = await Promise.allSettled(matches.map(async hit => {
     const response = await requestMusicBrainz(`${SEARCH_URL}${hit.id}?fmt=json&inc=artists+releases`, 1)
     return parseRecordings({ recordings: [{ ...asRecord(response), score: hit.score }] })
@@ -258,7 +258,7 @@ export async function lookupMatchingRecordings(matches: ReadonlyArray<{ id: stri
   for (const result of results) if (result.status === 'fulfilled') candidates.push(...result.value)
   const failure = results.find(result => result.status === 'rejected')
   if (!candidates.length && failure) throw failure.reason
-  return candidates
+  return { candidates, incomplete: candidates.length < matches.length }
 }
 
 // ---------- 响应解析与排序 ----------

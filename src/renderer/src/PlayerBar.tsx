@@ -22,6 +22,7 @@ interface PlayerBarProps {
   repeatMode: 'off' | 'all' | 'one'
   playlists: PlaylistSummary[]
   onPlayingChange(playing: boolean): void
+  onTrackPlaying?(track: Track): void
   onVolumeChange(volume: number): void
   onPositionChange(positionSec: number, durationSec: number): void
   onShuffleChange(shuffle: boolean): void
@@ -64,6 +65,7 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
   repeatMode,
   playlists,
   onPlayingChange,
+  onTrackPlaying,
   onVolumeChange,
   onPositionChange,
   onShuffleChange,
@@ -255,6 +257,13 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
           onPositionChange(event.currentTarget.currentTime, event.currentTarget.duration)
         }}
         onPlay={() => { setIsPlaying(true); onPlayingChange(true) }}
+        onPlaying={event => {
+          if (!onTrackPlaying || !currentTrack) return
+          const audio = event.currentTarget
+          if (!audio.paused && audio.currentSrc === new URL(currentTrack.playbackUrl, document.baseURI).href) {
+            onTrackPlaying(currentTrack)
+          }
+        }}
         onPause={() => { setIsPlaying(false); onPlayingChange(false) }}
         onEnded={handleEnded}
         onError={() => setPlaybackError('无法播放此文件')}
