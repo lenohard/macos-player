@@ -22,6 +22,7 @@ interface CliServerContext extends DownloadTrackDeps {
   endpointDir: string
   /** Web 模式：手动触发一次本地音乐目录重扫（与启动/定时扫描同一条链路）。 */
   rescanLocalLibrary?: () => Promise<LocalLibraryScanResult>
+  ensureTrackDuration?: (trackId: string) => Promise<number | null>
   songInfoSettings?: WebSongInfoSettings
   /** 自动指纹识别（仅 Web 模式；桌面模式不提供）。 */
   autoIdentification?: AutoIdentificationService
@@ -303,6 +304,9 @@ async function handleRequest(
       const track = ctx.library.getTrackDetail(trackMatch[1])
       if (!track || (!desktop && track.sourceId !== 'local')) return jsonReply(res, 404, { error: '曲目不存在。' })
       if (!desktop && trackMatch[2] && read) {
+        if (method === 'GET' && !(track.durationSec != null && track.durationSec > 0)) {
+          void ctx.ensureTrackDuration?.(track.id).catch(() => undefined)
+        }
         return await serveWebAudio(req, res, request => streamLocalAudio(track.path, request), audioContentType(track.path))
       }
       if (!trackMatch[2] && method === 'GET') return jsonReply(res, 200, track)

@@ -23,6 +23,7 @@ interface PlayerBarProps {
   playlists: PlaylistSummary[]
   onPlayingChange(playing: boolean): void
   onTrackPlaying?(track: Track): void
+  onTrackDuration?(track: Track, durationSec: number): void
   onVolumeChange(volume: number): void
   onPositionChange(positionSec: number, durationSec: number): void
   onShuffleChange(shuffle: boolean): void
@@ -66,6 +67,7 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
   playlists,
   onPlayingChange,
   onTrackPlaying,
+  onTrackDuration,
   onVolumeChange,
   onPositionChange,
   onShuffleChange,
@@ -245,8 +247,13 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
         ref={audioRef}
         preload="metadata"
         onLoadedMetadata={event => {
-          setDuration(event.currentTarget.duration)
-          onPositionChange(event.currentTarget.currentTime, event.currentTarget.duration)
+          const audio = event.currentTarget
+          setDuration(audio.duration)
+          onPositionChange(audio.currentTime, audio.duration)
+          if (onTrackDuration && currentTrack && Number.isFinite(audio.duration) && audio.duration > 0 &&
+              audio.currentSrc === new URL(currentTrack.playbackUrl, document.baseURI).href) {
+            onTrackDuration(currentTrack, audio.duration)
+          }
         }}
         onDurationChange={event => {
           setDuration(event.currentTarget.duration)

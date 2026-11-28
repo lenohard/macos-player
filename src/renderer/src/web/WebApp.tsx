@@ -15,7 +15,7 @@ import WebSettings from './WebSettings'
 const PAGE_SIZE = 50
 const FAVORITES_ID = '__favorites__'
 
-type Tab = 'library' | 'playlists' | 'ai' | 'settings'
+type Tab = 'library' | 'queue' | 'playlists' | 'ai' | 'settings'
 type Connection = 'connecting' | 'online' | 'offline'
 type Selection = { id: string; name: string }
 type Notice = { title: string; message?: string; tone: 'success' | 'error' }
@@ -53,9 +53,10 @@ function orderedIndexes(length: number, currentIndex: number, shuffled: boolean)
   return currentIndex >= 0 ? [currentIndex, ...rest] : rest
 }
 
-function TrackList({ tracks, currentTrack, isPlaying, noMatchIds, onPlay, onDetail }: {
+function TrackList({ tracks, currentTrack, isPlaying, noMatchIds, onPlay, onDetail, queueRows }: {
   tracks: Track[]
   currentTrack?: Track
+  queueRows?: { indexes: number[]; currentIndex: number }
   isPlaying: boolean
   noMatchIds: ReadonlySet<string>
   onPlay(index: number): void
@@ -64,9 +65,10 @@ function TrackList({ tracks, currentTrack, isPlaying, noMatchIds, onPlay, onDeta
   return (
     <ol className="web-track-list" data-testid="track-list">
       {tracks.map((track, index) => {
-        const active = currentTrack?.id === track.id
+        const queueIndex = queueRows?.indexes[index]
+        const active = queueRows ? queueIndex === queueRows.currentIndex : currentTrack?.id === track.id
         return (
-          <li key={`${track.id}-${index}`} className={active ? 'is-current' : ''}>
+          <li key={`${track.id}-${queueIndex ?? index}`} className={active ? 'is-current' : ''} aria-current={active || undefined}>
             <button type="button" className="web-track-play" onClick={() => onPlay(index)}
               aria-label={`播放 ${track.title}`}
               aria-describedby={!track.identified && noMatchIds.has(track.id) ? `no-match-${track.id}-${index}` : undefined}>
@@ -88,10 +90,16 @@ function TrackList({ tracks, currentTrack, isPlaying, noMatchIds, onPlay, onDeta
   )
 }
 
-const NAV_ICON = { library: 'music-note', playlists: 'list-music', ai: 'sparkles', settings: 'settings' } as const
+const NAV_ITEMS = [
+  { tab: 'library', label: '音乐库', icon: 'music-note' },
+  { tab: 'queue', label: '播放列表', icon: null },
+  { tab: 'playlists', label: '歌单', icon: 'list-music' },
+  { tab: 'ai', label: 'AI', icon: 'sparkles' },
+  { tab: 'settings', label: '设置', icon: 'settings' }
+] as const satisfies readonly { tab: Tab; label: string; icon: string | null }[]
 
 function WebIcon({ name, className = '' }: {
-  name: typeof NAV_ICON[Tab] | 'search' | 'refresh-cw'
+  name: NonNullable<typeof NAV_ITEMS[number]['icon']> | 'search' | 'refresh-cw'
   className?: string
 }) {
   return <span className={`web-icon web-icon-${name} ${className}`} aria-hidden="true" />
@@ -142,6 +150,9 @@ export default function WebApp() {
   const [shuffle, setShuffle] = useState(false)
   const [repeatMode, setRepeatMode] = useState<RepeatMode>('off')
   const [playOrder, setPlayOrder] = useState<number[]>([])
+  const [queueVisibleCount, setQueueVisibleCount] = useState(PAGE_SIZE)
+  const queueOrder = useMemo(() => shuffle ? playOrder : orderedIndexes(queue.length, -1, false),
+    [shuffle, playOrder, queue.length])
   const queueRef = useRef<Track[]>([])
   const currentIndexRef = useRef(-1)
   const playOrderRef = useRef<number[]>([])
@@ -362,6 +373,7 @@ export default function WebApp() {
     if (!track) return
     playerRef.current?.play(track)
     setQueue(tracks)
+    setQueueVisibleCount(Math.max(PAGE_SIZE, index + 1))
     setCurrentIndex(index)
     setPlaybackRequest(value => value + 1)
     setPlayOrder(orderedIndexes(tracks.length, index, shuffle))
@@ -388,17 +400,15 @@ export default function WebApp() {
 
   function playNext(): void {
     if (queue.length === 0 || currentIndex < 0) return
-    const order = shuffle ? playOrder : orderedIndexes(queue.length, currentIndex, false)
-    const position = order.indexOf(currentIndex)
-    if (position >= 0 && position < order.length - 1) playQueueIndex(order[position + 1])
-    else if (repeatMode === 'all' && order.length > 0) playQueueIndex(order[0])
+    const position = queueOrder.indexOf(currentIndex)
+    if (position >= 0 && position < queueOrder.length - 1) playQueueIndex(queueOrder[position + 1])
+    else if (repeatMode === 'all' && queueOrder.length > 0) playQueueIndex(queueOrder[0])
   }
 
   function playPrevious(): void {
     if (queue.length === 0 || currentIndex < 0) return
-    const order = shuffle ? playOrder : orderedIndexes(queue.length, currentIndex, false)
-    const position = order.indexOf(currentIndex)
-    if (position > 0) playQueueIndex(order[position - 1])
+    const position = queueOrder.indexOf(currentIndex)
+    if (position > 0) playQueueIndex(queueOrder[position - 1])
   }
 
   function changeShuffle(enabled: boolean): void {
@@ -688,6 +698,43 @@ export default function WebApp() {
     }
   }
 
+  function renderQueue() {
+    const position = queueOrder.indexOf(currentIndex)
+    const visibleIndexes = queueOrder.slice(0, Math.max(queueVisibleCount, position + 1))
+    return (
+      <section className="web-page" aria-labelledby="web-queue-title">
+        <div className="web-page-heading">
+          <div><p className="web-eyebrow">PLAY QUEUE</p><h1 id="web-queue-title">播放列表</h1>
+            <p>{queue.length} 首曲目{position >= 0 && ` · 当前第 ${position + 1} 首`}</p></div>
+          {queue.length > 0 && <div className="web-heading-actions" role="group" aria-label="播放模式">
+            <button type="button" className="quiet-button" aria-pressed={shuffle} disabled={queue.length < 2}
+              onClick={() => changeShuffle(!shuffle)}>{shuffle ? '随机顺序' : '顺序播放'}</button>
+            <button type="button" className="quiet-button" onClick={cycleRepeatMode}>
+              {repeatMode === 'off' ? '不循环' : repeatMode === 'all' ? '列表循环' : '单曲循环'}
+            </button>
+          </div>}
+        </div>
+        {queue.length > 0 ? (
+          <>
+            <TrackList tracks={visibleIndexes.map(index => queue[index])} isPlaying={isPlaying} noMatchIds={noMatchIds}
+              queueRows={{ indexes: visibleIndexes, currentIndex }}
+              onPlay={index => playQueueIndex(visibleIndexes[index])} onDetail={setDetailTrack} />
+            {visibleIndexes.length < queueOrder.length && (
+              <button type="button" className="quiet-button web-load-more"
+                onClick={() => setQueueVisibleCount(visibleIndexes.length + PAGE_SIZE)}>
+                再显示 {Math.min(PAGE_SIZE, queueOrder.length - visibleIndexes.length)} 首
+              </button>
+            )}
+          </>
+        ) : (
+          <div className="web-empty"><span aria-hidden="true">♪</span><h2>播放列表还是空的</h2>
+            <p>从音乐库或歌单开始播放，曲目就会出现在这里。</p>
+            <button type="button" className="quiet-button" onClick={() => setActiveTab('library')}>前往音乐库</button></div>
+        )}
+      </section>
+    )
+  }
+
   function renderPlaylists() {
     if (selection) {
       const visibleTracks = selectionLoadedId === selection.id ? selectionTracks : []
@@ -781,10 +828,11 @@ export default function WebApp() {
       </header>
 
       <nav className="web-navigation" data-testid="navigation" aria-label="主要导航">
-        {(['library', 'playlists', 'ai', 'settings'] as Tab[]).map(tab => (
+        {NAV_ITEMS.map(({ tab, label, icon }) => (
           <button type="button" key={tab} data-testid={`nav-${tab}`} aria-current={activeTab === tab && !detailTrack ? 'page' : undefined}
             className={activeTab === tab ? 'is-active' : ''} onClick={() => { setActiveTab(tab); setDetailTrack(null) }}>
-            <WebIcon name={NAV_ICON[tab]} /><span>{tab === 'library' ? '音乐库' : tab === 'playlists' ? '歌单' : tab === 'ai' ? 'AI' : '设置'}</span>
+            {icon ? <WebIcon name={icon} /> : <span className="web-nav-queue-symbol" aria-hidden="true">▶</span>}
+            <span>{label}</span>
           </button>
         ))}
       </nav>
@@ -808,15 +856,20 @@ export default function WebApp() {
                 setActiveTab('ai')
                 setDetailTrack(null)
               }}
-              onBack={() => setDetailTrack(null)} onPlay={() => startQueue([detailTrack], 0)}
+              onBack={() => setDetailTrack(null)} onPlay={() => {
+                const index = activeTab === 'queue' ? queue.findIndex(track => track.id === detailTrack.id) : -1
+                if (index >= 0) playQueueIndex(index)
+                else startQueue([detailTrack], 0)
+              }}
               onLibraryChanged={updated => {
                 setLibraryReload(current => current + 1)
                 if (updated) mergeUpdatedTrack(updated)
                 void autoIdentification.refresh()
               }} />
           </section>
-        ) : activeTab === 'library' ? renderLibrary() : activeTab === 'playlists' ? renderPlaylists()
-          : activeTab === 'ai' ? renderAi() : <WebSettings api={api} auto={autoIdentification} />}
+        ) : activeTab === 'library' ? renderLibrary() : activeTab === 'queue' ? renderQueue()
+          : activeTab === 'playlists' ? renderPlaylists() : activeTab === 'ai' ? renderAi()
+          : <WebSettings api={api} auto={autoIdentification} />}
       </main>
 
       <PlayerBar
@@ -831,6 +884,15 @@ export default function WebApp() {
         playlists={playlists}
         onPlayingChange={setIsPlaying}
         onTrackPlaying={autoIdentification.identifyPlaying}
+        onTrackDuration={(track, durationSec) => {
+          if (track.durationSec != null && track.durationSec > 0) return
+          const fillDuration = (item: Track): Track => item.id === track.id && !(item.durationSec != null && item.durationSec > 0)
+            ? { ...item, durationSec } : item
+          setDetailTrack(item => item ? fillDuration(item) : null)
+          setLibraryTracks(items => items.map(fillDuration))
+          setSelectionTracks(items => items.map(fillDuration))
+          setQueue(items => items.map(fillDuration))
+        }}
         onVolumeChange={() => {}}
         onPositionChange={() => {}}
         onShuffleChange={changeShuffle}

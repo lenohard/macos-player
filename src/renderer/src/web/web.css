@@ -96,7 +96,8 @@ button.web-connection {
   grid-area: nav;
   display: grid;
   z-index: 8;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   padding: 4px max(8px, env(safe-area-inset-right)) max(4px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
   background: color-mix(in srgb, var(--surface-solid) 94%, transparent);
   border-top: 1px solid var(--border);
@@ -111,9 +112,10 @@ button.web-connection {
   min-height: 52px;
   flex-direction: column;
   gap: 3px;
-  padding: 4px 8px;
+  padding: 4px;
   color: var(--muted);
   font-size: 10px;
+  white-space: nowrap;
   font-weight: 550;
   cursor: pointer;
   background: transparent;
@@ -142,6 +144,8 @@ button.web-connection {
 .web-icon-refresh-cw { --web-icon: url(/icons/refresh-cw.svg); }
 
 .web-navigation .web-icon { width: 21px; height: 21px; }
+.web-nav-queue-symbol { width: 21px; font-size: 16px; line-height: 21px; text-align: center; }
+.web-heading-actions button[aria-pressed='true'] { color: var(--accent); background: var(--accent-soft); }
 .ai-refresh-button .web-icon { width: 14px; height: 14px; }
 .ai-refresh-button .web-icon.is-spinning { animation: ai-center-spin 900ms linear infinite; }
 
@@ -560,6 +564,7 @@ button.web-connection {
 .web-empty > span:not(.web-spinner) { margin-bottom: 12px; color: var(--accent); font-size: 28px; }
 .web-empty h2 { margin: 0; color: var(--text); font-size: 15px; }
 .web-empty p { margin: 7px 0 0; }
+.web-empty > button { min-height: 44px; margin-top: 12px; }
 
 .web-spinner {
   width: 22px;
@@ -819,6 +824,7 @@ button.web-connection {
   }
   .web-navigation button { min-height: 46px; flex-direction: row; justify-content: flex-start; gap: 11px; padding: 0 13px; font-size: 12px; }
   .web-navigation .web-icon { width: 19px; height: 19px; }
+  .web-nav-queue-symbol { width: 19px; line-height: 19px; }
   .web-page { padding: 30px 30px 38px; }
   .web-search { max-width: 520px; }
   .web-track-play { min-height: 60px; padding-left: 14px; }

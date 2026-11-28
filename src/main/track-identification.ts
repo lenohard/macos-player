@@ -26,8 +26,13 @@ const activeProbes = new Map<string, Promise<Probe>>()
 let nextFingerprintAt = 0
 
 type CloudProviders = Pick<DownloadTrackDeps, 'baidu' | 'webdav'>
-type Probe = { duration: number | null; title: string | null; artist: string | null }
+export type Probe = { duration: number | null; title: string | null; artist: string | null }
 const noTags: Probe = { duration: null, title: null, artist: null }
+
+/** 本地音频格式白名单（文本识别/指纹识别/时长探测共用）：不支持的扩展名返回 undefined。 */
+export function probeAudioFormat(path: string): string | undefined {
+  return FFMPEG_FORMAT.get(extname(path).toLowerCase())
+}
 
 export function identifyMethod(value: unknown): TrackIdentificationMethod {
   if (value === undefined || value === null) return 'auto'
@@ -53,7 +58,8 @@ function relevantTag(value: unknown): string | null {
   return text
 }
 
-async function probeTags(path: string, format: string): Promise<Probe> {
+/** 只读 ffprobe 元数据探测：固定 8s 超时 + SIGKILL、禁网络协议、禁外部引用；失败返回 noTags。 */
+export async function probeTags(path: string, format: string): Promise<Probe> {
   try {
     const { stdout } = await exec(FFPROBE_PATHS.find(existsSync) ?? 'ffprobe', [
       '-v', 'error', '-protocol_whitelist', 'file', '-f', format,
@@ -72,7 +78,8 @@ async function probeTags(path: string, format: string): Promise<Probe> {
       return null
     }
     const duration = Number(out.format?.duration)
-    return { duration: Number.isFinite(duration) && duration > 0 ? Math.round(duration) : null,
+    // 原始秒数（含小数）：库内按 REAL 存；展示/检索侧的取整在各自调用点处理。
+    return { duration: Number.isFinite(duration) && duration > 0 ? duration : null,
       title: tag('title'), artist: tag('artist') }
   } catch { return noTags }
 }
@@ -157,10 +164,12 @@ export async function identifyTrack(
 ): Promise<TrackIdentificationResult> {
   const local = track.sourceId === 'local'
   const path = local ? (desktop ? await desktopLocalPath(track.path) : (await validateLocalTrackFile(track.path)).path) : null
-  const format = FFMPEG_FORMAT.get(extname(path ?? track.path).toLowerCase())
+  const format = probeAudioFormat(path ?? track.path)
   if (method !== 'text') return identifyFingerprint(track, path, format, local ? undefined : desktop)
 
   const tags = path && format ? await readTags(path, format) : noTags
-  const result = await lookupMusicBrainz(tags.title ?? track.title, tags.artist ?? track.artist, tags.duration)
+  // MusicBrainz 检索保持原有整秒语义：在此取整，probeTags 本身返回原始秒数。
+  const duration = tags.duration === null ? null : Math.round(tags.duration)
+  const result = await lookupMusicBrainz(tags.title ?? track.title, tags.artist ?? track.artist, duration)
   return { ...result, matchedBy: 'text' }
 }

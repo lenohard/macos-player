@@ -8,6 +8,7 @@ import { getDataDir } from './data-path'
 import { LibraryService } from './library'
 import { scanLocalLibrary, type LocalLibraryScanResult } from './local-library-scan'
 import { SongInfoService } from './song-info'
+import { TrackDurationService } from './track-duration'
 import { webSongInfoSettings } from './web-song-info-settings'
 import { AutoIdentificationService } from './auto-identification'
 import { identifyTrack } from './track-identification'
@@ -29,6 +30,7 @@ if (!app.requestSingleInstanceLock()) {
   void app.whenReady().then(() => {
     const library = new LibraryService(openLibraryDatabase())
     const ai = new AiService()
+    const trackDurations = new TrackDurationService(library)
     const autoIdentification = new AutoIdentificationService(library, {
       identify: track => identifyTrack(track, 'fingerprint'),
       dataDir: getDataDir()
@@ -44,6 +46,13 @@ if (!app.requestSingleInstanceLock()) {
           for (const issue of result.issues) {
             console.error(`[Local library] issue (${issue.operation}) ${issue.path}: ${issue.message}`)
           }
+          // 扫描成功后后台补缺时长：不阻塞扫描结果；失败只记日志，下一轮扫描可重试。
+          void trackDurations.backfillMissingDurations()
+            .then(stats => console.log(
+              `[Track duration] backfill: filled ${stats.filled}/${stats.candidates}; ` +
+              `${stats.unresolved} unresolved (retryable); ${stats.unsupported} unsupported`
+            ))
+            .catch(error => console.error('[Track duration] backfill failed:', error))
           return result
         })
         .finally(() => { scanInFlight = null })
@@ -60,11 +69,13 @@ if (!app.requestSingleInstanceLock()) {
 
     app.once('before-quit', startCliServer({
       library,
-      songInfo: new SongInfoService(library, () => ai.getConfig()),
+      songInfo: new SongInfoService(library, () => ai.getConfig(),
+        trackId => trackDurations.ensureTrackDuration(trackId)),
       songInfoSettings: webSongInfoSettings(ai),
       autoIdentification,
       endpointDir: process.env.CORNER_ENDPOINT_DIR || legacyProfile,
-      rescanLocalLibrary: runScan
+      rescanLocalLibrary: runScan,
+      ensureTrackDuration: trackId => trackDurations.ensureTrackDuration(trackId)
     }))
   }).catch(error => {
     console.error('[Corner Web] startup failed:', error)

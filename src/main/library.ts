@@ -313,6 +313,53 @@ export class LibraryService {
     return row ? rowToTrackDetail(row) : null
   }
 
+  /**
+   * 按路径精确匹配唯一活跃曲目（可选限定来源）：供 CLI 自由文本提示等场景定位曲目。
+   * 完全相等、不模糊猜、不 upsert；无匹配或存在多个活跃匹配（跨来源同路径）均返回 null。
+   */
+  getTrackDetailByPath(path: string, sourceId?: string): TrackDetail | null {
+    if (typeof path !== 'string' || !path) return null
+    const params: string[] = [path]
+    let where = 'path = ? AND is_deleted = 0'
+    if (sourceId !== undefined) {
+      if (!sourceId) return null
+      where += ' AND source_id = ?'
+      params.push(sourceId)
+    }
+    const rows = this.db.prepare(`
+      SELECT ${TRACK_COLUMNS}
+      FROM tracks
+      WHERE ${where}
+      LIMIT 2
+    `).all(...params) as unknown as TrackRow[]
+    return rows.length === 1 ? rowToTrackDetail(rows[0]) : null
+  }
+
+  /** 缺时长（NULL 或非正值）的本地活跃曲目 id（供扫描后后台补缺；云来源不含在内）。 */
+  listLocalTrackIdsMissingDuration(): string[] {
+    const rows = this.db.prepare(`
+      SELECT id FROM tracks
+      WHERE source_id = 'local' AND is_deleted = 0 AND (duration_sec IS NULL OR duration_sec <= 0)
+      ORDER BY created_at ASC, id ASC
+    `).all() as Array<{ id: string }>
+    return rows.map(row => row.id)
+  }
+
+  /**
+   * 仅在仍缺时长（NULL 或非正值，与网页触发条件一致）时写入本地活跃行的 duration_sec
+   * （ffprobe 原始秒数，REAL 含小数）：后台探测与并发写入安全，
+   * 不覆盖已知有效值、不写已删除行、不触碰其它字段（含 updated_at）。返回是否实际写入。
+   */
+  setLocalTrackDurationIfMissing(trackId: string, durationSec: number): boolean {
+    if (!Number.isFinite(durationSec) || durationSec <= 0) return false
+    const info = this.db.prepare(`
+      UPDATE tracks SET duration_sec = ?
+      WHERE id = ? AND source_id = 'local' AND is_deleted = 0
+        AND (duration_sec IS NULL OR duration_sec <= 0)
+    `).run(durationSec, trackId)
+    return Number(info.changes) > 0
+  }
+
   resolveMedia(id: string): { kind: 'local' | 'baidu' | 'webdav'; path: string } | null {
     const row = this.getTrackRow(id)
     if (!row) return null

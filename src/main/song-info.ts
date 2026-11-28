@@ -1,5 +1,5 @@
 import { readFile } from 'fs/promises'
-import { basename, extname } from 'path'
+import { basename, extname, isAbsolute } from 'path'
 import { DEFAULT_AI_MODEL } from '../shared/ai-defaults'
 import type { SongInfoMeta, SongInfoTask, SongInfoToolStatus } from '../shared/ipc'
 import type { LibraryService, SongLyricsLine, SongMeta } from './library'
@@ -10,6 +10,7 @@ import { SongInfoTaskManager } from './song-info-tasks'
 // 服务地址和默认模型从 AiConfig 读取（用户可在 AI 设置页配置）。
 
 const AGENT_TIMEOUT_MS = 240_000
+const DURATION_LOOKUP_TIMEOUT_MS = 6_000
 // 取消时中断远端会话的有界超时
 const REMOTE_ABORT_TIMEOUT_MS = 5000
 // 取消时尚未拿到 sessionId 时，等待会话建立的宽限期
@@ -630,7 +631,11 @@ export class SongInfoService {
   private readonly tasks: SongInfoTaskManager
   private readonly running = new Map<string, RunHandle>()
 
-  constructor(private readonly library: LibraryService, private readonly getConfig: ConfigGetter) {
+  constructor(
+    private readonly library: LibraryService,
+    private readonly getConfig: ConfigGetter,
+    private readonly ensureTrackDuration?: (trackId: string) => Promise<number | null>
+  ) {
     this.agent = new PiWebAgentClient(getConfig)
     this.tasks = new SongInfoTaskManager(library)
   }
@@ -795,9 +800,30 @@ export class SongInfoService {
     callbacks: SearchCallbacks
   ): Promise<SongMeta> {
     try {
+      // Only use an exact library match; titles alone can refer to multiple versions.
+      const track = trackId ? this.library.getTrackDetail(trackId) : isAbsolute(metadata.path)
+        ? this.library.getTrackDetailByPath(metadata.path, metadata.source || undefined) : null
+      let duration = track?.durationSec
+      if (track && this.ensureTrackDuration && !(typeof duration === 'number' && Number.isFinite(duration) && duration > 0)) {
+        // A damaged file or a busy probe queue must not hold up an AI search.
+        let timer: ReturnType<typeof setTimeout> | undefined
+        try {
+          duration = await Promise.race([
+            this.ensureTrackDuration(track.id).catch(() => null),
+            new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), DURATION_LOOKUP_TIMEOUT_MS) })
+          ])
+        } finally {
+          clearTimeout(timer)
+        }
+      }
+      if (run.canceled) throw new SongInfoCanceledError()
+      const seconds = typeof duration === 'number' && Number.isFinite(duration) ? Math.round(duration) : 0
+      const query = seconds > 0
+        ? `${prompt}\n音频文件时长：${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}（约 ${seconds} 秒，仅供区分录音版本；不同发行的时长可能略有出入。）`
+        : prompt
       const text = await this.agent.askStream(
         model,
-        this.agentPrompt(prompt),
+        this.agentPrompt(query),
         chunk => callbacks.onPartialText?.(chunk),
         status => {
           this.tasks.updateProgress(taskId, status.toolCallCount, status.currentTool || null)

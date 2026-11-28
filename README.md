@@ -20,6 +20,8 @@ macOS 本地音乐播放器，支持本地文件、百度网盘与 WebDAV。桌�
 
 在 [Share Hub → 书与媒体 → Corner Web 音乐](https://mathemac-mini.tailb0587a.ts.net/hub/corner/) 打开。网页端由 Mac mini 上独立的后台应用 **Corner Web**（`com.lenohard.corner.web`）提供，不依赖桌面播放器。它在启动时及每小时索引 `/Volumes/Mote/music`；外置盘离线不会清空索引。桌面与网页的歌单、收藏、AI 检索记录和播放队列各自独立，不会自动同步。
 
+网页版「播放列表」显示当前浏览器的播放队列，与命名保存的「歌单」分开。索引后后台用 `ffprobe` 批量补齐本地音频时长；播放时也会优先读取该曲目的时长，不必等整首播完。时长只写入曲库，不修改音频文件。检索歌曲介绍或歌词时，若有时长，会提供给代理参考，用于区分不同录音版本。
+
 WonderTree 的 LaunchAgent `com.user.corner-web` 启动 `~/opt/corner-web/Corner Web.app`。服务继续使用 `~/Library/Application Support/corner/server-library`，桌面继续使用相邻的 `local-library`；升级不搬迁现有数据。Share Hub 只代理白名单接口，服务端令牌不下发浏览器。更换网页应用包后运行 `launchctl kickstart -k gui/$(id -u)/com.user.corner-web`，无需重启桌面。
 
 ## 开发
