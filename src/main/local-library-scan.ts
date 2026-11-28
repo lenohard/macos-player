@@ -2,6 +2,7 @@ import { lstat, readdir, realpath } from 'node:fs/promises'
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises'
 import type { LibraryService } from './library'
+import type { LocalLibraryScanTrack } from '../shared/ipc'
 
 const AUDIO_EXTENSIONS = new Set(['.aac', '.flac', '.m4a', '.mp3', '.ogg', '.opus', '.wav'])
 const DIRECTORY_BATCH_SIZE = 50
@@ -17,9 +18,22 @@ export interface LocalLibraryScanResult {
   rootPath: string
   directoriesScanned: number
   audioFilesFound: number
+  /**
+   * 本批送入 upsert 的文件数（含未变化的重复发现、以及因删除中/不可恢复而跳过的墓碑行），
+   * 不是变化数；新增与恢复看 addedTracks / restoredTracks。
+   */
   tracksUpserted: number
   skippedSymlinks: number
+  /** 本次新索引的曲目（未变化的重新发现不计入）。 */
+  addedTracks: LocalLibraryScanTrack[]
+  /** 本次从墓碑行恢复的曲目；语义上属于「更新」，单独列出。 */
+  restoredTracks: LocalLibraryScanTrack[]
   issues: LocalLibraryScanIssue[]
+}
+
+/** 曲目明细只保留 id/标题/艺术家：网页响应里永远不带本机路径。 */
+function toScanTrack(track: { id: string; title: string; artist: string | null }): LocalLibraryScanTrack {
+  return { id: track.id, title: track.title, artist: track.artist }
 }
 
 function isAudioFile(filePath: string): boolean {
@@ -72,6 +86,8 @@ export async function scanLocalLibrary(
     audioFilesFound: 0,
     tracksUpserted: 0,
     skippedSymlinks: 0,
+    addedTracks: [],
+    restoredTracks: [],
     issues: []
   }
   const queue = [rootPath]
@@ -82,8 +98,10 @@ export async function scanLocalLibrary(
     if (pendingTracks.length === 0) return
     const batch = pendingTracks.splice(0, pendingTracks.length)
     try {
-      library.upsertLocalTracksBatch(batch)
+      const { added, restored } = library.upsertLocalTracksBatch(batch)
       result.tracksUpserted += batch.length
+      result.addedTracks.push(...added.map(toScanTrack))
+      result.restoredTracks.push(...restored.map(toScanTrack))
     } catch (error) {
       for (const filePath of batch) {
         result.issues.push({

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { RepeatMode, Track } from '@shared/ipc'
+import type { LocalLibraryScanSummary, RepeatMode, Track } from '@shared/ipc'
 import ActionNotice, { problemHint } from '../ActionNotice'
 import AiSearchCenter from '../AiSearchCenter'
 import AiTrackPicker from '../AiTrackPicker'
@@ -53,10 +53,11 @@ function orderedIndexes(length: number, currentIndex: number, shuffled: boolean)
   return currentIndex >= 0 ? [currentIndex, ...rest] : rest
 }
 
-function TrackList({ tracks, currentTrack, isPlaying, onPlay, onDetail }: {
+function TrackList({ tracks, currentTrack, isPlaying, noMatchIds, onPlay, onDetail }: {
   tracks: Track[]
   currentTrack?: Track
   isPlaying: boolean
+  noMatchIds: ReadonlySet<string>
   onPlay(index: number): void
   onDetail(track: Track): void
 }) {
@@ -67,13 +68,15 @@ function TrackList({ tracks, currentTrack, isPlaying, onPlay, onDetail }: {
         return (
           <li key={`${track.id}-${index}`} className={active ? 'is-current' : ''}>
             <button type="button" className="web-track-play" onClick={() => onPlay(index)}
-              aria-label={`播放 ${track.title}`}>
+              aria-label={`播放 ${track.title}`}
+              aria-describedby={!track.identified && noMatchIds.has(track.id) ? `no-match-${track.id}-${index}` : undefined}>
               <span className="web-track-symbol" aria-hidden="true">{active && isPlaying ? '▶' : index + 1}</span>
               <span className="web-track-copy">
                 <strong>{track.title}</strong>
                 <span>{track.artist || '未知艺术家'}</span>
               </span>
-              {track.identified && <span className="track-flag" title="已完成 MusicBrainz 识别">MB</span>}
+              {track.identified ? <span className="track-flag" title="已完成 MusicBrainz 识别">MB</span>
+                : noMatchIds.has(track.id) && <span className="track-flag web-track-no-match" id={`no-match-${track.id}-${index}`} title="自动识别未找到匹配">未匹配</span>}
               <time>{formatDuration(track.durationSec)}</time>
             </button>
             <button type="button" className="web-track-detail" onClick={() => onDetail(track)}
@@ -153,7 +156,8 @@ export default function WebApp() {
   const [editArtist, setEditArtist] = useState('')
   const [trackEditNotice, setTrackEditNotice] = useState<string | null>(null)
   const [showRandomPicker, setShowRandomPicker] = useState(false)
-  const [showAutoIdentificationReview, setShowAutoIdentificationReview] = useState(false)
+  const [autoIdentificationDialog, setAutoIdentificationDialog] = useState<'pending' | 'no-match' | null>(null)
+  const [noMatchLimit, setNoMatchLimit] = useState(PAGE_SIZE)
   const [randomCount, setRandomCount] = useState('20')
   const [randomError, setRandomError] = useState<string | null>(null)
   const [randomFailed, setRandomFailed] = useState(false)
@@ -161,6 +165,8 @@ export default function WebApp() {
   const [randomResult, setRandomResult] = useState<{ count: number; tracks: Track[] } | null>(null)
   const [randomReload, setRandomReload] = useState(0)
   const [rescanning, setRescanning] = useState(false)
+  const [scanResult, setScanResult] = useState<LocalLibraryScanSummary | null>(null)
+  const [scanResultLimit, setScanResultLimit] = useState(PAGE_SIZE)
 
   const { tasks: aiTasks, loading: aiLoading, loadError: aiLoadError, refresh: refreshAiTasks } = useSongInfoTasks(api)
   const completedAiIdsRef = useRef<Set<string> | null>(null)
@@ -420,6 +426,9 @@ export default function WebApp() {
     setSelectionReload(value => value + 1)
   }, trackId => actualPlaybackRef.current.isPlaying && actualPlaybackRef.current.trackId === trackId)
 
+  const noMatchTracks = autoIdentification.state.noMatch
+  const noMatchIds = useMemo(() => new Set(noMatchTracks?.map(track => track.trackId)), [noMatchTracks])
+
   async function rescanLibrary(): Promise<void> {
     if (rescanning) return
     setRescanning(true)
@@ -427,13 +436,8 @@ export default function WebApp() {
       const result = await api.rescanLibrary()
       setLibraryReload(value => value + 1)
       setSelectionReload(value => value + 1)
-      setNotice({
-        title: '音乐库已更新',
-        message: result.issueCount > 0
-          ? `重新扫描完成，扫描到 ${result.audioFilesFound} 首曲目；${result.issueCount} 个扫描问题。`
-          : `重新扫描完成，扫描到 ${result.audioFilesFound} 首曲目。`,
-        tone: 'success'
-      })
+      setScanResultLimit(PAGE_SIZE)
+      setScanResult(result)
     } catch (error) {
       setNotice({ title: '未能更新音乐库', message: readableRequestError(error), tone: 'error' })
     } finally {
@@ -570,6 +574,7 @@ export default function WebApp() {
       setLibraryReload(value => value + 1)
       setSelectionReload(value => value + 1)
       void refreshMetadata()
+      void autoIdentification.refresh()
       setTrackDialog(null)
       setNotice({ title: '曲目已删除', message: 'Mac mini 上的原音频文件已移至废纸篓。', tone: 'success' })
     } catch (error) {
@@ -605,10 +610,19 @@ export default function WebApp() {
               data-testid="auto-identification-review"
               aria-label={`待确认（${autoIdentification.state.pending.length}）`}
               onClick={() => {
-                setShowAutoIdentificationReview(true)
+                setAutoIdentificationDialog('pending')
                 void autoIdentification.refresh()
               }}>
               待确认 <span data-testid="auto-identification-pending-count">{autoIdentification.state.pending.length}</span>
+            </button>
+            <button type="button" className="quiet-button web-auto-review-button"
+              data-testid="auto-identification-no-match"
+              onClick={() => {
+                setNoMatchLimit(PAGE_SIZE)
+                setAutoIdentificationDialog('no-match')
+                void autoIdentification.refresh()
+              }}>
+              未匹配 <span>{noMatchTracks?.length ?? 0}</span>
             </button>
             <button type="button" className="quiet-button" disabled={libraryLoading || rescanning}
               onClick={() => void rescanLibrary()}>{rescanning ? '扫描中…' : '更新音乐库'}</button>
@@ -642,7 +656,7 @@ export default function WebApp() {
               <span>{libraryLoading && query.trim() !== loadedQuery ? '正在搜索…' : `已加载 ${libraryTracks.length} / ${libraryTotal} 首`}</span>
               <span>点按曲目即可播放</span>
             </div>
-            <TrackList tracks={libraryTracks} currentTrack={currentTrack} isPlaying={isPlaying}
+            <TrackList tracks={libraryTracks} currentTrack={currentTrack} isPlaying={isPlaying} noMatchIds={noMatchIds}
               onPlay={index => startQueue(libraryTracks, index)} onDetail={setDetailTrack} />
             {libraryTracks.length < libraryTotal && (
               <button type="button" className="quiet-button web-load-more" data-testid="load-more"
@@ -690,7 +704,7 @@ export default function WebApp() {
           {selectionError && <ActionNotice title="暂时无法读取歌单" action={{ label: '重试', run: () => setSelectionReload(value => value + 1) }} />}
           {visibleTracks.length > 0 ? (
             <>
-              <TrackList tracks={renderedTracks} currentTrack={currentTrack} isPlaying={isPlaying}
+              <TrackList tracks={renderedTracks} currentTrack={currentTrack} isPlaying={isPlaying} noMatchIds={noMatchIds}
                 onPlay={index => startQueue(visibleTracks, index)} onDetail={setDetailTrack} />
               {renderedTracks.length < visibleTracks.length && (
                 <button type="button" className="quiet-button web-load-more"
@@ -798,6 +812,7 @@ export default function WebApp() {
               onLibraryChanged={updated => {
                 setLibraryReload(current => current + 1)
                 if (updated) mergeUpdatedTrack(updated)
+                void autoIdentification.refresh()
               }} />
           </section>
         ) : activeTab === 'library' ? renderLibrary() : activeTab === 'playlists' ? renderPlaylists()
@@ -908,11 +923,60 @@ export default function WebApp() {
           </form>
         </AppDialog>
       )}
-      {showAutoIdentificationReview && (
+      {scanResult && autoIdentificationDialog === null && (
+        <AppDialog title="音乐库更新结果" onClose={() => setScanResult(null)} footer={
+          <button type="button" className="primary-button" onClick={() => setScanResult(null)}>完成</button>
+        }>
+          <div className="web-auto-review" data-testid="library-scan-result">
+            <p className="web-auto-review-intro">扫描到 {scanResult.audioFilesFound} 首曲目 · 新增 {scanResult.addedTracks?.length ?? 0} 首 · 恢复入库 {scanResult.restoredTracks?.length ?? 0} 首</p>
+            {scanResult.issueCount > 0 && <p role="status">{scanResult.issueCount} 个扫描问题，部分曲目可能未处理。</p>}
+            {!scanResult.addedTracks || !scanResult.restoredTracks ? <p>当前服务版本不提供曲目变更明细。</p> :
+              !scanResult.addedTracks.length && !scanResult.restoredTracks.length ? <p>没有新增或恢复入库的曲目。</p> : (
+                <ul className="web-result-track-list">
+                  {[
+                    ...scanResult.addedTracks.map(track => ({ track, label: '新增' })),
+                    ...scanResult.restoredTracks.map(track => ({ track, label: '恢复入库' }))
+                  ].slice(0, scanResultLimit).map(({ track, label }) => <li key={track.id}>
+                    <strong>{track.title}</strong><span>{track.artist || '未知艺术家'} · {label}</span>
+                  </li>)}
+                </ul>
+              )}
+            {(scanResult.addedTracks?.length ?? 0) + (scanResult.restoredTracks?.length ?? 0) > scanResultLimit &&
+              <button type="button" className="quiet-button" onClick={() => setScanResultLimit(limit => limit + PAGE_SIZE)}>显示更多</button>}
+          </div>
+        </AppDialog>
+      )}
+      {autoIdentificationDialog === 'pending' && (
         <AutoIdentificationReview pending={autoIdentification.state.pending} resolving={autoIdentification.resolving}
           error={autoIdentification.error} onResolve={autoIdentification.resolve}
-          onClose={() => setShowAutoIdentificationReview(false)} onRefresh={autoIdentification.refresh}
+          onClose={() => setAutoIdentificationDialog(null)} onRefresh={autoIdentification.refresh}
           onDismissError={autoIdentification.clearError} />
+      )}
+      {autoIdentificationDialog === 'no-match' && (
+        <AppDialog title="自动识别未匹配" onClose={() => setAutoIdentificationDialog(null)} footer={
+          <button type="button" className="primary-button" onClick={() => setAutoIdentificationDialog(null)}>完成</button>
+        }>
+          <div className="web-auto-review" data-testid="auto-identification-no-match-dialog">
+            <p className="web-auto-review-intro">这些曲目已查过音频指纹，但没有找到匹配。以后播放时不会再自动查询，仍可以在曲目详情中手动识别。</p>
+            {autoIdentification.error && <ActionNotice title="未能更新识别记录" message={autoIdentification.error}
+              action={{ label: '重试', run: () => void autoIdentification.refresh() }} />}
+            {!noMatchTracks?.length ? <p role="status">当前没有未匹配的曲目。</p> : (
+              <ul className="web-result-track-list">
+                {noMatchTracks.slice(0, noMatchLimit).map(track => <li key={track.trackId}>
+                  <strong>{track.title}</strong><span>{track.artist || '未知艺术家'}</span>
+                  <button type="button" className="quiet-button web-result-track-detail" aria-label={`查看 ${track.title} 详情`} onClick={() => {
+                    void openTrackById(track.trackId).then(() => setAutoIdentificationDialog(null)).catch(error => {
+                      setAutoIdentificationDialog(null)
+                      setNotice({ title: '未能打开曲目详情', message: readableRequestError(error), tone: 'error' })
+                    })
+                  }}>详情</button>
+                </li>)}
+              </ul>
+            )}
+            {(noMatchTracks?.length ?? 0) > noMatchLimit && <button type="button" className="quiet-button"
+              onClick={() => setNoMatchLimit(limit => limit + PAGE_SIZE)}>显示更多</button>}
+          </div>
+        </AppDialog>
       )}
       {notice && <div className="web-toast"><ActionNotice {...notice} onDismiss={() => setNotice(null)} /></div>}
     </div>

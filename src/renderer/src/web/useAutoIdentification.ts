@@ -29,7 +29,7 @@ export default function useAutoIdentification(
   onTrackUpdated: (track: Track) => void,
   isTrackPlaying: (trackId: string) => boolean
 ) {
-  const [state, setState] = useState<AutoIdentificationState>({ enabled: false, pending: [] })
+  const [state, setState] = useState<AutoIdentificationState>({ enabled: false, pending: [], noMatch: [] })
   const [loading, setLoading] = useState(true)
   const [toggleBusy, setToggleBusy] = useState(false)
   const [resolving, setResolving] = useState<AutoIdentificationResolution | null>(null)
@@ -169,7 +169,8 @@ export default function useAutoIdentification(
       return
     }
     if (!stateRef.current.enabled || track.identified) return
-    if (stateRef.current.pending.some(item => item.trackId === track.id)) {
+    if (stateRef.current.pending.some(item => item.trackId === track.id) ||
+        stateRef.current.noMatch?.some(item => item.trackId === track.id)) {
       attemptedTrackIdRef.current = track.id
       return
     }

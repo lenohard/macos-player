@@ -5,6 +5,7 @@ import type {
   AutoIdentificationMutation,
   AutoIdentificationPending,
   AutoIdentificationState,
+  AutoIdentificationTrack,
   MusicBrainzCandidate,
   Track,
   TrackDetail,
@@ -20,9 +21,10 @@ import type {
  *   同一时刻只发起一次自动请求（避免与前端/手工识别抢占），忙时返回 429 供前端退避。
  * - 识别候选绝不自动猜：只有「唯一候选、得分 >=95、题名与艺术家齐全、结果完整
  *   （无 incomplete）」时才自动写入；否则保留完整候选列表进入待确认；
- *   零候选走 no-result 冷却，不进待确认。
- * - 暂时性错误（网络/限流等）不写任何持久记录，不打冷却，允许随后重试。
- * - 无匹配（AcoustID 正常返回但 0 候选）持久记录 no-result + 冷却，避免每次播放重查。
+ * - 零候选走 no-result 永久无匹配，不进待确认。
+ * - 暂时性错误（网络/限流等）与 incomplete 结果不写任何持久记录，不计为无匹配，允许随后重试。
+ * - 无匹配（AcoustID 正常返回但 0 候选、结果完整）永久记录 no-result，之后不再自动重查
+ *   （含历史冷却已过期的旧行）；旧版本回滚兼容见 NO_MATCH_SENTINEL_AT。
  * - 开关关闭：保留队列与持久记录，不写尚未完成的自动结果（以启用代数判定，
  *   过渡期 OFF→ON 后也不落地旧请求的结果）；正在进行的请求不落地。
  * - resolve 只接受 pending 中实际存的候选 recordingId（null = 忽略），且绝不覆盖
@@ -46,8 +48,11 @@ CREATE TABLE IF NOT EXISTS auto_identification_settings (
   value TEXT NOT NULL
 )
 `
-/** 无匹配冷却：一次播放会话内重播不重查；约一天后可重试（曲库可能新增元数据）。 */
-const NO_RESULT_COOLDOWN_MS = 20 * 60 * 60 * 1000
+/**
+ * 无匹配行 next_attempt_at 写入的远期哨兵：新版本对 no-result 一律跳过（不看此列），
+ * 仅为旧版本回滚后仍按「冷却未到期」跳过，避免回滚期间重查。
+ */
+const NO_MATCH_SENTINEL_AT = 4102444800000 // 2100-01-01T00:00:00Z
 /** 自动应用门槛：唯一候选 + 分数下限 + 题名/艺术家齐全 + 结果完整。 */
 const AUTO_APPLY_MIN_SCORE = 95
 const TRACK_ID_PATTERN = /^[0-9a-f-]{36}$/i
@@ -57,9 +62,8 @@ export interface AutoIdentificationDeps {
   identify: (track: TrackDetail) => Promise<TrackIdentificationResult>
   /** 数据目录（web-service 传 getDataDir()；测试传临时目录）。 */
   dataDir: string
-  /** 测试注入：时间源与冷却时长。 */
+  /** 测试注入：时间源。 */
   now?: () => number
-  noResultCooldownMs?: number
 }
 
 type PersistState = 'active' | 'no-result' | 'ignored'
@@ -111,7 +115,6 @@ function toTrack(row: TrackRow): Track {
 }
 
 export class AutoIdentificationService {
-  private readonly cooldownMs: number
   private readonly now: () => number
   private readonly db: DatabaseSync
   private enabled: boolean
@@ -126,7 +129,6 @@ export class AutoIdentificationService {
   constructor(library: LibraryService, deps: AutoIdentificationDeps) {
     this.library = library
     this.deps = deps
-    this.cooldownMs = Math.max(0, Math.floor(deps.noResultCooldownMs ?? NO_RESULT_COOLDOWN_MS))
     this.now = deps.now ?? Date.now
     this.db = new DatabaseSync(join(deps.dataDir, 'auto-identification.sqlite'))
     this.db.exec('PRAGMA journal_mode = WAL')
@@ -143,8 +145,9 @@ export class AutoIdentificationService {
   }
 
   state(): AutoIdentificationState {
-    // 只遍历 active 行（预期数量小）：行无效（曲目已删除/手工识别）时顺带删除，
-    // 不全表扫描 no-result/ignored 历史；同一曲目也只查一次。
+    // active 行（预期数量小）：行无效（曲目已删除/手工识别）时顺带删除。
+    // no-result 行需返回到 noMatch：只展示仍存在且未识别的曲目（已删除/已手工
+    // 识别的条目不展示，但保留行以免曲目恢复后重查）。ignored 历史不全表扫描。
     const pending: AutoIdentificationPending[] = []
     for (const row of this.activeRows()) {
       const track = this.library.getTrackRow(row.track_id)
@@ -155,7 +158,13 @@ export class AutoIdentificationService {
       const result = parsePersistedResult(row.result_json)
       if (result) pending.push({ trackId: row.track_id, title: track.title, artist: track.artist, result })
     }
-    return { enabled: this.enabled, pending }
+    const noMatch: AutoIdentificationTrack[] = []
+    for (const row of this.noResultRows()) {
+      const track = this.library.getTrackRow(row.track_id)
+      if (!track || track.mb_recording_id) continue
+      noMatch.push({ trackId: row.track_id, title: track.title, artist: track.artist })
+    }
+    return { enabled: this.enabled, pending, noMatch }
   }
 
   setEnabled(enabled: boolean): AutoIdentificationState {
@@ -186,8 +195,9 @@ export class AutoIdentificationService {
       throw new AutoIdentificationError('曲目不存在或不是本地曲目。', 404)
     }
     const persisted = this.rowOf(trackId)
+    // no-result 永久跳过：不看 next_attempt_at（旧冷却行/已到期行同样不再自动重查）。
     if (track.mbRecordingId || persisted?.state === 'active' || persisted?.state === 'ignored' ||
-        (persisted?.state === 'no-result' && (persisted.next_attempt_at ?? 0) > this.now()) || !this.enabled) {
+        persisted?.state === 'no-result' || !this.enabled) {
       return { state: this.state() }
     }
 
@@ -277,6 +287,13 @@ export class AutoIdentificationService {
     ).all() as unknown as PersistRow[]
   }
 
+  private noResultRows(): PersistRow[] {
+    return this.db.prepare(
+      `SELECT track_id, state, result_json, next_attempt_at, updated_at
+       FROM auto_identification_persist WHERE state = 'no-result' ORDER BY updated_at DESC`
+    ).all() as unknown as PersistRow[]
+  }
+
   private rowOf(trackId: string): PersistRow | undefined {
     return this.db.prepare(
       `SELECT track_id, state, result_json, next_attempt_at, updated_at
@@ -302,13 +319,13 @@ export class AutoIdentificationService {
 
   /**
    * 识别结果落地：唯一高分完整候选 → 自动写入；否则（多候选/无候选/唯一但不达标）
-   * 记录待确认或 no-result 冷却。
+   * 记录待确认或 no-result 永久无匹配。
    */
   private absorbResult(trackId: string, result: TrackIdentificationResult): void {
     if (!result.candidates.length) {
       // 已有待确认结果时，空结果覆盖会丢数据；保持原记录。
       if (this.rowOf(trackId)?.state !== 'active') {
-        this.upsert(trackId, 'no-result', null, this.now() + this.cooldownMs)
+        this.upsert(trackId, 'no-result', null, NO_MATCH_SENTINEL_AT)
       }
       return
     }

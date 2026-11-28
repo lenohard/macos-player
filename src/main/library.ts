@@ -77,6 +77,26 @@ export interface RemovedTrackInfo {
   path: string
 }
 
+/**
+ * 一次本地 upsert 的结果：`added` 为新插入、`restored` 为墓碑行重新出现、
+ * `unchanged` 为已知活跃行仅刷新存在时间、`skipped` 为正在删除或文件不可恢复。
+ */
+export type LocalTrackWriteStatus = 'added' | 'restored' | 'unchanged' | 'skipped'
+
+export interface LocalTrackWriteResult {
+  track: Track
+  status: LocalTrackWriteStatus
+}
+
+/** 一批本地 upsert 中真正发生变化的曲目（未变化的重复发现不计入）。 */
+export interface LocalTracksBatchResult {
+  added: Track[]
+  restored: Track[]
+}
+
+/** 曲目列表排序：默认按标题；`newest` 按入库时间倒序（网页「所有歌曲」）。 */
+export type TrackListOrder = 'title' | 'newest'
+
 export interface TrackEditInput {
   title: string
   artist: string | null
@@ -307,7 +327,8 @@ export class LibraryService {
     offset: number,
     limit: number,
     search = '',
-    identified: 'all' | 'identified' | 'unidentified' = 'all'
+    identified: 'all' | 'identified' | 'unidentified' = 'all',
+    order: TrackListOrder = 'title'
   ): TracksPage {
     const trimmed = search.trim()
     const params: Array<string | number> = []
@@ -328,12 +349,17 @@ export class LibraryService {
       `SELECT COUNT(*) AS count FROM tracks WHERE ${where}`
     ).get(...params) as { count: number }
 
+    // created_at 为入库时间：恢复的墓碑行保留原值，所以不会因为文件被恢复而跳到最前。
+    // 同一毫秒批量入库的行按 path、再按 id 排序，避免翻页时抖动。
+    const orderBy = order === 'newest'
+      ? 'created_at DESC, path COLLATE NOCASE ASC, id ASC'
+      : 'title COLLATE NOCASE ASC'
     params.push(limit, offset)
     const rows = this.db.prepare(`
       SELECT ${TRACK_COLUMNS}
       FROM tracks
       WHERE ${where}
-      ORDER BY title COLLATE NOCASE ASC
+      ORDER BY ${orderBy}
       LIMIT ? OFFSET ?
     `).all(...params) as unknown as TrackRow[]
 
@@ -361,13 +387,23 @@ export class LibraryService {
     return rows.map(rowToTrack)
   }
 
-  upsertLocalTracksBatch(filePaths: string[]): void {
+  upsertLocalTracksBatch(filePaths: string[]): LocalTracksBatchResult {
+    const result: LocalTracksBatchResult = { added: [], restored: [] }
     runInTransaction(this.db, () => {
-      for (const filePath of filePaths) this.upsertLocalTrack(filePath)
+      for (const filePath of filePaths) {
+        const { track, status } = this.writeLocalTrack(filePath)
+        if (status === 'added') result.added.push(track)
+        else if (status === 'restored') result.restored.push(track)
+      }
     })
+    return result
   }
 
   upsertLocalTrack(filePath: string): Track {
+    return this.writeLocalTrack(filePath).track
+  }
+
+  private writeLocalTrack(filePath: string): LocalTrackWriteResult {
     const now = Date.now()
     const title = basename(filePath, extname(filePath))
     const existing = this.db.prepare(`
@@ -383,12 +419,16 @@ export class LibraryService {
       const deleting = this.db.prepare('SELECT 1 FROM local_track_delete_intents WHERE track_id = ?').get(existing.id)
       const canUpsert = !deleting && !this.pendingLocalDeletes.has(filePath) &&
         (existing.is_deleted === 0 || canRestoreLocalTrackFile(filePath))
-      if (canUpsert) {
-        this.db.prepare(`
-          UPDATE tracks SET updated_at = ?, is_deleted = 0 WHERE id = ?
-        `).run(now, existing.id)
+      if (!canUpsert) return { track: rowToTrack(existing), status: 'skipped' }
+      // 只刷新存在时间与墓碑标志：标题/艺术家/专辑/封面/MusicBrainz id 等历史元数据
+      // 与 created_at 一律保留，恢复的曲目仍按原始入库时间排序。
+      this.db.prepare(`
+        UPDATE tracks SET updated_at = ?, is_deleted = 0 WHERE id = ?
+      `).run(now, existing.id)
+      return {
+        track: rowToTrack(existing),
+        status: existing.is_deleted === 0 ? 'unchanged' : 'restored'
       }
-      return rowToTrack(existing)
     }
 
     const id = randomUUID()
@@ -400,7 +440,7 @@ export class LibraryService {
     `).run(id, filePath, title, now, now, now)
     const row = this.getTrackRow(id)
     if (!row) throw new Error('无法保存本地曲目。')
-    return rowToTrack(row)
+    return { track: rowToTrack(row), status: 'added' }
   }
 
   /**

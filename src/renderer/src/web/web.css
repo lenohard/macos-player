@@ -276,6 +276,13 @@ button.web-connection {
   border-radius: 999px;
 }
 
+.web-track-no-match { color: var(--muted); background: var(--surface-solid); white-space: nowrap; }
+.web-result-track-list { list-style: none; margin: 0 0 12px; padding: 0; }
+.web-result-track-list > li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 8px 0; }
+.web-result-track-list > li + li { border-top: 1px solid var(--border); }
+.web-result-track-list span { color: var(--muted); font-size: 12px; }
+.web-result-track-detail { margin-inline-start: auto; }
+
 .web-auto-playback-message {
   margin: 10px 0 0;
   color: var(--muted);
@@ -452,7 +459,14 @@ button.web-connection {
 }
 
 .web-track-list li:last-child { border-bottom: 0; }
-.web-track-list li.is-current { background: var(--accent-soft); }
+.web-track-list li.is-current {
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+  box-shadow: inset 3px 0 var(--accent);
+}
+
+@media (hover: hover) {
+  .web-track-list li:not(.is-current):hover { background: color-mix(in srgb, currentColor 3%, transparent); }
+}
 
 .web-track-play {
   display: grid;
@@ -518,7 +532,6 @@ button.web-connection {
   border-radius: 7px;
 }
 
-.web-track-play:active,
 .web-track-detail:active,
 .web-playlist-card:active { background: var(--accent-soft); }
 
@@ -811,7 +824,7 @@ button.web-connection {
   .web-track-play { min-height: 60px; padding-left: 14px; }
   .web-track-list li { grid-template-columns: minmax(0, 1fr) 64px; }
   .web-track-detail { justify-self: center; }
-  .web-track-play:hover, .web-track-detail:hover, .web-playlist-card:hover { background: var(--accent-soft); }
+  .web-track-detail:hover, .web-playlist-card:hover { background: var(--accent-soft); }
 
   .web-shell > .player-bar {
     grid-template-columns: minmax(100px, 1fr) minmax(300px, 1.6fr) minmax(86px, .65fr);

@@ -280,7 +280,9 @@ async function handleRequest(
         return jsonReply(res, 400, { error: '无效的识别状态筛选条件。' })
       }
       return jsonReply(res, 200, ctx.library.listTracksPage(sourceId, offset, limit,
-        url.searchParams.get('q') ?? '', identifiedParam as 'all' | 'identified' | 'unidentified'))
+        url.searchParams.get('q') ?? '', identifiedParam as 'all' | 'identified' | 'unidentified',
+        // 网页「所有歌曲」按入库时间倒序（最新添加在前）；桌面/CLI 保持按标题排序。
+        desktop ? 'title' : 'newest'))
     }
     const identifyMatch = /^\/tracks\/([0-9a-f-]{36})\/identify$/i.exec(path)
     if (identifyMatch && method === 'GET') {
@@ -349,14 +351,21 @@ async function handleRequest(
       }
       try {
         const result = await ctx.rescanLocalLibrary()
-        // 响应只回数量汇总：目录与 issue 明细含路径，仅写入服务端日志。
+        // 响应只回数量汇总 + 本次新增/恢复的曲目（仅 id/标题/艺术家）；
+        // 目录与 issue 明细含路径，仅写入服务端日志。
         return jsonReply(res, 200, {
           ok: true,
           directoriesScanned: result.directoriesScanned,
           audioFilesFound: result.audioFilesFound,
           tracksUpserted: result.tracksUpserted,
           skippedSymlinks: result.skippedSymlinks,
-          issueCount: result.issues.length
+          issueCount: result.issues.length,
+          addedTracks: result.addedTracks.map(track => ({
+            id: track.id, title: track.title, artist: track.artist
+          })),
+          restoredTracks: result.restoredTracks.map(track => ({
+            id: track.id, title: track.title, artist: track.artist
+          }))
         })
       } catch (error) {
         const message = error instanceof Error ? error.message : '扫描失败。'

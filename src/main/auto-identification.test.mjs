@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { AutoIdentificationError, AutoIdentificationService } from './auto-identification.ts'
 
 // 隔离单测：不触网、不依赖 electron。库用最小 mock（duck-typed），SQLite 落临时目录。
@@ -70,8 +71,7 @@ function makeService(library, opts = {}) {
   const service = new AutoIdentificationService(library, {
     identify: async track => { calls.push(track.id); return respond(track) },
     dataDir: dir,
-    now: () => clock.now,
-    noResultCooldownMs: opts.cooldownMs ?? 1000
+    now: () => clock.now
   })
   return {
     service, dir, clock, calls,
@@ -87,7 +87,7 @@ test('默认关闭：play 不识别，GET 返回空 pending', async () => {
   try {
     const mutation = await harness.service.identifyPlaying(TRACK_ID)
     assert.equal(harness.calls.length, 0)
-    assert.deepEqual(mutation, { state: { enabled: false, pending: [] } })
+    assert.deepEqual(mutation, { state: { enabled: false, pending: [], noMatch: [] } })
     assert.equal(mutation.track, undefined)
   } finally { harness.cleanup() }
 })
@@ -138,22 +138,105 @@ test('多候选保留完整结果，绝不自动猜', async () => {
   } finally { harness.cleanup() }
 })
 
-test('零结果记录 no-result 并冷却，冷却后可重试', async () => {
-  const harness = makeService(makeLibrary([makeRow()]))
+test('零结果 = 永久无匹配：同会话/跨时间/重启后都不再自动重查', async () => {
+  const library = makeLibrary([makeRow({ title: 'unmatched', artist: 'Someone' })])
+  const dataDir = mkdtempSync(join(tmpdir(), 'auto-id-test-'))
+  const harness = makeService(library, { dataDir })
   try {
     harness.service.setEnabled(true)
     harness.respond(() => result([]))
     await harness.service.identifyPlaying(TRACK_ID)
     assert.equal(harness.calls.length, 1)
+    // noMatch 返回现有曲目的题名/艺术家，形状只有这三个字段
+    assert.deepEqual(harness.service.state().noMatch,
+      [{ trackId: TRACK_ID, title: 'unmatched', artist: 'Someone' }])
+    // 同会话重播：不重查
     await harness.service.identifyPlaying(TRACK_ID)
-    assert.equal(harness.calls.length, 1) // 冷却期内不重查
-    harness.clock.now += 1001 // 冷却结束
+    assert.equal(harness.calls.length, 1)
+    // 时间推进到远超旧版冷却（20 小时）：仍不重查
+    harness.clock.now += 100 * 24 * 60 * 60 * 1000
+    await harness.service.identifyPlaying(TRACK_ID)
+    assert.equal(harness.calls.length, 1)
+    // 重启（新实例同 dataDir）后：仍不重查，noMatch 持久化
+    harness.service.close()
+    const calls = []
+    const reborn = new AutoIdentificationService(library, {
+      identify: async track => { calls.push(track.id); return result([]) },
+      dataDir,
+      now: () => harness.clock.now
+    })
+    await reborn.identifyPlaying(TRACK_ID)
+    assert.equal(calls.length, 0)
+    assert.deepEqual(reborn.state().noMatch,
+      [{ trackId: TRACK_ID, title: 'unmatched', artist: 'Someone' }])
+    reborn.close()
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('旧版冷却已过期或为 NULL 的 no-result 行：新版本仍永久跳过', async () => {
+  const LEGACY_EXPIRED = TRACK_ID
+  const LEGACY_NULL = '66666666-6666-4666-8666-666666666666'
+  const library = makeLibrary([
+    makeRow({ title: 'legacy-expired', artist: 'Old' }),
+    makeRow({ id: LEGACY_NULL, title: 'legacy-null', artist: 'Old' })
+  ])
+  const dataDir = mkdtempSync(join(tmpdir(), 'auto-id-test-'))
+  const harness = makeService(library, { dataDir })
+  harness.service.close()
+  const db = new DatabaseSync(join(dataDir, 'auto-identification.sqlite'))
+  db.prepare(`
+    INSERT INTO auto_identification_persist (track_id, state, result_json, next_attempt_at, updated_at)
+    VALUES (?, 'no-result', NULL, ?, ?)
+  `).run(LEGACY_EXPIRED, harness.clock.now - 1, harness.clock.now - 1)
+  db.prepare(`
+    INSERT INTO auto_identification_persist (track_id, state, result_json, next_attempt_at, updated_at)
+    VALUES (?, 'no-result', NULL, NULL, ?)
+  `).run(LEGACY_NULL, harness.clock.now - 1)
+  db.close()
+  const calls = []
+  const reborn = new AutoIdentificationService(library, {
+    identify: async track => { calls.push(track.id); return result([]) },
+    dataDir,
+    now: () => harness.clock.now
+  })
+  try {
+    await reborn.identifyPlaying(LEGACY_EXPIRED)
+    await reborn.identifyPlaying(LEGACY_NULL)
+    assert.equal(calls.length, 0) // 不看 next_attempt_at，一律跳过
+    assert.deepEqual(reborn.state().noMatch.map(item => item.trackId).sort(),
+      [LEGACY_EXPIRED, LEGACY_NULL].sort())
+  } finally {
+    reborn.close()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('无匹配行被手工识别或曲目删除：noMatch 隐藏该条且不重查', async () => {
+  const library = makeLibrary([
+    makeRow({ title: 'manual-later' }),
+    makeRow({ id: '66666666-6666-4666-8666-666666666666', title: 'deleted-later' })
+  ])
+  const harness = makeService(library)
+  try {
+    harness.service.setEnabled(true)
+    harness.respond(() => result([]))
+    await harness.service.identifyPlaying(TRACK_ID)
+    await harness.service.identifyPlaying('66666666-6666-4666-8666-666666666666')
+    assert.equal(harness.calls.length, 2)
+    assert.equal(harness.service.state().noMatch.length, 2)
+    // 手工识别 / 删除：noMatch 不再展示
+    library.tracks.get(TRACK_ID).mb_recording_id = 'abcdefab-cdef-4cde-8def-abcdefabcdef'
+    library.tracks.delete('66666666-6666-4666-8666-666666666666')
+    assert.equal(harness.service.state().noMatch.length, 0)
+    // 手工识别过的曲目重播：仍不触发自动识别
     await harness.service.identifyPlaying(TRACK_ID)
     assert.equal(harness.calls.length, 2)
   } finally { harness.cleanup() }
 })
 
-test('暂时性错误不落任何持久记录，可立即重试', async () => {
+test('暂时性错误不落任何持久记录，可立即重试且不计为无匹配', async () => {
   const harness = makeService(makeLibrary([makeRow()]))
   try {
     harness.service.setEnabled(true)
@@ -161,6 +244,7 @@ test('暂时性错误不落任何持久记录，可立即重试', async () => {
     await assert.rejects(harness.service.identifyPlaying(TRACK_ID))
     await assert.rejects(harness.service.identifyPlaying(TRACK_ID)) // 未冷却，可再试
     assert.equal(harness.calls.length, 2)
+    assert.equal(harness.service.state().noMatch.length, 0) // 不计为无匹配
     // 换成正常结果后成功
     harness.respond(() => result([candidate()]))
     const mutation = await harness.service.identifyPlaying(TRACK_ID)
@@ -168,7 +252,7 @@ test('暂时性错误不落任何持久记录，可立即重试', async () => {
   } finally { harness.cleanup() }
 })
 
-test('incomplete 且 0/1 候选不落地不冷却', async () => {
+test('incomplete 且 0/1 候选不落地不冷却，也不计为无匹配', async () => {
   const harness = makeService(makeLibrary([makeRow()]))
   try {
     harness.service.setEnabled(true)
@@ -178,6 +262,7 @@ test('incomplete 且 0/1 候选不落地不冷却', async () => {
     await harness.service.identifyPlaying(TRACK_ID)
     assert.equal(harness.calls.length, 2) // 都未冷却
     assert.equal(harness.service.state().pending.length, 0)
+    assert.equal(harness.service.state().noMatch.length, 0) // incomplete 不算无匹配
     // incomplete 多候选可保留
     harness.respond(() => result([candidate(), candidate({ id: '55555555-5555-4555-8555-555555555555' })], { incomplete: true }))
     const mutation = await harness.service.identifyPlaying(TRACK_ID)
@@ -255,8 +340,7 @@ test('resolve null 忽略后不再自动识别；持久化跨实例', async () =
     const reborn = new AutoIdentificationService(library, {
       identify: async () => result([candidate()]),
       dataDir,
-      now: () => harness.clock.now,
-      noResultCooldownMs: 1000
+      now: () => harness.clock.now
     })
     assert.equal(reborn.state().enabled, true)
     await reborn.identifyPlaying(TRACK_ID)

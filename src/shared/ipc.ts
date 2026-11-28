@@ -151,16 +151,20 @@ export interface TrackIdentificationResult {
   notice?: string
 }
 
-export interface AutoIdentificationPending {
+export interface AutoIdentificationTrack {
   trackId: string
   title: string
   artist: string | null
+}
+
+export interface AutoIdentificationPending extends AutoIdentificationTrack {
   result: TrackIdentificationResult
 }
 
 export interface AutoIdentificationState {
   enabled: boolean
   pending: AutoIdentificationPending[]
+  noMatch: AutoIdentificationTrack[]
 }
 
 export interface AutoIdentificationMutation {
@@ -313,13 +317,21 @@ export interface SyncProgress {
   message?: string
 }
 
-/** Web 模式手动重扫本地音乐目录的结果（与 /library/rescan 响应一致，仅数量汇总，无路径明细）。 */
+export interface LocalLibraryScanTrack {
+  id: string
+  title: string
+  artist: string | null
+}
+
+/** Web 手动扫描结果。曲目明细不含本机路径。 */
 export interface LocalLibraryScanSummary {
   directoriesScanned: number
   audioFilesFound: number
   tracksUpserted: number
   skippedSymlinks: number
   issueCount: number
+  addedTracks: LocalLibraryScanTrack[]
+  restoredTracks: LocalLibraryScanTrack[]
 }
 
 export type UpdateStatus =
