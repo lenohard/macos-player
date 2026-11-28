@@ -13,6 +13,7 @@ module.exports = defineConfig({
   renderer: {
     root: 'src/renderer',
     publicDir: 'web-public',
+    base: './',
     build: {
       outDir: 'out/web/renderer',
       rollupOptions: {

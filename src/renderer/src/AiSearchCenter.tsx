@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { IPCApi, SongInfoMeta, SongInfoTask } from '@shared/ipc'
 import ActionNotice from './ActionNotice'
 import AppDialog from './AppDialog'
@@ -18,6 +18,7 @@ interface AiSearchCenterProps {
   onRefresh: () => void
   onOpenTrack: (id: string) => Promise<void>
   onOpenSettings?: () => void
+  renderIcon?: (name: 'refresh-cw' | 'search', className?: string) => ReactNode
 }
 
 type CenterTab = 'running' | 'history'
@@ -90,6 +91,7 @@ export default function AiSearchCenter({
   onRefresh,
   onOpenTrack,
   onOpenSettings,
+  renderIcon,
   api = window.api,
   initialTab = 'running'
 }: AiSearchCenterProps) {
@@ -494,9 +496,9 @@ export default function AiSearchCenter({
           </button>
         </div>
         <button type="button" className="quiet-button ai-refresh-button" disabled={loading} onClick={refresh}>
-          <svg className={loading ? 'is-spinning' : ''} viewBox="0 0 16 16" aria-hidden="true">
+          {renderIcon ? renderIcon('refresh-cw', loading ? 'is-spinning' : '') : <svg className={loading ? 'is-spinning' : ''} viewBox="0 0 16 16" aria-hidden="true">
             <path d="M13.2 5.1A5.6 5.6 0 1 0 13 11M13.2 5.1V1.9m0 3.2H10" />
-          </svg>
+          </svg>}
           {loading ? '更新中' : '刷新'}
         </button>
       </div>
@@ -520,9 +522,9 @@ export default function AiSearchCenter({
       {activeTab === 'history' && hasTasks && (
         <div className="ai-history-filters">
           <div className="search-field ai-history-search">
-            <svg className="search-field-icon" viewBox="0 0 16 16" aria-hidden="true">
+            {renderIcon ? renderIcon('search', 'search-field-icon') : <svg className="search-field-icon" viewBox="0 0 16 16" aria-hidden="true">
               <circle cx="7" cy="7" r="4.2" /><path d="m10.2 10.2 3 3" />
-            </svg>
+            </svg>}
             <input
               type="search"
               value={historyQuery}

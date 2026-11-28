@@ -125,15 +125,25 @@ button.web-connection {
   background: var(--accent-soft);
 }
 
-.web-navigation svg {
-  width: 21px;
-  height: 21px;
-  fill: none;
-  stroke: currentColor;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  stroke-width: 1.6;
+.web-icon {
+  display: inline-block;
+  flex-shrink: 0;
+  width: 1em;
+  height: 1em;
+  background-color: currentColor;
+  mask: var(--web-icon) center / contain no-repeat;
 }
+
+.web-icon-music-note { --web-icon: url(/icons/music-note.svg); }
+.web-icon-list-music { --web-icon: url(/icons/list-music.svg); }
+.web-icon-sparkles { --web-icon: url(/icons/sparkles.svg); }
+.web-icon-settings { --web-icon: url(/icons/settings.svg); }
+.web-icon-search { --web-icon: url(/icons/search.svg); }
+.web-icon-refresh-cw { --web-icon: url(/icons/refresh-cw.svg); }
+
+.web-navigation .web-icon { width: 21px; height: 21px; }
+.ai-refresh-button .web-icon { width: 14px; height: 14px; }
+.ai-refresh-button .web-icon.is-spinning { animation: ai-center-spin 900ms linear infinite; }
 
 .web-main {
   grid-area: main;
@@ -370,14 +380,10 @@ button.web-connection {
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
-.web-search > svg {
+.web-search > .web-icon {
   width: 18px;
   height: 18px;
-  flex: 0 0 auto;
-  fill: none;
-  stroke: var(--muted);
-  stroke-linecap: round;
-  stroke-width: 1.5;
+  color: var(--muted);
 }
 
 .web-search input {
@@ -799,7 +805,7 @@ button.web-connection {
     border-right: 1px solid var(--border);
   }
   .web-navigation button { min-height: 46px; flex-direction: row; justify-content: flex-start; gap: 11px; padding: 0 13px; font-size: 12px; }
-  .web-navigation svg { width: 19px; height: 19px; }
+  .web-navigation .web-icon { width: 19px; height: 19px; }
   .web-page { padding: 30px 30px 38px; }
   .web-search { max-width: 520px; }
   .web-track-play { min-height: 60px; padding-left: 14px; }

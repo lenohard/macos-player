@@ -14,7 +14,7 @@ const STATIC_TYPES: Record<string, string> = {
 
 export async function serveWebAsset(pathname: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const asset = pathname === '/web/' ? 'web.html' : pathname.slice('/web/'.length)
-  if (!['web.html', 'corner-logo.png'].includes(asset) && !/^assets\/[\w-]+\.(?:js|css)$/.test(asset)) {
+  if (!['web.html', 'corner-logo.png'].includes(asset) && !/^assets\/[\w-]+\.(?:js|css)$/.test(asset) && !/^icons\/(?:music-note|list-music|sparkles|settings|search|refresh-cw)\.svg$/.test(asset)) {
     res.writeHead(404).end()
     return
   }

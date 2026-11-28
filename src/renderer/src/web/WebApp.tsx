@@ -85,17 +85,13 @@ function TrackList({ tracks, currentTrack, isPlaying, onPlay, onDetail }: {
   )
 }
 
-function NavIcon({ tab }: { tab: Tab }) {
-  if (tab === 'library') {
-    return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V6l10-2v12M9 9l10-2" /><circle cx="6" cy="18" r="3" /><circle cx="16" cy="16" r="3" /></svg>
-  }
-  if (tab === 'playlists') {
-    return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h11M4 11h11M4 16h7M17 16V6l4 1M17 16a3 3 0 1 0 3 3" /></svg>
-  }
-  if (tab === 'ai') {
-    return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 1.6 5.4L19 10l-5.4 1.6L12 17l-1.6-5.4L5 10l5.4-1.6L12 3ZM19 16l.7 2.3L22 19l-2.3.7L19 22l-.7-2.3L16 19l2.3-.7L19 16Z" /></svg>
-  }
-  return <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3" /><path d="M21.7 13.5v-3l-2-.6a7 7 0 0 0-.8-1.8l1-1.8-2.2-2.2-1.8 1a7 7 0 0 0-1.8-.8l-.6-2h-3l-.6 2a7 7 0 0 0-1.8.8l-1.8-1-2.2 2.2 1 1.8a7 7 0 0 0-.8 1.8l-2 .6v3l2 .6a7 7 0 0 0 .8 1.8l-1 1.8 2.2 2.2 1.8-1a7 7 0 0 0 1.8.8l.6 2h3l.6-2a7 7 0 0 0 1.8-.8l1.8 1 2.2-2.2-1-1.8a7 7 0 0 0 .8-1.8l2-.6Z" /></svg>
+const NAV_ICON = { library: 'music-note', playlists: 'list-music', ai: 'sparkles', settings: 'settings' } as const
+
+function WebIcon({ name, className = '' }: {
+  name: typeof NAV_ICON[Tab] | 'search' | 'refresh-cw'
+  className?: string
+}) {
+  return <span className={`web-icon web-icon-${name} ${className}`} aria-hidden="true" />
 }
 
 export default function WebApp() {
@@ -633,7 +629,7 @@ export default function WebApp() {
           ))}
         </div>
         <label className="web-search">
-          <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5" /><path d="m13 13 4 4" /></svg>
+          <WebIcon name="search" />
           <span className="web-sr-only">搜索音乐库</span>
           <input type="search" value={query} placeholder="搜索歌名或艺术家" onChange={event => setQuery(event.target.value)} />
           {query && <button type="button" aria-label="清除搜索" onClick={() => setQuery('')}>×</button>}
@@ -749,7 +745,8 @@ export default function WebApp() {
         </div>
         <AiSearchCenter key={aiViewKey} initialTab={aiInitialTab} api={api}
           tasks={aiTasks} loading={aiLoading} loadError={aiLoadError}
-          onRefresh={refreshAiTasks} onOpenTrack={openTrackById} />
+          onRefresh={refreshAiTasks} onOpenTrack={openTrackById}
+          renderIcon={(name, className) => <WebIcon name={name} className={className} />} />
       </section>
     )
   }
@@ -773,7 +770,7 @@ export default function WebApp() {
         {(['library', 'playlists', 'ai', 'settings'] as Tab[]).map(tab => (
           <button type="button" key={tab} data-testid={`nav-${tab}`} aria-current={activeTab === tab && !detailTrack ? 'page' : undefined}
             className={activeTab === tab ? 'is-active' : ''} onClick={() => { setActiveTab(tab); setDetailTrack(null) }}>
-            <NavIcon tab={tab} /><span>{tab === 'library' ? '音乐库' : tab === 'playlists' ? '歌单' : tab === 'ai' ? 'AI' : '设置'}</span>
+            <WebIcon name={NAV_ICON[tab]} /><span>{tab === 'library' ? '音乐库' : tab === 'playlists' ? '歌单' : tab === 'ai' ? 'AI' : '设置'}</span>
           </button>
         ))}
       </nav>
