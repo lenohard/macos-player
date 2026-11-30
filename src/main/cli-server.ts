@@ -2,12 +2,12 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'http'
 import { mkdirSync, renameSync, writeFileSync, unlinkSync } from 'fs'
 import { randomBytes, timingSafeEqual } from 'crypto'
 import { join } from 'path'
-import { rowToTrack, type LibraryService, type TrackEditInput } from './library'
+import { rowToTrack, type LibraryService } from './library'
 import { LocalTrackFileError } from './local-track-file'
 import type { LocalLibraryScanResult } from './local-library-scan'
 import { FingerprintError } from './acoustid'
 import { identifyMethod, identifyTrack } from './track-identification'
-import type { BaiduImportResult, PlaybackState, RemoteCommand, Track, TrackIdentification } from '../shared/ipc'
+import type { BaiduImportResult, PlaybackState, RemoteCommand, Track, TrackEditInput, TrackIdentification } from '../shared/ipc'
 import type { SongInfoService } from './song-info'
 import { downloadTrack, type DownloadTrackDeps } from './download'
 import { audioContentType, streamLocalAudio } from './track-stream'
@@ -171,7 +171,7 @@ function localTrackMutationErrorStatus(error: unknown): number {
   if (error instanceof LocalTrackFileError) return error.statusCode
   const message = error instanceof Error ? error.message : String(error)
   if (message.includes('不存在')) return 404
-  if (message.includes('标题') || message.includes('艺术家')) return 400
+  if (/标题|艺术家|专辑|封面地址|歌词/.test(message)) return 400
   if (message.includes('正在移入') || message.includes('已变化')) return 409
   return 500
 }
@@ -312,21 +312,17 @@ async function handleRequest(
       if (!trackMatch[2] && method === 'GET') return jsonReply(res, 200, track)
       if (!trackMatch[2] && method === 'PATCH') {
         try {
-          const body = (await readJsonBody(req, 16 * 1024)) as Record<string, unknown> | null
+          const body = (await readJsonBody(req, 16 * 1024)) as (TrackEditInput & { identification?: unknown }) | null
           const identification = parseIdentification(body?.identification)
           if (identification) {
             return jsonReply(res, 200, ctx.library.applyIdentification(track.id, identification))
           }
-          if (!body || typeof body.title !== 'string' ||
-              (body.artist !== null && typeof body.artist !== 'string')) {
-            return jsonReply(res, 400, { error: '标题必须是字符串，艺术家必须是字符串或 null。' })
-          }
-          const input: TrackEditInput = { title: body.title, artist: body.artist }
-          const updated = await ctx.library.updateLocalTrack(track.id, input)
+          if (!body) return jsonReply(res, 400, { error: '缺少歌曲信息。' })
+          const updated = await ctx.library.editTrack(track.id, body, !desktop)
           return jsonReply(res, 200, updated)
         } catch (error) {
           if (error instanceof RequestBodyTooLargeError) {
-            return jsonReply(res, 413, { error: '请求体不能超过 16 KiB。' })
+            return jsonReply(res, 413, { error: '歌曲资料请求不能超过 16 KiB。' })
           }
           if (error instanceof Error && error.message === 'Invalid JSON body') {
             return jsonReply(res, 400, { error: 'Invalid JSON body' })

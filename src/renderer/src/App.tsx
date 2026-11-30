@@ -1339,7 +1339,19 @@ export default function App() {
               onOpenTasks={history => setMainView({ kind: 'ai', history })}
               onBack={() => setMainView(detailReturnView)}
               onPlay={() => playTemporary(detailTrack)}
-              onLibraryChanged={() => { void loadLibraryPage(cloudSourceRef.current, libraryOffset) }}
+              onLibraryChanged={updated => {
+                if (updated) {
+                  const merge = (item: Track): Track => item.id === updated.id ? { ...item, ...updated } : item
+                  setDetailTrack(current => current?.id === updated.id ? { ...current, ...updated } : current)
+                  setLocalTracks(items => items.map(merge))
+                  setLibraryTracks(items => items.map(merge))
+                  setPlaylistTracks(items => items.map(merge))
+                  setFavoriteTracks(items => items.map(merge))
+                  setTracks(items => items.map(merge))
+                  setTemporaryTrack(current => current ? merge(current) : current)
+                }
+                void loadLibraryPage(cloudSourceRef.current, libraryOffset)
+              }}
             />
           )}
 

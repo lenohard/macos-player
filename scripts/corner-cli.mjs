@@ -217,6 +217,9 @@ function formatHuman(data) {
   if (typeof data.intro === 'string' && data.lyrics !== undefined && data.found !== undefined) {
     const lines = []
     if (data.title) lines.push(`${data.title}${data.source ? ` [${data.source}]` : ''}`)
+    if (data.artist) lines.push(`演唱者：${data.artist}`)
+    if (data.album) lines.push(`专辑：${data.album}`)
+    if (data.coverUrl) lines.push(`封面：${data.coverUrl}`)
     if (data.path) lines.push(`path: ${data.path}`)
     lines.push('', '—— 介绍 ——', data.intro || (data.found ? '暂无介绍。' : `未找到：${data.reason || '未知原因'}`))
     lines.push('', '—— 歌词 ——')
@@ -232,7 +235,7 @@ function formatHuman(data) {
     } else {
       lines.push(data.lyrics || (data.found ? '暂无歌词。' : '未找到歌词。'))
     }
-    return lines.join('\\n')
+    return lines.join('\n')
   }
 
   // song info task list
@@ -367,11 +370,12 @@ Both targets (desktop by default; add --web for the Web library):
                                           preview candidates; fingerprint can read cloud audio
   corner track apply-identification <trackId> <recordingId> --from <preview.json>
                                           save one confirmed candidate from identify --json
-  corner track edit <trackId> [--title <title>] [--artist <artist>|--clear-artist]
+  corner track edit <trackId> [--title <title>] [--artist <artist>|--clear-artist] [--album <album>|--clear-album] [--cover-url <url>|--clear-cover] [--lyrics-file <path>|--clear-lyrics]
                                           edit library metadata (does not write file tags)
   corner track delete <trackId> --yes     move local file to Trash and soft-delete index
   corner download <trackId> [--out <path>] download track audio to local disk
-  corner song-info --prompt <text>        query and save song intro/lyrics
+  corner song-info --track <trackId>       start the complete AI lookup for a library track
+  corner song-info --prompt <text>        query and save complete song information
   corner song-info --get <id|path|title>  read saved song metadata
   corner song-info --tasks                list search tasks (running + recent history)
   corner song-info --result <id>          read a task's result snapshot
@@ -658,23 +662,24 @@ async function main() {
             if (index < 0 || index + 1 >= args.length || args[index + 1].startsWith('--')) return undefined
             return args[index + 1]
           }
-          const title = valueAfter('--title')
-          const artist = valueAfter('--artist')
-          const hasArtistOption = args.includes('--artist')
-          const clearArtist = args.includes('--clear-artist')
-          if (title === undefined && artist === undefined && !clearArtist) {
-            console.error('Usage: corner track edit <trackId> [--title <title>] [--artist <artist>|--clear-artist]')
-            process.exit(1)
+          const patch = {}
+          for (const [key, flag, clear] of [
+            ['title', '--title'], ['artist', '--artist', '--clear-artist'],
+            ['album', '--album', '--clear-album'], ['coverUrl', '--cover-url', '--clear-cover'],
+            ['lyrics', '--lyrics-file', '--clear-lyrics']
+          ]) {
+            if (args.includes(flag)) {
+              const value = valueAfter(flag)
+              if (value === undefined) throw new Error(`Missing value for ${flag}`)
+              if (clear && args.includes(clear)) throw new Error(`${flag} and ${clear} are mutually exclusive`)
+              patch[key] = key === 'lyrics' ? readFileSync(value, 'utf8') : value
+            } else if (clear && args.includes(clear)) {
+              patch[key] = null
+            }
           }
-          if (hasArtistOption && clearArtist) {
-            console.error('--artist and --clear-artist are mutually exclusive')
-            process.exit(1)
-          }
+          if (!Object.keys(patch).length) throw new Error('Specify at least one song field to edit. See corner help.')
           const current = await request(trackUrl)
-          const body = {
-            title: title === undefined ? current.title : title,
-            artist: clearArtist ? null : (artist === undefined ? current.artist : artist)
-          }
+          const body = { title: current.title, artist: current.artist, ...patch }
           const data = await request(trackUrl, 'PATCH', body)
           if (useJson) print(data, true)
           else console.log(`Updated: ${data.title} — ${data.artist || 'unknown'} (id: ${data.id})`)
@@ -708,7 +713,7 @@ async function main() {
       }
       case 'song-info':
       case 'song': {
-        const SONG_INFO_USAGE = 'Usage: corner song-info --prompt "<song and path>" [--model <model>] [--json] | --get <id|path|title> [--json] | --tasks [--json] | --result <id> [--json] | --cancel <id> | --retry <id> | --delete <id>'
+        const SONG_INFO_USAGE = 'Usage: corner song-info --prompt "<song and path>" [--model <model>] [--json] | --track <trackId> | --get <id|path|title> [--json] | --tasks [--json] | --result <id> [--json] | --cancel <id> | --retry <id> | --delete <id>'
         if (args.includes('--help') || args.includes('-h')) {
           console.log(SONG_INFO_USAGE)
           break
@@ -721,7 +726,10 @@ async function main() {
         const promptIdx = args.indexOf('--prompt')
         const modelIdx = args.indexOf('--model')
         const getIdx = args.indexOf('--get')
-        if (tasksIdx >= 0) {
+        const trackIdx = args.indexOf('--track')
+        if (trackIdx >= 0 && trackIdx + 1 < args.length) {
+          print(await request('/api/music/song-info/tasks', 'POST', { trackId: args[trackIdx + 1] }), useJson)
+        } else if (tasksIdx >= 0) {
           const data = await request('/api/music/song-info/tasks')
           print(data, useJson)
         } else if (resultIdx >= 0 && resultIdx + 1 < args.length) {

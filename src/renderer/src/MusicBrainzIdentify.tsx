@@ -48,6 +48,7 @@ export default function MusicBrainzIdentify({ detail, api = window.api, onApplie
   const lookupInFlightRef = useRef(false)
   const applyInFlightRef = useRef(false)
   const detailId = detail?.id
+  const identified = Boolean(detail && (detail.identified || detail.identifiedAt))
   const defaultMethod: TrackIdentificationMethod = 'fingerprint'
 
   useEffect(() => {
@@ -134,32 +135,16 @@ export default function MusicBrainzIdentify({ detail, api = window.api, onApplie
         <div>
           <h3>歌曲识别</h3>
           <p className="ai-field-note">
-            {detail.identifiedAt
-              ? `已识别于 ${new Date(detail.identifiedAt).toLocaleString()}`
-              : '预览文字或音频识别候选，确认后保存专辑、封面与编号。'}
+            {identified
+              ? `${detail?.identificationSource === 'ai' ? 'AI' : 'MusicBrainz'} 已识别${detail?.identifiedAt ? ` · ${new Date(detail.identifiedAt).toLocaleString()}` : ''}`
+              : '尚未识别。预览文字或音频识别候选，确认后保存专辑、封面与编号。'}
           </p>
         </div>
-        <button type="button" className={detail.identifiedAt ? 'quiet-button' : 'primary-button'}
+        <button type="button" className={identified ? 'quiet-button' : 'primary-button'}
           onClick={openDialog} disabled={loading}>
-          {detail.identifiedAt ? '重新识别' : '识别歌曲'}
+          {identified ? '重新识别' : '识别歌曲'}
         </button>
       </div>
-      {detail.identifiedAt && (
-        <dl className="detail-meta">
-          <div className="detail-meta-row">
-            <dt>专辑</dt>
-            <dd>{detail.album ?? '未知'}</dd>
-          </div>
-          <div className="detail-meta-row">
-            <dt>MB 编号</dt>
-            <dd className="detail-mono">{detail.mbRecordingId ?? '无'}</dd>
-          </div>
-          <div className="detail-meta-row">
-            <dt>封面</dt>
-            <dd>{detail.coverUrl ? '已保存' : '无'}</dd>
-          </div>
-        </dl>
-      )}
       {applied && !open && (
         <ActionNotice title="已保存识别结果" message={applied} tone="success" onDismiss={() => setApplied(null)} />
       )}

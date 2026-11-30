@@ -1,5 +1,12 @@
 import { useEffect, useState } from 'react'
-import type { IPCApi, SongInfoMeta, SongInfoTask, Track, TrackDetail as TrackDetailData } from '@shared/ipc'
+import type {
+  IPCApi,
+  SongInfoMeta,
+  SongInfoTask,
+  Track,
+  TrackDetail as TrackDetailData,
+  TrackEditInput
+} from '@shared/ipc'
 import ActionNotice, { problemHint } from './ActionNotice'
 import CoverImage from './CoverImage'
 import AppDialog from './AppDialog'
@@ -7,7 +14,7 @@ import MusicBrainzIdentify from './MusicBrainzIdentify'
 import SongInfoResult from './SongInfoResult'
 import { trackSourceLabel } from './sourceLabels'
 
-type TrackDetailApi = Pick<IPCApi, 'trackGetDetail' | 'songInfoGet' | 'songInfoLookup' |
+type TrackDetailApi = Pick<IPCApi, 'trackGetDetail' | 'trackEdit' | 'songInfoGet' | 'songInfoLookup' |
   'musicBrainzLookup' | 'trackApplyIdentification'> &
   Partial<Pick<IPCApi, 'trackDownload'>>
 
@@ -22,6 +29,21 @@ interface TrackDetailProps {
   /** 曲库信息变更（识别写入、编辑、重扫）时通知外层，携带更新后的曲目供列表/队列即时合并。 */
   onLibraryChanged?(updated?: Track): void
 }
+
+type EditDraft = {
+  title: string
+  artist: string
+  album: string
+  coverUrl: string
+  lyrics: string
+  initialTitle: string
+  initialArtist: string
+  initialAlbum: string
+  initialCoverUrl: string
+  initialLyrics: string
+}
+
+type EditableField = 'title' | 'artist' | 'album' | 'coverUrl' | 'lyrics'
 
 function formatDuration(seconds: number | null): string {
   if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return '未知'
@@ -44,6 +66,13 @@ function extensionOf(path: string): string {
   return path.slice(last + 1).toUpperCase()
 }
 
+function plainLyrics(meta: SongInfoMeta | null): string {
+  if (!meta) return ''
+  if (typeof meta.lyrics === 'string') return meta.lyrics
+  const lines = meta.lyricsBilingual.length > 0 ? meta.lyricsBilingual : meta.lyrics
+  return lines.map(line => line.original).join('\n')
+}
+
 type CopyField = 'path' | 'remoteId'
 
 export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks, onBack, onPlay, onLibraryChanged, api = window.api }: TrackDetailProps) {
@@ -62,6 +91,10 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
   const [dismissedTask, setDismissedTask] = useState<string | null>(null)
   const [detailSection, setDetailSection] = useState<'info' | 'file'>('info')
   const [showResult, setShowResult] = useState(false)
+  const [editDraft, setEditDraft] = useState<EditDraft | null>(null)
+  const [editBusy, setEditBusy] = useState(false)
+  const [editError, setEditError] = useState<string | null>(null)
+  const [editSaved, setEditSaved] = useState(false)
 
   const currentTask = tasks.find(task => task.trackId === track.id && task.status === 'running')
   const lastTask = tasks.find(task => task.trackId === track.id && task.status !== 'running')
@@ -79,25 +112,30 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
     return () => { active = false }
   }, [api, track.id, detailRequest, lastTaskKey])
 
-  const path = detail?.path ?? null
   useEffect(() => {
-    if (!path) return
     let active = true
     setReadingMeta(true)
     setMetaFailed(false)
-    void api.songInfoGet(path).then(meta => {
+    void api.songInfoGet(track.id).then(meta => {
       if (active) setSongMeta(meta)
     }, () => { if (active) setMetaFailed(true) }).finally(() => { if (active) setReadingMeta(false) })
     return () => { active = false }
-  }, [api, path, lastResultTask, metaRequest])
+  }, [api, track.id, lastResultTask, metaRequest])
 
   const duration = track.durationSec ?? detail?.durationSec ?? null
   const size = detail?.size ?? null
   const modifiedAt = detail?.modifiedAt ?? null
   const remoteId = detail?.remoteId ?? null
+  const path = detail?.path ?? null
   // detail 比列表里的 track 更新（AI 可能刚补全），展示以 detail 为准。
   const title = detail?.title || track.title
-  const artist = detail?.artist || track.artist
+  const artist = detail ? detail.artist : track.artist
+  const album = detail?.album ?? null
+  const coverUrl = detail?.coverUrl ?? null
+  const manualLyrics = detail?.manualLyrics
+  const hasManualOverride = manualLyrics != null
+  const cachedLyrics = plainLyrics(songMeta)
+  const hasLyrics = hasManualOverride ? manualLyrics.length > 0 : cachedLyrics.length > 0
 
   async function downloadToLocal(): Promise<void> {
     if (downloadBusy || !api.trackDownload) return
@@ -110,6 +148,62 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
       setDownloadStatus({ ok: false, message: problemHint(error) })
     } finally {
       setDownloadBusy(false)
+    }
+  }
+
+  function openEditor(): void {
+    if (!detail || readingMeta) return
+    const lyrics = detail.manualLyrics ?? cachedLyrics
+    setEditDraft({
+      title: detail.title,
+      artist: detail.artist ?? '',
+      album: detail.album ?? '',
+      coverUrl: detail.coverUrl ?? '',
+      lyrics,
+      initialTitle: detail.title,
+      initialArtist: detail.artist ?? '',
+      initialAlbum: detail.album ?? '',
+      initialCoverUrl: detail.coverUrl ?? '',
+      initialLyrics: lyrics
+    })
+    setEditError(null)
+    setEditSaved(false)
+  }
+
+  function updateEdit(field: EditableField, value: string): void {
+    setEditDraft(current => current ? { ...current, [field]: value } : current)
+    setEditError(null)
+  }
+
+  async function saveEdit(): Promise<void> {
+    if (!detail || !editDraft || editBusy) return
+    const titleChanged = editDraft.title !== editDraft.initialTitle
+    const title = titleChanged ? editDraft.title.trim() : detail.title
+    if (!title) {
+      setEditError('歌曲标题不能为空。')
+      return
+    }
+    const input: TrackEditInput = {
+      title,
+      artist: editDraft.artist === editDraft.initialArtist ? detail.artist : editDraft.artist.trim() || null
+    }
+    if (editDraft.album !== editDraft.initialAlbum) input.album = editDraft.album.trim() || null
+    if (editDraft.coverUrl !== editDraft.initialCoverUrl) input.coverUrl = editDraft.coverUrl.trim() || null
+    if (editDraft.lyrics !== editDraft.initialLyrics) {
+      input.lyrics = editDraft.lyrics === '' ? null : editDraft.lyrics
+    }
+    setEditBusy(true)
+    setEditError(null)
+    try {
+      const updated = await api.trackEdit(track.id, input)
+      setDetail(updated)
+      setEditDraft(null)
+      setEditSaved(true)
+      onLibraryChanged?.(updated)
+    } catch (error) {
+      setEditError(problemHint(error))
+    } finally {
+      setEditBusy(false)
     }
   }
 
@@ -157,11 +251,14 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
       </div>
 
       <div className="detail-hero">
-        <CoverImage className="detail-cover" src={detail?.coverUrl} alt="专辑封面" />
+        <CoverImage className="detail-cover" src={coverUrl} alt={`${title} 专辑封面`} />
         <div className="detail-info">
-          <p>{artist ?? trackSourceLabel(track.sourceId)}</p>
+          <h2>{title}</h2>
+          <p>{artist || '未知艺术家'}</p>
+          <p className="detail-album">{album || '未知专辑'}</p>
           <div className="detail-actions">
             <button className="primary-button" onClick={onPlay}>播放</button>
+            <button type="button" className="quiet-button" onClick={openEditor} disabled={!detail || readingMeta}>编辑</button>
             {api.trackDownload && (
               <button
                 type="button"
@@ -179,6 +276,9 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
       {downloadStatus && (
         <ActionNotice title={downloadStatus.ok ? '下载完成' : '无法下载音频'} message={downloadStatus.message}
           tone={downloadStatus.ok ? 'success' : 'error'} onDismiss={() => setDownloadStatus(null)} />
+      )}
+      {editSaved && (
+        <ActionNotice title="曲目信息已更新" tone="success" onDismiss={() => setEditSaved(false)} />
       )}
       <div className="detail-sections" role="group" aria-label="曲目详情分类">
         <button type="button" aria-pressed={detailSection === 'info'} onClick={() => setDetailSection('info')}>歌曲信息</button>
@@ -243,7 +343,7 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
       </dl>)}
 
       {detailSection === 'info' && (
-        <section className="song-info" aria-label="歌曲介绍与歌词">
+        <section className="song-info" aria-label="AI 歌曲资料">
           <MusicBrainzIdentify detail={detail} api={api} onApplied={updated => {
             setDetail(updated)
             setDetailRequest(key => key + 1)
@@ -251,7 +351,7 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
           }} />
           <div className="song-info-header">
             <div>
-              <h3>介绍与歌词</h3>
+              <h3>AI 歌曲资料</h3>
               <p className="ai-field-note">使用大模型联网检索，可在后台运行。</p>
             </div>
             <button type="button" className={songMeta?.found ? 'quiet-button' : 'primary-button'}
@@ -279,18 +379,59 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
           {songMeta?.found ? (
             <div className="detail-ai-summary">
               <div><strong>已有歌曲资料</strong><p className="ai-field-note">更新于 {new Date(songMeta.updatedAt).toLocaleString()}</p></div>
-              <button type="button" className="quiet-button" onClick={() => setShowResult(true)}>查看介绍与歌词</button>
+              <button type="button" className="quiet-button" onClick={() => setShowResult(true)}>查看 AI 结果</button>
             </div>
           ) : metaFailed ? (
             <ActionNotice title="未能读取已保存的结果" action={{ label: '重试', run: () => setMetaRequest(value => value + 1) }} />
-          ) : (
+          ) : !hasManualOverride ? (
             <p className="song-info-empty">{readingMeta && !detailFailed ? '正在读取已保存的歌曲资料…' : '暂无已保存的歌曲资料。'}</p>
+          ) : null}
+          {hasLyrics && (
+            <div className="detail-lyrics-row">
+              <div><strong>歌词</strong><p className="ai-field-note">
+                {hasManualOverride
+                  ? '手动编辑的纯文本歌词'
+                  : songMeta?.lyricsBilingual.length ? '双语歌词' : '纯文本歌词'}
+              </p></div>
+              <button type="button" className="quiet-button" onClick={() => setShowResult(true)}>查看歌词</button>
+            </div>
           )}
         </section>
       )}
-      {showResult && songMeta && (
+      {showResult && (songMeta || hasManualOverride) && (
         <AppDialog title={title} onClose={() => setShowResult(false)}>
-          <SongInfoResult meta={songMeta} />
+          <SongInfoResult meta={songMeta} manualLyrics={manualLyrics} />
+        </AppDialog>
+      )}
+      {editDraft && (
+        <AppDialog title="编辑曲目信息" onClose={() => { if (!editBusy) setEditDraft(null) }} footer={
+          <>
+            <button type="button" className="quiet-button" disabled={editBusy} onClick={() => setEditDraft(null)}>取消</button>
+            <button type="submit" form="track-edit-form" className="primary-button"
+              disabled={editBusy || !editDraft.title.trim()}>{editBusy ? '保存中…' : '保存'}</button>
+          </>
+        }>
+          <form id="track-edit-form" className="track-edit-form"
+            onSubmit={event => { event.preventDefault(); void saveEdit() }}>
+            <label htmlFor="track-edit-title">歌曲标题</label>
+            <input id="track-edit-title" className="app-text-input" value={editDraft.title} autoFocus maxLength={500}
+              disabled={editBusy} onChange={event => updateEdit('title', event.target.value)} />
+            <label htmlFor="track-edit-artist">艺术家</label>
+            <input id="track-edit-artist" className="app-text-input" value={editDraft.artist} placeholder="未知艺术家" maxLength={500}
+              disabled={editBusy} onChange={event => updateEdit('artist', event.target.value)} />
+            <label htmlFor="track-edit-album">专辑</label>
+            <input id="track-edit-album" className="app-text-input" value={editDraft.album} placeholder="未知专辑" maxLength={500}
+              disabled={editBusy} onChange={event => updateEdit('album', event.target.value)} />
+            <label htmlFor="track-edit-cover">封面 URL</label>
+            <input id="track-edit-cover" className="app-text-input" type="url" value={editDraft.coverUrl} maxLength={2000}
+              placeholder="https://…" disabled={editBusy} onChange={event => updateEdit('coverUrl', event.target.value)} />
+            <p>支持 Cover Art Archive、Internet Archive（含 archive.org 子域）、Apple Music 图片 CDN（*.mzstatic.com）与 Wikimedia Commons 的 HTTPS 链接。</p>
+            <label htmlFor="track-edit-lyrics">歌词</label>
+            <textarea id="track-edit-lyrics" className="track-edit-lyrics" value={editDraft.lyrics} rows={10} maxLength={16000}
+              placeholder="输入纯文本歌词" disabled={editBusy} onChange={event => updateEdit('lyrics', event.target.value)} />
+            <p>只修改音乐库中显示的信息，不会写入音频文件标签。歌词仅在改动时保存；清空后保存会明确清除歌词，未改动则保留现有双语内容。</p>
+            {editError && <ActionNotice title="未能保存曲目信息" message={editError} onDismiss={() => setEditError(null)} />}
+          </form>
         </AppDialog>
       )}
     </div>

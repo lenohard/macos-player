@@ -77,7 +77,7 @@ function TrackList({ tracks, currentTrack, isPlaying, noMatchIds, onPlay, onDeta
                 <strong>{track.title}</strong>
                 <span>{track.artist || '未知艺术家'}</span>
               </span>
-              {track.identified ? <span className="track-flag" title="已完成 MusicBrainz 识别">MB</span>
+              {track.identified ? <span className="track-flag" title="已通过 MusicBrainz 或 AI 识别">已识别</span>
                 : noMatchIds.has(track.id) && <span className="track-flag web-track-no-match" id={`no-match-${track.id}-${index}`} title="自动识别未找到匹配">未匹配</span>}
               <time>{formatDuration(track.durationSec)}</time>
             </button>
@@ -115,7 +115,7 @@ export default function WebApp() {
 
   const [activeTab, setActiveTab] = useState<Tab>('library')
   const [detailTrack, setDetailTrack] = useState<Track | null>(null)
-  const [trackDialog, setTrackDialog] = useState<'edit' | 'delete' | null>(null)
+  const [trackDialog, setTrackDialog] = useState<'delete' | null>(null)
   const [query, setQuery] = useState('')
   const [identifiedFilter, setIdentifiedFilter] = useState<'all' | 'identified' | 'unidentified'>('all')
   const [loadedQuery, setLoadedQuery] = useState('')
@@ -163,9 +163,6 @@ export default function WebApp() {
   const [mutationBusy, setMutationBusy] = useState(false)
   const [trackMutationBusy, setTrackMutationBusy] = useState(false)
   const [trackMutationError, setTrackMutationError] = useState<string | null>(null)
-  const [editTitle, setEditTitle] = useState('')
-  const [editArtist, setEditArtist] = useState('')
-  const [trackEditNotice, setTrackEditNotice] = useState<string | null>(null)
   const [showRandomPicker, setShowRandomPicker] = useState(false)
   const [autoIdentificationDialog, setAutoIdentificationDialog] = useState<'pending' | 'no-match' | null>(null)
   const [noMatchLimit, setNoMatchLimit] = useState(PAGE_SIZE)
@@ -512,45 +509,16 @@ export default function WebApp() {
     }
   }
 
-  function openTrackDialog(dialog: 'edit' | 'delete'): void {
+  function openTrackDialog(): void {
     if (!detailTrack || trackMutationBusy) return
-    if (dialog === 'edit') {
-      setEditTitle(detailTrack.title)
-      setEditArtist(detailTrack.artist ?? '')
-    }
     setTrackMutationError(null)
-    setTrackEditNotice(null)
-    setTrackDialog(dialog)
+    setTrackDialog('delete')
   }
 
   function closeTrackDialog(): void {
     if (trackMutationBusy) return
     setTrackDialog(null)
     setTrackMutationError(null)
-  }
-
-  async function saveTrackDetails(): Promise<void> {
-    const track = detailTrack
-    const title = editTitle.trim()
-    if (!track || trackMutationBusy) return
-    if (!title) {
-      setTrackMutationError('歌曲标题不能为空。')
-      return
-    }
-    setTrackMutationBusy(true)
-    setTrackMutationError(null)
-    try {
-      const updated = await api.trackUpdate(track.id, title, editArtist.trim() || null)
-      mergeUpdatedTrack(updated)
-      setLibraryReload(value => value + 1)
-      setSelectionReload(value => value + 1)
-      setTrackDialog(null)
-      setNotice({ title: '曲目信息已更新', tone: 'success' })
-    } catch (error) {
-      setTrackMutationError(readableRequestError(error))
-    } finally {
-      setTrackMutationBusy(false)
-    }
   }
 
   async function deleteTrack(): Promise<void> {
@@ -800,7 +768,7 @@ export default function WebApp() {
     return (
       <section className="web-page" aria-labelledby="web-ai-title">
         <div className="web-page-heading">
-          <div><p className="web-eyebrow">SONG INFO</p><h1 id="web-ai-title">AI 检索</h1><p>歌曲介绍、歌词与检索历史</p></div>
+          <div><p className="web-eyebrow">SONG INFO</p><h1 id="web-ai-title">AI 检索</h1><p>歌曲资料、介绍、歌词与检索历史</p></div>
           <button type="button" className="primary-button web-ai-picker" data-testid="ai-picker"
             onClick={() => setShowTrackPicker(true)}>检索曲目</button>
         </div>
@@ -842,10 +810,8 @@ export default function WebApp() {
           <section className="web-page web-track-detail-page">
             <header className="web-detail-heading">
               <button type="button" className="web-back" onClick={() => setDetailTrack(null)}>‹ 返回</button>
-              <div className="web-detail-copy"><h1>{detailTrack.title}</h1><p>{detailTrack.artist || '未知艺术家'}</p></div>
               <div className="web-detail-actions">
-                <button type="button" className="quiet-button" onClick={() => openTrackDialog('edit')}>编辑</button>
-                <button type="button" className="quiet-button danger" onClick={() => openTrackDialog('delete')}>删除</button>
+                <button type="button" className="quiet-button danger" onClick={openTrackDialog}>删除</button>
               </div>
             </header>
             <TrackDetail key={detailTrack.id} api={api} track={detailTrack} tasks={aiTasks}
@@ -954,35 +920,6 @@ export default function WebApp() {
                 onDismiss={() => setRandomError(null)} />
             )}
           </div>
-        </AppDialog>
-      )}
-      {trackDialog === 'edit' && detailTrack && (
-        <AppDialog title="编辑曲目信息" compact
-          onClose={closeTrackDialog} footer={
-            <>
-              <button type="button" className="quiet-button" disabled={trackMutationBusy} onClick={closeTrackDialog}>取消</button>
-              <button type="submit" form="web-track-edit-form" className="primary-button"
-                disabled={trackMutationBusy || !editTitle.trim()}>{trackMutationBusy ? '保存中…' : '保存'}</button>
-            </>
-          }>
-          <form id="web-track-edit-form" className="web-track-form"
-            onSubmit={event => { event.preventDefault(); void saveTrackDetails() }}>
-            <label htmlFor="web-track-title">歌曲标题</label>
-            <input id="web-track-title" className="app-text-input" value={editTitle} autoFocus
-              disabled={trackMutationBusy} onChange={event => { setEditTitle(event.target.value); setTrackMutationError(null) }} />
-            <label htmlFor="web-track-artist">艺术家</label>
-            <input id="web-track-artist" className="app-text-input" value={editArtist} placeholder="未知艺术家"
-              disabled={trackMutationBusy} onChange={event => {
-                setEditArtist(event.target.value)
-                setTrackMutationError(null)
-                setTrackEditNotice(null)
-              }} />
-            {trackEditNotice && <p className="web-edit-fill-notice" role="status">{trackEditNotice}</p>}
-            <p>只修改音乐库中显示的信息，不会写入音频文件标签。</p>
-            <p>专辑、封面与 MusicBrainz 编号请在曲目详情页的「歌曲识别」中保存。</p>
-            {trackMutationError && <ActionNotice title="未能保存曲目信息" message={trackMutationError}
-              onDismiss={() => setTrackMutationError(null)} />}
-          </form>
         </AppDialog>
       )}
       {scanResult && autoIdentificationDialog === null && (

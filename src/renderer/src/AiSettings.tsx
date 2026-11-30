@@ -155,7 +155,7 @@ export default function AiSettings() {
   return (
     <div className="ai-settings">
       <div className="ai-settings-heading">
-        <p className="panel-title">pi-web · 歌曲介绍与歌词</p>
+        <p className="panel-title">pi-web · AI 歌曲资料检索</p>
         <span className="ai-settings-save-status" role="status">
           {saveStatus === 'saving' ? '保存中…' : dirty ? '修改待保存' : saveStatus === 'saved' ? '已保存 ✓' : '自动保存'}
         </span>

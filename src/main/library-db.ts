@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { join } from 'path'
 import { getDataDir } from './data-path'
 
-const SCHEMA_VERSION = 6
+const SCHEMA_VERSION = 7
 
 const MIGRATION_V1 = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -156,6 +156,25 @@ ALTER TABLE tracks ADD COLUMN mb_score INTEGER;
 ALTER TABLE tracks ADD COLUMN mb_identified_at INTEGER;
 `
 
+const MIGRATION_V7 = `
+ALTER TABLE tracks ADD COLUMN ai_identified_at INTEGER;
+ALTER TABLE tracks ADD COLUMN manual_song_fields INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tracks ADD COLUMN manual_lyrics TEXT;
+ALTER TABLE song_meta ADD COLUMN artist TEXT;
+ALTER TABLE song_meta ADD COLUMN album TEXT;
+ALTER TABLE song_meta ADD COLUMN cover_url TEXT;
+
+-- Previous successful track-bound searches counted as recognition; their
+-- original result format did not store a structured album or cover.
+UPDATE tracks SET ai_identified_at = previous.finished_at
+FROM (
+  SELECT track_id, path, source, MAX(finished_at) AS finished_at
+  FROM song_info_tasks WHERE status = 'succeeded' AND track_id IS NOT NULL
+  GROUP BY track_id, path, source
+) AS previous
+WHERE tracks.id = previous.track_id AND tracks.path = previous.path AND tracks.source_id = previous.source;
+`
+
 function migrate(db: DatabaseSync): void {
   const hasMeta = db.prepare(`
     SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'
@@ -193,6 +212,9 @@ function migrate(db: DatabaseSync): void {
     }
     if (currentVersion < 6) {
       db.exec(MIGRATION_V6)
+    }
+    if (currentVersion < 7) {
+      db.exec(MIGRATION_V7)
     }
     db.prepare('UPDATE schema_meta SET version = ?').run(SCHEMA_VERSION)
     db.exec('COMMIT')

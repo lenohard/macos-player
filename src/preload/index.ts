@@ -52,6 +52,7 @@ const api: IPCApi = {
     ipcRenderer.invoke(IPC_CHANNELS.listTracksPage, sourceId, offset, limit, search, identified),
   trackGetDetail: (id: string): Promise<TrackDetail | null> =>
     ipcRenderer.invoke(IPC_CHANNELS.trackGetDetail, id),
+  trackEdit: (id, input) => ipcRenderer.invoke(IPC_CHANNELS.trackEdit, id, input),
   openLocalTracks: (): Promise<Track[]> => ipcRenderer.invoke(IPC_CHANNELS.openLocalTracks),
   baiduGetStatus: (): Promise<BaiduAuthStatus> => ipcRenderer.invoke(IPC_CHANNELS.baiduGetStatus),
   baiduLogin: (): Promise<BaiduAuthStatus> => ipcRenderer.invoke(IPC_CHANNELS.baiduLogin),

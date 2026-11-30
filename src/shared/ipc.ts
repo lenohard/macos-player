@@ -7,6 +7,7 @@ export const IPC_CHANNELS = {
   listTracks: 'library:listTracks',
   listTracksPage: 'library:listTracksPage',
   trackGetDetail: 'track:getDetail',
+  trackEdit: 'track:edit',
   openLocalTracks: 'library:openLocalTracks',
   baiduGetStatus: 'baidu:getStatus',
   baiduLogin: 'baidu:login',
@@ -102,7 +103,7 @@ export interface Track {
   durationSec: number | null
   sourceId: string
   playbackUrl: string
-  /** 是否已完成 MusicBrainz 识别；未查询该列的列表返回 undefined。 */
+  /** 是否已通过 MusicBrainz 或 AI 识别。 */
   identified?: boolean
 }
 
@@ -113,14 +114,25 @@ export interface TrackDetail extends Track {
   md5: string | null
   remoteId: string | null
   album: string | null
-  /** 专辑封面地址（Cover Art Archive）。 */
+  /** 来自受信任封面站点的 HTTPS 地址。 */
   coverUrl: string | null
+  identificationSource?: 'ai' | 'musicbrainz' | null
+  /** null = 使用检索歌词；空字符串 = 手动清除。 */
+  manualLyrics?: string | null
   mbRecordingId: string | null
   mbReleaseId: string | null
   mbArtistId: string | null
   mbScore: number | null
   /** 识别完成时间（epoch ms）；null = 未识别。 */
   identifiedAt: number | null
+}
+
+export interface TrackEditInput {
+  title: string
+  artist: string | null
+  album?: string | null
+  coverUrl?: string | null
+  lyrics?: string | null
 }
 
 /** MusicBrainz 单曲候选（由主进程 musicbrainz.ts 生成）。 */
@@ -377,6 +389,9 @@ export interface SongInfoMeta {
   id: string
   path: string
   title: string
+  artist?: string | null
+  album?: string | null
+  coverUrl?: string | null
   intro: string
   lyrics: string | SongLyricsLine[]
   lyricsBilingual: SongLyricsLine[]
@@ -458,6 +473,7 @@ export interface IPCApi {
   listTracksPage(sourceId: string, offset: number, limit: number, search?: string,
     identified?: 'all' | 'identified' | 'unidentified'): Promise<TracksPage>
   trackGetDetail(id: string): Promise<TrackDetail | null>
+  trackEdit(id: string, input: TrackEditInput): Promise<TrackDetail>
   openLocalTracks(): Promise<Track[]>
   baiduGetStatus(): Promise<BaiduAuthStatus>
   baiduLogin(): Promise<BaiduAuthStatus>

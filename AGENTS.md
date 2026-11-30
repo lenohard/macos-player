@@ -127,7 +127,7 @@ Transport and cloud library sync are desktop-only. `desktop-cli.ts` waits for th
 - Static assets: `src/renderer/public/`; use **relative** `./…` URLs in production (`file://`).
 - Branding: the desktop icon is hand-made — `src/renderer/public/corner-logo.png` is the source of truth and `npm run icon` re-derives `build/icon.icns` from it. The web service has its own logo: `build/corner-web.svg` → `npm run icon:web` rewrites `build/corner-web.icns` and `src/renderer/web-public/corner-logo.png`. Keep the desktop runtime name `corner` despite the bundle ID change to preserve the existing app data and credentials.
 - Large libraries (~10k tracks): use `listTracksPage` (UI page size 100), not loading full lists into React state.
-- MusicBrainz 识别（桌面与网页共用 `MusicBrainzIdentify.tsx`）：桌面 IPC 和回环 REST（`GET /tracks/:id/identify?method=auto|text|fingerprint`）共用主进程实现，CLI `track identify` 只预览，`track apply-identification` 和界面确认候选才写入曲库，不改原文件。网页始终只处理其专用音乐根目录下的本地曲目。默认使用 AcoustID 指纹，也可选 MusicBrainz 文字搜索；桌面网盘指纹识别会限时、限量地临时下载，不能把原音频或路径发给识别服务。详细配置见 [README](./README.md#曲目识别)。网盘同步保留已确认的歌名；远端封面仅放行 Cover Art Archive 与其 Internet Archive 代理，缺图时显示占位。
+- MusicBrainz 识别（桌面与网页共用 `MusicBrainzIdentify.tsx`）：桌面 IPC 和回环 REST（`GET /tracks/:id/identify?method=auto|text|fingerprint`）共用主进程实现，CLI `track identify` 只预览，`track apply-identification` 和界面确认候选才写入曲库，不改原文件。网页始终只处理其专用音乐根目录下的本地曲目。默认使用 AcoustID 指纹，也可选 MusicBrainz 文字搜索；桌面网盘指纹识别会限时、限量地临时下载，不能把原音频或路径发给识别服务。详细配置见 [README](./README.md#曲目识别)。AI 联网检索同样计为已识别，但不生成 MusicBrainz 编号；它一次检索标题、演唱者、专辑、封面、介绍与歌词。手动编辑优先于自动识别，只更新曲库；网页、桌面与 `corner track edit` 共用逻辑。远端封面由 renderer 直接加载，来源白名单统一定义在 `src/shared/cover-url.ts`，缺图时显示占位。
 
 ## Build / native deps
 

@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto'
 import { basename, extname } from 'path'
 import { shell } from 'electron'
+import { trustedCoverUrl } from '../shared/cover-url'
 import type { LibraryDatabase } from './library-db'
 import {
   canRestoreLocalTrackFile,
@@ -20,6 +21,7 @@ import type {
   SongInfoTaskStatus,
   Track,
   TrackDetail,
+  TrackEditInput,
   TrackIdentification,
   TracksPage
 } from '../shared/ipc'
@@ -43,17 +45,20 @@ export interface TrackRow {
   mb_artist_id: string | null
   mb_score: number | null
   mb_identified_at: number | null
+  ai_identified_at: number | null
+  manual_song_fields: number
+  manual_lyrics: string | null
 }
 
 /** tracks 表的完整列清单（带别名/前缀的查询单独写）。 */
 const TRACK_COLUMNS = `id, source_id, remote_id, path, title, artist, duration_sec, size,
              modified_at, md5, is_deleted, album, cover_url, mb_recording_id, mb_release_id,
-             mb_artist_id, mb_score, mb_identified_at`
+             mb_artist_id, mb_score, mb_identified_at, ai_identified_at, manual_song_fields`
 
 /** JOIN 场景下的同列清单（带表前缀）。 */
 const TRACK_COLUMNS_T = `t.id, t.source_id, t.remote_id, t.path, t.title, t.artist, t.duration_sec,
              t.size, t.modified_at, t.md5, t.is_deleted, t.album, t.cover_url, t.mb_recording_id,
-             t.mb_release_id, t.mb_artist_id, t.mb_score, t.mb_identified_at`
+             t.mb_release_id, t.mb_artist_id, t.mb_score, t.mb_identified_at, t.ai_identified_at, t.manual_song_fields`
 
 export interface LibraryRootRow {
   id: string
@@ -97,10 +102,12 @@ export interface LocalTracksBatchResult {
 /** 曲目列表排序：默认按标题；`newest` 按入库时间倒序（网页「所有歌曲」）。 */
 export type TrackListOrder = 'title' | 'newest'
 
-export interface TrackEditInput {
-  title: string
-  artist: string | null
-}
+// Explicit user edits take precedence over automatic metadata, including clears.
+const MANUAL_TITLE = 1
+const MANUAL_ARTIST = 2
+const MANUAL_ALBUM = 4
+const MANUAL_COVER = 8
+const MAX_MANUAL_LYRICS = 16_000
 
 export interface SongLyricsLine {
   original: string
@@ -111,6 +118,9 @@ export interface SongMeta {
   id: string
   path: string
   title: string
+  artist?: string | null
+  album?: string | null
+  coverUrl?: string | null
   intro: string
   lyrics: string | SongLyricsLine[]
   lyricsBilingual: SongLyricsLine[]
@@ -124,6 +134,9 @@ export interface SongMeta {
 export interface SongMetaInput {
   path: string
   title: string
+  artist?: string | null
+  album?: string | null
+  coverUrl?: string | null
   intro: string
   lyrics: string
   lyricsBilingual: SongLyricsLine[]
@@ -145,7 +158,7 @@ export function rowToTrack(row: TrackRow): Track {
     durationSec: row.duration_sec,
     sourceId: row.source_id,
     playbackUrl: trackPlaybackUrl(row.id),
-    identified: Boolean(row.mb_recording_id)
+    identified: Boolean(row.mb_recording_id || row.ai_identified_at != null)
   }
 }
 
@@ -158,13 +171,14 @@ export function rowToTrackDetail(row: TrackRow): TrackDetail {
     md5: row.md5,
     remoteId: row.remote_id,
     album: row.album ?? null,
-    coverUrl: row.cover_url ?? null,
+    coverUrl: trustedCoverUrl(row.cover_url),
     mbRecordingId: row.mb_recording_id ?? null,
     mbReleaseId: row.mb_release_id ?? null,
     mbArtistId: row.mb_artist_id ?? null,
     mbScore: row.mb_score ?? null,
-    identifiedAt: row.mb_identified_at ?? null,
-    identified: row.mb_recording_id ? true : false
+    identifiedAt: row.mb_identified_at ?? row.ai_identified_at ?? null,
+    identificationSource: row.mb_recording_id ? 'musicbrainz' : row.ai_identified_at != null ? 'ai' : null,
+    manualLyrics: row.manual_lyrics ?? null
   }
 }
 
@@ -177,6 +191,9 @@ interface SongMetaDbRow {
   id: string
   path: string
   title: string
+  artist: string | null
+  album: string | null
+  cover_url: string | null
   intro: string
   lyrics: string
   lyrics_bilingual: string
@@ -259,6 +276,9 @@ function songMetaFromRow(row: SongMetaDbRow): SongMeta {
     id: row.id,
     path: row.path,
     title: row.title,
+    artist: row.artist,
+    album: row.album,
+    coverUrl: trustedCoverUrl(row.cover_url),
     intro: row.intro,
     lyrics: lyricsBilingual.length > 0 ? lyricsBilingual : row.lyrics,
     lyricsBilingual,
@@ -268,14 +288,6 @@ function songMetaFromRow(row: SongMetaDbRow): SongMeta {
     ...(row.reason ? { reason: row.reason } : {}),
     updatedAt: row.updated_at
   }
-}
-
-/** AI 补全字段校验：与手动编辑同一套限制（≤500 字符、无空字符）；不合规一律忽略而非报错。 */
-function sanitizeAiMetaValue(value: unknown): string | null {
-  if (typeof value !== 'string') return null
-  const trimmed = value.trim()
-  if (!trimmed || trimmed.length > 500 || trimmed.includes('\0')) return null
-  return trimmed
 }
 
 /** 识别结果字段校验：默认 ≤500 字符（与手动编辑一致），封面地址放宽到 2000；空值返回 null。 */
@@ -301,7 +313,7 @@ export class LibraryService {
 
   getTrackRow(id: string): TrackRow | null {
     const row = this.db.prepare(`
-      SELECT ${TRACK_COLUMNS}
+      SELECT ${TRACK_COLUMNS}, manual_lyrics
       FROM tracks
       WHERE id = ? AND is_deleted = 0
     `).get(id) as TrackRow | undefined
@@ -327,7 +339,7 @@ export class LibraryService {
       params.push(sourceId)
     }
     const rows = this.db.prepare(`
-      SELECT ${TRACK_COLUMNS}
+      SELECT ${TRACK_COLUMNS}, manual_lyrics
       FROM tracks
       WHERE ${where}
       LIMIT 2
@@ -389,8 +401,8 @@ export class LibraryService {
       const pattern = `%${trimmed.replace(/[%_\\]/g, char => `\\${char}`)}%`
       params.push(pattern, pattern)
     }
-    if (identified === 'identified') where += ' AND mb_recording_id IS NOT NULL'
-    else if (identified === 'unidentified') where += ' AND mb_recording_id IS NULL'
+    if (identified === 'identified') where += ' AND (mb_recording_id IS NOT NULL OR ai_identified_at IS NOT NULL)'
+    else if (identified === 'unidentified') where += ' AND mb_recording_id IS NULL AND ai_identified_at IS NULL'
 
     const totalRow = this.db.prepare(
       `SELECT COUNT(*) AS count FROM tracks WHERE ${where}`
@@ -504,10 +516,11 @@ export class LibraryService {
     const recordingId = (input.recordingId ?? '').trim()
     if (!recordingId) throw new Error('缺少 MusicBrainz 录音 id。')
 
-    const title = cleanIdentificationText(input.title) ?? row.title
-    const artist = cleanIdentificationText(input.artist) ?? row.artist
-    const album = cleanIdentificationText(input.album)
-    const coverUrl = cleanIdentificationText(input.coverUrl, 2000)
+    const isManual = (mask: number): boolean => Boolean(row.manual_song_fields & mask)
+    const title = isManual(MANUAL_TITLE) ? row.title : cleanIdentificationText(input.title) ?? row.title
+    const artist = isManual(MANUAL_ARTIST) ? row.artist : cleanIdentificationText(input.artist) ?? row.artist
+    const album = isManual(MANUAL_ALBUM) ? row.album : cleanIdentificationText(input.album) ?? row.album
+    const coverUrl = isManual(MANUAL_COVER) ? row.cover_url : trustedCoverUrl(input.coverUrl) ?? row.cover_url
     const releaseId = cleanIdentificationText(input.releaseId)
     const artistId = cleanIdentificationText(input.artistId)
     const score = Number.isFinite(input.score) ? Math.round(Number(input.score)) : null
@@ -526,76 +539,67 @@ export class LibraryService {
     return updated
   }
 
-  async updateLocalTrack(id: string, input: TrackEditInput): Promise<TrackDetail> {
-    if (!input || typeof input !== 'object' || typeof input.title !== 'string' ||
-        (input.artist !== null && typeof input.artist !== 'string')) {
-      throw new Error('标题必须是字符串，艺术家必须是字符串或 null。')
+  async editTrack(id: string, input: TrackEditInput, validateWebFile = false): Promise<TrackDetail> {
+    function field(value: unknown, label: string, max: number): string | null {
+      if (value !== null && typeof value !== 'string') throw new Error(`${label}必须是字符串或空值。`)
+      const text = value?.trim() || null
+      if (text && (text.length > max || text.includes('\0'))) {
+        throw new Error(`${label}不能超过 ${max} 个字符，也不能包含空字符。`)
+      }
+      return text
     }
-    const title = input.title.trim()
-    const artist = input.artist?.trim() || null
+    if (!input || typeof input !== 'object' || !('title' in input) || !('artist' in input)) {
+      throw new Error('必须提供标题和艺术家。')
+    }
+    const title = field(input.title, '标题', 500)
     if (!title) throw new Error('标题不能为空。')
-    if (title.length > 500 || (artist?.length ?? 0) > 500) {
-      throw new Error('标题和艺术家不能超过 500 个字符。')
-    }
-    if (title.includes('\0') || artist?.includes('\0')) {
-      throw new Error('标题和艺术家不能包含空字符。')
-    }
-
+    const artist = field(input.artist, '艺术家', 500)
+    const album = input.album === undefined ? undefined : field(input.album, '专辑', 500)
+    const coverInput = input.coverUrl === undefined ? undefined : field(input.coverUrl, '封面地址', 2000)
+    const coverUrl = trustedCoverUrl(coverInput)
+    if (coverInput && !coverUrl) throw new Error('封面地址须为受支持站点的 HTTPS 图片链接。')
+    const lyrics = input.lyrics === undefined ? undefined : field(input.lyrics, '歌词', MAX_MANUAL_LYRICS) ?? ''
+    const before = this.getTrackRow(id)
+    if (!before || (validateWebFile && before.source_id !== 'local')) throw new Error('曲目不存在或已被删除。')
+    if (validateWebFile) await validateLocalTrackFile(before.path, false)
     const row = this.getTrackRow(id)
-    if (!row || row.source_id !== 'local') throw new Error('本地曲目不存在或已被删除。')
-    if (this.pendingLocalDeletes.has(row.path)) {
-      throw new Error('该曲目正在移入废纸篓，不能同时编辑。')
-    }
-    await validateLocalTrackFile(row.path, false)
-    if (this.pendingLocalDeletes.has(row.path)) {
-      throw new Error('该曲目正在移入废纸篓，不能同时编辑。')
-    }
-
-    const result = this.db.prepare(`
-      UPDATE tracks SET title = ?, artist = ?, updated_at = ?
-      WHERE id = ? AND source_id = 'local' AND is_deleted = 0
-    `).run(title, artist, Date.now(), id)
-    if (Number(result.changes) !== 1) throw new Error('本地曲目不存在或已被删除。')
-    const updated = this.getTrackDetail(id)
-    if (!updated) throw new Error('无法读取更新后的本地曲目。')
-    return updated
+    if (!row) throw new Error('曲目不存在或已被删除。')
+    if (this.pendingLocalDeletes.has(row.path)) throw new Error('该曲目正在移入废纸篓，不能同时编辑。')
+    const nextCover = coverInput === undefined ? row.cover_url : coverUrl
+    const nextAlbum = album === undefined ? row.album : album
+    const edited = (title !== before.title ? MANUAL_TITLE : 0) |
+      (artist !== before.artist ? MANUAL_ARTIST : 0) |
+      (album !== undefined && album !== before.album ? MANUAL_ALBUM : 0) |
+      (coverInput !== undefined && nextCover !== before.cover_url ? MANUAL_COVER : 0)
+    this.db.prepare(`
+      UPDATE tracks SET title = ?, artist = ?, album = ?, cover_url = ?, manual_lyrics = ?,
+          manual_song_fields = manual_song_fields | ?, updated_at = ?
+      WHERE id = ? AND is_deleted = 0
+    `).run(title === before.title ? row.title : title, artist === before.artist ? row.artist : artist,
+      album === before.album ? row.album : nextAlbum,
+      coverInput !== undefined && nextCover === before.cover_url ? row.cover_url : nextCover,
+      lyrics === undefined ? row.manual_lyrics : lyrics, edited, Date.now(), id)
+    return this.getTrackDetail(id)!
   }
 
-  /**
-   * 用 AI 检索结果补全曲目元数据（同一次检索，不额外调用模型）：
-   * - 标题仅当仍等于路径文件名（去扩展名，即导入时的默认标题）时才替换；
-   * - 艺术家仅当当前为空时才填入；
-   * - 仅本地曲目；已删除或有删除意图的曲目不更新；不触碰音频文件。
-   * WHERE 里比对读取到的当前值（title/artist），检索期间用户手动改过的字段不会被覆盖。
-   * 返回是否真的写入了字段。
-   */
-  fillTrackMetaFromAi(trackId: string, aiTitle: unknown, aiArtist: unknown): boolean {
-    const title = sanitizeAiMetaValue(aiTitle)
-    const artist = sanitizeAiMetaValue(aiArtist)
-    if (!title && !artist) return false
-
-    const row = this.getTrackRow(trackId) // 已过滤 is_deleted = 0
-    if (!row || row.source_id !== 'local') return false
-    if (this.pendingLocalDeletes.has(row.path)) return false
-    const deleting = this.db.prepare(
-      'SELECT 1 FROM local_track_delete_intents WHERE track_id = ? LIMIT 1'
-    ).get(trackId)
-    if (deleting) return false
-
-    const nextTitle = title && row.title === basename(row.path, extname(row.path)) ? title : null
-    const nextArtist = artist && !row.artist?.trim() ? artist : null
-    if (!nextTitle && !nextArtist) return false
-
-    const info = this.db.prepare(`
-      UPDATE tracks
-      SET title = CASE WHEN ? IS NULL THEN title ELSE ? END,
-          artist = CASE WHEN ? IS NULL THEN artist ELSE ? END,
-          updated_at = ?
-      WHERE id = ? AND source_id = 'local' AND is_deleted = 0
-        AND title = ? AND artist IS ?
+  /** AI recognizes the track without inventing a MusicBrainz recording ID. */
+  applyAiIdentification(id: string, result: { title: string; artist: string; album: string; coverUrl: string | null }): void {
+    const row = this.getTrackRow(id)
+    if (!row || this.pendingLocalDeletes.has(row.path)) return
+    const isManual = (mask: number): boolean => Boolean(row.manual_song_fields & mask)
+    // Keep previously curated fields and confirmed MusicBrainz metadata. AI can
+    // fill missing fields independently; absent search values never clear them.
+    const title = !isManual(MANUAL_TITLE) && !row.mb_recording_id && row.title === basename(row.path, extname(row.path))
+      ? cleanIdentificationText(result.title) ?? row.title : row.title
+    const artist = !isManual(MANUAL_ARTIST) && !row.artist ? cleanIdentificationText(result.artist) : row.artist
+    const album = !isManual(MANUAL_ALBUM) && !row.album ? cleanIdentificationText(result.album) : row.album
+    const cover = !isManual(MANUAL_COVER) && !row.cover_url ? trustedCoverUrl(result.coverUrl) : row.cover_url
+    const now = Date.now()
+    this.db.prepare(`
+      UPDATE tracks SET title = ?, artist = ?, album = ?, cover_url = ?, ai_identified_at = ?, updated_at = ?
+      WHERE id = ? AND is_deleted = 0
         AND NOT EXISTS (SELECT 1 FROM local_track_delete_intents WHERE track_id = tracks.id)
-    `).run(nextTitle, nextTitle, nextArtist, nextArtist, Date.now(), trackId, row.title, row.artist)
-    return Number(info.changes) > 0
+    `).run(title, artist, album, cover, now, now, id)
   }
 
   async deleteLocalTrack(id: string): Promise<TrackDetail> {
@@ -659,14 +663,14 @@ export class LibraryService {
     const title = basename(entry.name, extname(entry.name))
 
     const byRemote = this.db.prepare(`
-      SELECT id, path, title, size, modified_at, is_deleted, mb_recording_id
+      SELECT id, path, title, size, modified_at, is_deleted, mb_recording_id, ai_identified_at, manual_song_fields
       FROM tracks
       WHERE source_id = ? AND remote_id = ? LIMIT 1
     `).get(sourceId, remoteId) as
-      { id: string; path: string; title: string; size: number; modified_at: number; is_deleted: number; mb_recording_id: string | null } | undefined
+      { id: string; path: string; title: string; size: number; modified_at: number; is_deleted: number; mb_recording_id: string | null; ai_identified_at: number | null; manual_song_fields: number } | undefined
 
     if (byRemote) {
-      const nextTitle = byRemote.mb_recording_id ? byRemote.title : title
+      const nextTitle = (byRemote.mb_recording_id || byRemote.ai_identified_at != null || (byRemote.manual_song_fields & MANUAL_TITLE)) ? byRemote.title : title
       const pathChanged = byRemote.path !== entry.path
       const changed = pathChanged ||
         byRemote.title !== nextTitle ||
@@ -689,13 +693,13 @@ export class LibraryService {
     }
 
     const byPath = this.db.prepare(`
-      SELECT id, remote_id, title, size, modified_at, is_deleted, mb_recording_id
+      SELECT id, remote_id, title, size, modified_at, is_deleted, mb_recording_id, ai_identified_at, manual_song_fields
       FROM tracks WHERE source_id = ? AND path = ? LIMIT 1
     `).get(sourceId, entry.path) as
-      { id: string; remote_id: string | null; title: string; size: number; modified_at: number; is_deleted: number; mb_recording_id: string | null } | undefined
+      { id: string; remote_id: string | null; title: string; size: number; modified_at: number; is_deleted: number; mb_recording_id: string | null; ai_identified_at: number | null; manual_song_fields: number } | undefined
 
     if (byPath) {
-      const nextTitle = byPath.mb_recording_id ? byPath.title : title
+      const nextTitle = (byPath.mb_recording_id || byPath.ai_identified_at != null || (byPath.manual_song_fields & MANUAL_TITLE)) ? byPath.title : title
       const changed = byPath.remote_id !== remoteId ||
         byPath.title !== nextTitle ||
         byPath.size !== entry.size ||
@@ -869,8 +873,7 @@ export class LibraryService {
     if (!stateRow) return null
 
     const rows = this.db.prepare(`
-      SELECT qt.position, t.id, t.source_id, t.remote_id, t.path, t.title, t.artist,
-             t.duration_sec, t.size, t.modified_at, t.md5, t.is_deleted
+      SELECT qt.position, ${TRACK_COLUMNS_T}
       FROM queue_tracks qt
       JOIN tracks t ON t.id = qt.track_id
       WHERE t.is_deleted = 0
@@ -1069,8 +1072,7 @@ export class LibraryService {
   listPlayHistory(limit: number): PlayHistoryEntry[] {
     const capped = Math.max(1, Math.min(Math.trunc(limit) || 20, 500))
     const rows = this.db.prepare(`
-      SELECT t.id, t.source_id, t.remote_id, t.path, t.title, t.artist, t.duration_sec,
-             t.size, t.modified_at, t.md5, t.is_deleted, h.played_at
+      SELECT ${TRACK_COLUMNS_T}, h.played_at
       FROM play_history h
       JOIN tracks t ON t.id = h.track_id
       WHERE t.is_deleted = 0
@@ -1180,6 +1182,21 @@ export class LibraryService {
     return result
   }
 
+  saveSongInfo(input: SongMetaInput, track: TrackDetail | null, recognition: {
+    title: string; artist: string; album: string; coverUrl: string | null
+  }): SongMeta {
+    return runInTransaction(this.db, () => {
+      const meta = this.upsertSongMeta(input)
+      if (meta.found && track) {
+        const current = this.getTrackRow(track.id)
+        if (current?.path === track.path && current.source_id === track.sourceId) {
+          this.applyAiIdentification(track.id, recognition)
+        }
+      }
+      return meta
+    })
+  }
+
   upsertSongMeta(input: SongMetaInput): SongMeta {
     const path = input.path.trim() || input.title.trim()
     const title = input.title.trim() || path
@@ -1208,10 +1225,13 @@ export class LibraryService {
     const lyricsBilingual = JSON.stringify(input.lyricsBilingual)
     this.db.prepare(`
       INSERT INTO song_meta (
-        id, path, title, intro, lyrics, lyrics_bilingual, source, model, found, reason, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        id, path, title, artist, album, cover_url, intro, lyrics, lyrics_bilingual, source, model, found, reason, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(path) DO UPDATE SET
         title = excluded.title,
+        artist = excluded.artist,
+        album = excluded.album,
+        cover_url = excluded.cover_url,
         intro = excluded.intro,
         lyrics = excluded.lyrics,
         lyrics_bilingual = excluded.lyrics_bilingual,
@@ -1224,6 +1244,9 @@ export class LibraryService {
       id,
       path,
       title,
+      cleanIdentificationText(input.artist),
+      cleanIdentificationText(input.album),
+      trustedCoverUrl(input.coverUrl),
       input.intro,
       input.lyrics,
       lyricsBilingual,
@@ -1234,7 +1257,7 @@ export class LibraryService {
       now
     )
     const row = this.db.prepare(`
-      SELECT id, path, title, intro, lyrics, lyrics_bilingual, source, model, found, reason, updated_at
+      SELECT id, path, title, artist, album, cover_url, intro, lyrics, lyrics_bilingual, source, model, found, reason, updated_at
       FROM song_meta WHERE path = ? LIMIT 1
     `).get(path) as SongMetaDbRow | undefined
     if (!row) throw new Error('无法保存歌曲信息。')
@@ -1244,8 +1267,14 @@ export class LibraryService {
   getSongMeta(identifier: string): SongMeta | null {
     const value = identifier.trim()
     if (!value) return null
+    const track = this.getTrackRow(value)
+    if (track) {
+      const meta = this.getSongMetaByPath(track.path)
+      if (meta?.source && meta.source !== track.source_id) return null
+      return meta
+    }
     const row = this.db.prepare(`
-      SELECT id, path, title, intro, lyrics, lyrics_bilingual, source, model, found, reason, updated_at
+      SELECT id, path, title, artist, album, cover_url, intro, lyrics, lyrics_bilingual, source, model, found, reason, updated_at
       FROM song_meta
       WHERE id = ? OR path = ? OR title = ?
       ORDER BY updated_at DESC
@@ -1256,7 +1285,7 @@ export class LibraryService {
 
   private getSongMetaByPath(path: string): SongMeta | null {
     const row = this.db.prepare(`
-      SELECT id, path, title, intro, lyrics, lyrics_bilingual, source, model, found, reason, updated_at
+      SELECT id, path, title, artist, album, cover_url, intro, lyrics, lyrics_bilingual, source, model, found, reason, updated_at
       FROM song_meta WHERE path = ? LIMIT 1
     `).get(path) as SongMetaDbRow | undefined
     return row ? songMetaFromRow(row) : null
@@ -1383,11 +1412,12 @@ export class LibraryService {
   }
 }
 
-function runInTransaction(db: LibraryDatabase, fn: () => void): void {
+function runInTransaction<T>(db: LibraryDatabase, fn: () => T): T {
   db.exec('BEGIN')
   try {
-    fn()
+    const result = fn()
     db.exec('COMMIT')
+    return result
   } catch (error) {
     db.exec('ROLLBACK')
     throw error

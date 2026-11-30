@@ -28,6 +28,7 @@ import {
   type Track,
   type TrackContextMenuAction,
   type TrackContextMenuRequest,
+  type TrackEditInput,
   type TrackIdentification,
   type UpdateSnapshot
 } from '../shared/ipc'
@@ -191,6 +192,7 @@ ipcMain.handle(
     getLibrary().listTracksPage(sourceId, offset, limit, search, identified ?? 'all')
 )
 ipcMain.handle(IPC_CHANNELS.trackGetDetail, (_event, id: string) => getLibrary().getTrackDetail(id))
+ipcMain.handle(IPC_CHANNELS.trackEdit, (_event, id: string, input: TrackEditInput) => getLibrary().editTrack(id, input))
 
 ipcMain.handle(IPC_CHANNELS.openLocalTracks, async (): Promise<Track[]> => {
   const options: OpenDialogOptions = {

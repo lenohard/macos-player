@@ -549,6 +549,51 @@
   color: var(--text);
 }
 
+.song-info-result-metadata {
+  display: grid;
+  gap: 0;
+  margin: 0 0 18px;
+  border-top: 1px solid var(--border);
+}
+
+.song-info-result-metadata > div {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr);
+  gap: 12px;
+  align-items: center;
+  min-height: 38px;
+  padding: 7px 2px;
+  border-bottom: 1px solid var(--border);
+}
+
+.song-info-result-metadata dt {
+  color: var(--faint);
+  font-size: 11px;
+}
+
+.song-info-result-metadata dd {
+  min-width: 0;
+  margin: 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.song-info-result-cover {
+  display: grid;
+  width: 64px;
+  height: 64px;
+  place-items: center;
+  object-fit: cover;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 8px;
+}
+
+.song-info-result-untrusted {
+  color: var(--muted);
+  font-size: 11px;
+}
+
 .song-info-result-intro {
   margin: 0;
   font-size: 13px;

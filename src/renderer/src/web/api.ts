@@ -9,6 +9,7 @@ import type {
   SongInfoTask,
   Track,
   TrackDetail,
+  TrackEditInput,
   TrackIdentification,
   TrackIdentificationMethod,
   TrackIdentificationResult,
@@ -22,6 +23,7 @@ export type WebPlaylistSummary = PlaylistSummary & { builtin?: boolean }
 export type CornerWebApi = Pick<IPCApi,
   | 'listTracksPage'
   | 'trackGetDetail'
+  | 'trackEdit'
   | 'playlistListTracks'
   | 'playlistAddTrack'
   | 'favoritesList'
@@ -40,7 +42,6 @@ export type CornerWebApi = Pick<IPCApi,
   playlistList(): Promise<WebPlaylistSummary[]>
   playlistCreate(name: string): Promise<WebPlaylistSummary>
   listRandomTracks(count: number): Promise<TracksPage>
-  trackUpdate(id: string, title: string, artist: string | null): Promise<Track>
   trackDelete(id: string): Promise<{ ok: true }>
   trackIdentify(id: string, method?: TrackIdentificationMethod): Promise<TrackIdentificationResult>
   rescanLibrary(): Promise<LocalLibraryScanSummary>
@@ -146,10 +147,10 @@ export function createCornerWebApi(onConnection: ConnectionListener): CornerWebA
       return track ? withAudio(track) : null
     },
 
-    async trackUpdate(id, title, artist) {
-      const track = await request<Track>(
+    async trackEdit(id, input: TrackEditInput) {
+      const track = await request<TrackDetail>(
         `./api/tracks/${encodeURIComponent(id)}`,
-        mutation('PATCH', { title, artist })
+        mutation('PATCH', input)
       )
       return withAudio(track)
     },

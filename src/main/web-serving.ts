@@ -5,6 +5,7 @@ import { extname, join } from 'node:path'
 import { Readable } from 'node:stream'
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web'
 import { pipeline } from 'node:stream/promises'
+import { COVER_IMAGE_CSP } from '../shared/cover-url'
 
 const renderer = join(__dirname, '../renderer')
 const STATIC_TYPES: Record<string, string> = {
@@ -28,7 +29,7 @@ export async function serveWebAsset(pathname: string, req: IncomingMessage, res:
     'Content-Type': STATIC_TYPES[extname(asset)],
     'Content-Length': info.size,
     'Cache-Control': asset.startsWith('assets/') ? 'private, max-age=31536000, immutable' : 'no-cache',
-    'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://coverartarchive.org https://archive.org https://*.archive.org; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+    'Content-Security-Policy': `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: ${COVER_IMAGE_CSP}; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`,
     'X-Content-Type-Options': 'nosniff'
   })
   if (req.method === 'HEAD') res.end()

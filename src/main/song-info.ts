@@ -4,6 +4,7 @@ import { DEFAULT_AI_MODEL } from '../shared/ai-defaults'
 import type { SongInfoMeta, SongInfoTask, SongInfoToolStatus } from '../shared/ipc'
 import type { LibraryService, SongLyricsLine, SongMeta } from './library'
 import { SongInfoTaskManager } from './song-info-tasks'
+import { trustedCoverUrl } from '../shared/cover-url'
 
 // song-info 通过本地 pi-web 服务（https://github.com/agegr/pi-web）联网检索歌曲资料。
 // corner 不内嵌 pi SDK、不存任何 key：模型/鉴权由 pi-web 侧统一（共享 ~/.pi/agent）。
@@ -27,34 +28,35 @@ const DEFAULT_SONG_INFO_PROMPT = [
   '',
   '【检索要求】',
   '1. 必须使用 web_search 工具联网搜索，禁止仅凭记忆回答',
-  '2. 搜索次数不限：按需多次搜索，直到拿到歌曲介绍和完整歌词（建议分别搜「介绍」和「歌词」，用歌曲本身语言的关键词）',
+  '2. 一次检索任务内按需多次搜索，核对歌名、演唱者、同一录音版本的专辑和封面，并查找介绍及歌词；使用歌曲本身语言的关键词。',
   '3. 外语歌曲尽量再搜索歌词的中文翻译',
   '4. 歌词原文（lyrics / lyricsBilingual 的 original）必须从搜索或 API 返回的歌词文本中逐字复制：保留所有空格、标点与大小写，严禁凭记忆背诵、改写、合并或丢失单词间的空格',
   '',
   '【最终输出格式 — 程序按此解析入库，极其重要】',
   '全部搜索完成后，只输出一行 JSON：无解释、无前后缀、无 Markdown 代码围栏。字段固定为：',
-  '{"found":true,"title":"歌曲标题","artist":"艺术家","intro":"歌曲介绍","lyrics":"完整歌词","lyricsBilingual":[],"reason":""}',
+  '{"found":true,"title":"歌曲标题","artist":"艺术家","album":"专辑","coverUrl":"","intro":"歌曲介绍","lyrics":"完整歌词","lyricsBilingual":[],"reason":""}',
   '- found (boolean)：是否成功找到歌曲信息',
   '- title (string)：歌曲标题（检索到的官方/通行写法）；无法确认时返回空字符串，禁止编造',
   '- artist (string)：艺术家/歌手名；无法确认时返回空字符串，禁止编造',
+  '- album (string)：确认对应录音的发行专辑或单曲名称；不确定则留空',
+  '- coverUrl (string)：该发行已查证的 HTTPS 封面图片直链（Cover Art Archive、Internet Archive、Apple Music 图片 CDN *.mzstatic.com、Wikimedia Commons upload.wikimedia.org）；不是网页地址，不得猜测，查不到留空',
   '- intro (string)：歌曲介绍（背景、歌手、专辑等）；无则空字符串',
   '- lyrics (string)：完整歌词，行间用 \\n 分隔（中文歌曲用此字段）',
   '- lyricsBilingual (array)：外语歌曲逐行 {"original":"原文","translated":"中文翻译"}；中文歌曲为空数组',
   '- reason (string)：found=false 时填具体原因；true 时为空字符串',
   '',
-  '无法确认歌曲或歌词时返回 {"found":false,"title":"","artist":"","intro":"","lyrics":"","lyricsBilingual":[],"reason":"具体原因"}。',
+  '确认歌曲但未找到歌词或封面时，仍返回 found:true，缺少的字段留空；只有无法确认歌曲才返回 found:false。',
   '',
   '用户请求：{query}'
 ].join('\n')
 
-// 自定义提示词同样必须带上 title/artist：程序按固定字段解析，缺字段就无法补全曲目标题与艺术家。
+// Custom prompts must also request the complete result in the same lookup.
 const CUSTOM_PROMPT_META_SUFFIX = [
   '',
-  '【附加输出要求 — 程序按此解析入库，必须遵守】',
-  '最终输出的那行 JSON 除上述字段外，必须额外包含 title 与 artist 两个字符串字段：',
-  '{"found":true,"title":"歌曲标题","artist":"艺术家/歌手名",…其余字段照旧}',
-  '- 仅在确认检索到的就是这首歌时填写；无法确认或查不到时返回空字符串 ""，禁止编造或猜测。',
-  '- found=false 时 title 与 artist 同样必须存在且为空字符串。'
+  '【附加输出要求】同一次任务必须联网核对歌名、演唱者、对应录音的发行专辑、封面、介绍和歌词。',
+  '最后只输出一行 JSON：{"found":true,"title":"","artist":"","album":"","coverUrl":"","intro":"","lyrics":"","lyricsBilingual":[],"reason":""}。',
+  'coverUrl 仅填已查证的 HTTPS 图片直链：Cover Art Archive、Internet Archive、*.mzstatic.com 或 upload.wikimedia.org；切勿猜测。',
+  '双语歌词使用逐行对象 {"original":"原文","translated":"中文"}。确认歌曲即 found:true，缺失字段留空；无法确认歌曲才 found:false，并填写 reason。'
 ].join('\n')
 
 function piWebUnavailableError(base: string, detail: string): Error {
@@ -149,9 +151,11 @@ function promptArtist(prompt: string): string | null {
 export interface SongInfoResult {
   intro: string
   lyrics: string | SongLyricsLine[]
-  /** 模型确认的标题/艺术家；缺失或无法确认时为空字符串（仅用于补全曲目元数据）。 */
+  /** 模型确认的曲目字段，无法确认时留空。 */
   title: string
   artist: string
+  album: string
+  coverUrl: string | null
   found: boolean
   reason?: string
 }
@@ -248,9 +252,11 @@ function normalizeResult(value: unknown): SongInfoResult {
   const lyrics = typeof lyricsSource === 'string' ? lyricsSource.trim() : lines
   const found = raw.found === true
   if (!found) {
-    return { intro: '', lyrics: '', title: '', artist: '', found: false, reason: asText(raw.reason) || '未找到可靠的歌曲信息或歌词。' }
+    return { intro: '', lyrics: '', title: '', artist: '', album: '', coverUrl: null, found: false, reason: asText(raw.reason) || '未找到可靠的歌曲信息或歌词。' }
   }
-  return { intro, lyrics, title: asText(raw.title), artist: asText(raw.artist), found: true }
+  const title = asText(raw.title)
+  return { intro, lyrics, title: title.length <= 500 && !title.includes('\0') ? title : '',
+    artist: asText(raw.artist), album: asText(raw.album), coverUrl: trustedCoverUrl(raw.coverUrl), found: true }
 }
 
 function lyricsText(lyrics: string | SongLyricsLine[]): string {
@@ -714,7 +720,8 @@ export class SongInfoService {
     if (existing) return { requestId: existing.id }
     const prompt = [
       `歌曲名: ${detail.title}`,
-      detail.artist ? `歌手: ${detail.artist}` : ''
+      detail.artist ? `歌手: ${detail.artist}` : '',
+      detail.album ? `专辑: ${detail.album}` : ''
     ]
       .filter(Boolean)
       .join('\n')
@@ -844,25 +851,20 @@ export class SongInfoService {
         throw new SongInfoCanceledError()
       }
       const result = normalizeResult(parseJson(text))
-      const meta = this.library.upsertSongMeta({
+      const meta = this.library.saveSongInfo({
         ...metadata,
+        ...(track ? { path: track.path, source: track.sourceId } : {}),
+        title: result.title || metadata.title,
+        artist: result.artist,
+        album: result.album,
+        coverUrl: result.coverUrl,
         intro: result.intro,
         lyrics: lyricsText(result.lyrics),
         lyricsBilingual: bilingualLines(result.lyrics),
         model,
         found: result.found,
         reason: result.reason
-      })
-      if (trackId && result.found) {
-        // 同一次检索结果顺带补全曲目标题/艺术家（仅本地曲目，条件写入见 LibraryService）；
-        // 补全失败不影响已保存的歌曲资料与任务结果。
-        try {
-          this.library.fillTrackMetaFromAi(trackId, result.title, result.artist)
-        } catch (error) {
-          // 歌词已保存，但保留诊断信息以便排查元数据补全失败。
-          console.error('[song-info] Failed to update track metadata:', error)
-        }
-      }
+      }, track, result)
       this.tasks.complete(
         taskId,
         meta,
@@ -900,7 +902,7 @@ export class SongInfoService {
     const custom = this.getConfig().songInfoPrompt?.trim()
     if (custom) {
       // 自定义提示词：支持 {query} 占位符；未提供时把用户请求追加到末尾。
-      // 末尾再补固定的 title/artist 输出要求，保证入库字段完整。
+      // 末尾再补固定的完整曲目信息输出要求，保证入库字段完整。
       const body = custom.includes('{query}')
         ? custom.split('{query}').join(prompt)
         : `${custom}\n\n用户请求：${prompt}`

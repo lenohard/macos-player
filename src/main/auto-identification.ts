@@ -110,7 +110,7 @@ function toTrack(row: TrackRow): Track {
     durationSec: row.duration_sec,
     sourceId: row.source_id,
     playbackUrl: `app-media://${row.id}/audio`,
-    identified: Boolean(row.mb_recording_id)
+    identified: Boolean(row.mb_recording_id || row.ai_identified_at != null)
   }
 }
 
@@ -151,7 +151,7 @@ export class AutoIdentificationService {
     const pending: AutoIdentificationPending[] = []
     for (const row of this.activeRows()) {
       const track = this.library.getTrackRow(row.track_id)
-      if (!track || track.mb_recording_id) {
+      if (!track || track.mb_recording_id || track.ai_identified_at != null) {
         this.remove(row.track_id)
         continue
       }
@@ -161,7 +161,7 @@ export class AutoIdentificationService {
     const noMatch: AutoIdentificationTrack[] = []
     for (const row of this.noResultRows()) {
       const track = this.library.getTrackRow(row.track_id)
-      if (!track || track.mb_recording_id) continue
+      if (!track || track.mb_recording_id || track.ai_identified_at != null) continue
       noMatch.push({ trackId: row.track_id, title: track.title, artist: track.artist })
     }
     return { enabled: this.enabled, pending, noMatch }
@@ -196,7 +196,7 @@ export class AutoIdentificationService {
     }
     const persisted = this.rowOf(trackId)
     // no-result 永久跳过：不看 next_attempt_at（旧冷却行/已到期行同样不再自动重查）。
-    if (track.mbRecordingId || persisted?.state === 'active' || persisted?.state === 'ignored' ||
+    if (track.identified || track.mbRecordingId || persisted?.state === 'active' || persisted?.state === 'ignored' ||
         persisted?.state === 'no-result' || !this.enabled) {
       return { state: this.state() }
     }
@@ -208,7 +208,7 @@ export class AutoIdentificationService {
       // 删除则清理旧记录。暂时性错误由 catch 交给调用方，不写任何持久状态。
       if (generation !== this.generation) return
       const current = this.library.getTrackDetail(trackId)
-      if (!current || current.mbRecordingId) {
+      if (!current || current.identified || current.mbRecordingId) {
         this.remove(trackId)
         return
       }
@@ -242,7 +242,7 @@ export class AutoIdentificationService {
       if (row) this.remove(trackId)
       return { state: this.state() }
     }
-    if (track.mbRecordingId) {
+    if (track.identified || track.mbRecordingId) {
       // 已被更新的手工识别解决：幂等返回现状（不动 ignored/no-result 记录）。
       if (row?.state === 'active') this.remove(trackId)
       return { state: this.state(), track: toTrack(this.library.getTrackRow(trackId)!) }

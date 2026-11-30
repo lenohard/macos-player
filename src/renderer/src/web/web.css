@@ -334,8 +334,7 @@ button.web-connection {
 .web-auto-result-notice { color: var(--accent); }
 .web-auto-no-candidates { padding: 16px 0 4px; text-align: center; }
 
-.web-page-heading h1,
-.web-detail-heading h1 {
+.web-page-heading h1 {
   margin: 2px 0 0;
   overflow: hidden;
   font-size: clamp(23px, 6vw, 30px);
@@ -345,8 +344,7 @@ button.web-connection {
   white-space: nowrap;
 }
 
-.web-page-heading p:not(.web-eyebrow),
-.web-detail-heading p {
+.web-page-heading p:not(.web-eyebrow) {
   margin: 5px 0 0;
   overflow: hidden;
   color: var(--muted);
@@ -637,18 +635,11 @@ button.web-connection {
 }
 
 .web-detail-heading .web-back { flex: 0 0 auto; }
-.web-detail-copy { width: 100%; min-width: 0; }
-.web-detail-actions {
-  display: flex;
-  width: 100%;
-  flex: 0 0 auto;
-  gap: 7px;
-}
+.web-detail-actions { display: flex; gap: 7px; }
 .web-detail-actions .quiet-button { min-height: 44px; }
 .web-track-detail-page .track-detail > .detail-header { display: none; }
 .web-track-detail-page .track-detail { max-width: none; padding-bottom: 0; }
 .web-track-detail-page .detail-info h2 { margin: 0; }
-.web-track-detail-page .detail-info p { display: none; }
 .web-track-detail-page .detail-actions .primary-button,
 .web-track-detail-page .detail-actions .quiet-button { min-height: 44px; }
 
@@ -729,7 +720,8 @@ button.web-connection {
 .web-main .ai-center-state { min-height: 200px; }
 .web-main .song-info-header { flex-wrap: wrap; }
 .web-main .song-info-header .primary-button,
-.web-main .song-info-header .quiet-button { min-height: 44px; }
+.web-main .song-info-header .quiet-button,
+.web-main .detail-lyrics-row .quiet-button { min-height: 44px; }
 .web-main .detail-sections { width: 100%; }
 .web-main .detail-sections button { min-height: 44px; flex: 1; }
 .web-main .detail-copy-button { min-height: 44px; }
@@ -751,6 +743,7 @@ button.web-connection {
 .web-shell .app-dialog-body .quiet-button,
 .web-shell .app-dialog-body .primary-button { min-height: 44px; }
 .web-shell .app-text-input { height: 44px; font-size: 16px; }
+.web-shell .track-edit-lyrics { font-size: 16px; }
 .web-shell .web-random-form { display: flex; flex-direction: column; gap: 8px; }
 .web-shell .web-random-form .app-text-input { width: 100%; }
 .web-shell .web-random-form p { margin: 0; }
@@ -794,10 +787,6 @@ button.web-connection {
   .web-page:has(> .filter-chips) > .web-search { max-width: none; }
   .web-playlist-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .web-list-status > span:last-child { display: inline; }
-  .web-detail-heading { flex-wrap: nowrap; align-items: center; }
-  .web-detail-copy { width: auto; flex: 1; }
-  .web-detail-actions { width: auto; }
-  .web-detail-heading .web-back { order: 2; margin: 0; }
   .web-toast { right: 20px; bottom: 224px; left: auto; width: 360px; }
 }
 
