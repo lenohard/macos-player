@@ -586,12 +586,12 @@ export default function WebApp() {
           <div className="web-heading-actions">
             <button type="button" className="quiet-button web-auto-review-button"
               data-testid="auto-identification-review"
-              aria-label={`待确认（${autoIdentification.state.pending.length}）`}
+              aria-label={`未能确定（${autoIdentification.state.pending.length}）`}
               onClick={() => {
                 setAutoIdentificationDialog('pending')
                 void autoIdentification.refresh()
               }}>
-              待确认 <span data-testid="auto-identification-pending-count">{autoIdentification.state.pending.length}</span>
+              未能确定 <span data-testid="auto-identification-pending-count">{autoIdentification.state.pending.length}</span>
             </button>
             <button type="button" className="quiet-button web-auto-review-button"
               data-testid="auto-identification-no-match"

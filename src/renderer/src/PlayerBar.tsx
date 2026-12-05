@@ -1,5 +1,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
-import type { PlaylistSummary, Track } from '@shared/ipc'
+import type { PlaylistSummary, Track, TrackDetail } from '@shared/ipc'
+import CoverImage from './CoverImage'
+import MusicBrainzIdentify from './MusicBrainzIdentify'
 
 export interface PlayerBarHandle {
   /** Start a selected track synchronously in the user's click handler (iOS Safari). */
@@ -35,6 +37,12 @@ interface PlayerBarProps {
   isFavorite: boolean
   onToggleFavorite(): void
   onOpenDetail(): void
+  /** 仅桌面端传入；网页播放器保留原展示和识别入口。 */
+  identification?: {
+    detail: TrackDetail | null
+    onApplied(detail: TrackDetail): void
+    uncertain?: boolean
+  }
 }
 
 // 文本类输入框（搜索、歌单命名等）里不应被空格劫持；range 滑杆等控件除外
@@ -78,7 +86,8 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
   onAddToPlaylist,
   isFavorite,
   onToggleFavorite,
-  onOpenDetail
+  onOpenDetail,
+  identification
 }: PlayerBarProps, ref) {
   const audioRef = useRef<HTMLAudioElement>(null)
   const explicitTrackRef = useRef<string | null>(null)
@@ -88,6 +97,14 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
   const [volume, setVolume] = useState(0.8)
   const [playbackError, setPlaybackError] = useState<string | null>(null)
   const [showPlaylistMenu, setShowPlaylistMenu] = useState(false)
+  const [identifyOpen, setIdentifyOpen] = useState(false)
+  const currentTrackId = currentTrack?.id
+  const identifyDetail = identification && identification.detail?.id === currentTrackId ? identification.detail : null
+  const displayTrack = identifyDetail ?? currentTrack
+
+  useEffect(() => {
+    setIdentifyOpen(false)
+  }, [currentTrackId])
 
   useImperativeHandle(ref, () => ({
     play(track) {
@@ -276,25 +293,39 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
         onError={() => setPlaybackError('无法播放此文件')}
       />
 
-      <div
-        className="now-playing"
-        role="button"
-        tabIndex={0}
-        aria-label="查看详情"
-        title="查看详情"
-        onClick={onOpenDetail}
-        onKeyDown={event => {
-          if (event.key === 'Enter' || event.key === ' ') {
-            event.preventDefault()
-            onOpenDetail()
-          }
-        }}
-      >
-        <div className="cover-placeholder" aria-hidden="true">♪</div>
-        <div className="now-playing-text">
-          <strong>{currentTrack?.title ?? '未在播放'}</strong>
-          <span>{playbackError ?? currentTrack?.artist ?? (currentTrack ? '云盘音乐' : '选择音乐开始播放')}</span>
+      <div className="now-playing-group">
+        <div
+          className="now-playing"
+          role="button"
+          tabIndex={0}
+          aria-label="查看详情"
+          title="查看详情"
+          onClick={onOpenDetail}
+          onKeyDown={event => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault()
+              onOpenDetail()
+            }
+          }}
+        >
+          {identification ? (
+            <CoverImage src={displayTrack?.coverUrl} className="cover-placeholder player-cover" alt="" />
+          ) : <div className="cover-placeholder" aria-hidden="true">♪</div>}
+          <div className="now-playing-text">
+            <strong>{displayTrack?.title ?? '未在播放'}</strong>
+            <span>{playbackError ?? displayTrack?.artist ?? (currentTrack ? '云盘音乐' : '选择音乐开始播放')}{identification?.uncertain && !displayTrack?.identified ? ' · 自动识别未能确定' : ''}</span>
+          </div>
         </div>
+        {identification && (
+          <button
+            type="button"
+            className="icon-button player-identify-button"
+            disabled={!currentTrack || !identifyDetail || identifyOpen}
+            aria-label="识别当前歌曲"
+            title={identifyDetail ? '识别当前歌曲' : '正在读取曲目信息'}
+            onClick={() => setIdentifyOpen(true)}
+          >◎</button>
+        )}
       </div>
 
       <div className="transport">
@@ -411,6 +442,15 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
           aria-label="音量"
         />
       </div>
+      {identification && identifyOpen && identifyDetail && (
+        <MusicBrainzIdentify
+          detail={identifyDetail}
+          initialOpen
+          showHeader={false}
+          onApplied={identification.onApplied}
+          onClose={() => setIdentifyOpen(false)}
+        />
+      )}
     </footer>
   )
 })

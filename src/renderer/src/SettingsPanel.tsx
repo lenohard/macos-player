@@ -6,7 +6,7 @@ import AboutPanel from './AboutPanel'
 import AiSettings from './AiSettings'
 import BackupSettings from './BackupSettings'
 
-type SettingsSection = 'connections' | 'backup' | 'ai' | 'about'
+type SettingsSection = 'connections' | 'identification' | 'backup' | 'ai' | 'about'
 
 interface Props {
   section: SettingsSection
@@ -15,6 +15,11 @@ interface Props {
   baiduBusy: boolean
   onBaiduLogin: () => void
   onBaiduLogout: () => void
+  autoIdentificationEnabled: boolean | null
+  autoIdentificationBusy: boolean
+  autoIdentificationError: string | null
+  onAutoIdentificationChange: (enabled: boolean) => void
+  onAutoIdentificationRetry: () => void
   webdavStatus: WebDAVStatus | null
   webdavBusy: boolean
   webdavForm: { url: string; username: string; password: string }
@@ -55,6 +60,12 @@ export default function SettingsPanel(props: Props) {
           onClick={() => props.onSectionChange('connections')}
         >
           连接
+        </button>
+        <button type="button" aria-current={props.section === 'identification' ? 'page' : undefined}
+          className={props.section === 'identification' ? 'active' : ''}
+          onClick={() => props.onSectionChange('identification')}
+        >
+          歌曲识别
         </button>
         <button type="button" aria-current={props.section === 'backup' ? 'page' : undefined}
           className={props.section === 'backup' ? 'active' : ''}
@@ -168,6 +179,43 @@ export default function SettingsPanel(props: Props) {
               </form>
             </section>
             </>
+          </div>
+        ) : props.section === 'identification' ? (
+          <div className="settings-sections">
+            <section className="settings-section" aria-labelledby="auto-identification-settings-title">
+              <div className="settings-section-header">
+                <div>
+                  <h2 id="auto-identification-settings-title">播放时自动识别</h2>
+                  <p>使用 AcoustID 音频指纹补全当前歌曲的曲名、歌手、专辑和封面。</p>
+                </div>
+                <span className={`settings-status${props.autoIdentificationEnabled ? ' connected' : ''}`} role="status">
+                  {props.autoIdentificationEnabled === null ? '读取中' : props.autoIdentificationBusy ? '保存中' : props.autoIdentificationEnabled ? '已开启' : '已关闭'}
+                </span>
+              </div>
+              <label className="settings-switch">
+                <input
+                  className="settings-switch-control"
+                  type="checkbox"
+                  role="switch"
+                  checked={props.autoIdentificationEnabled ?? false}
+                  disabled={props.autoIdentificationEnabled === null || props.autoIdentificationBusy}
+                  onChange={event => props.onAutoIdentificationChange(event.target.checked)}
+                />
+                <span>
+                  <strong>自动识别正在播放的歌曲</strong>
+                  <small>默认关闭。开启后，每首未识别歌曲只自动查询一次。</small>
+                </span>
+              </label>
+              <p className="settings-hint">
+                综合候选、文件名和时长选择可信结果；无法确定时保留原信息。已手工修改的字段不会被覆盖，识别不修改原音频文件。
+              </p>
+              <p className="settings-hint">AcoustID Key 可在识别弹窗中配置；已保存的 Key 不会显示。</p>
+              {props.autoIdentificationError && (
+                <ActionNotice title="自动识别设置不可用" message={props.autoIdentificationError}
+                  action={{ label: '重新读取', run: props.onAutoIdentificationRetry }}
+                  onDismiss={() => props.onAutoIdentificationRetry()} />
+              )}
+            </section>
           </div>
         ) : props.section === 'backup' ? (
           <BackupSettings />

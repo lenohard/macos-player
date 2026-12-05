@@ -15,7 +15,7 @@ import SongInfoResult from './SongInfoResult'
 import { trackSourceLabel } from './sourceLabels'
 
 type TrackDetailApi = Pick<IPCApi, 'trackGetDetail' | 'trackEdit' | 'songInfoGet' | 'songInfoLookup' |
-  'musicBrainzLookup' | 'trackApplyIdentification'> &
+  'musicBrainzLookup' | 'trackApplyIdentification' | 'acoustidKeyStatus' | 'acoustidKeySet'> &
   Partial<Pick<IPCApi, 'trackDownload'>>
 
 interface TrackDetailProps {

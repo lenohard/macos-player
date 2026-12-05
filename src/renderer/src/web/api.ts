@@ -36,6 +36,8 @@ export type CornerWebApi = Pick<IPCApi,
   | 'songInfoCancelTask'
   | 'songInfoRetryTask'
   | 'songInfoDeleteTask'
+  | 'acoustidKeyStatus'
+  | 'acoustidKeySet'
   | 'musicBrainzLookup'
   | 'trackApplyIdentification'
 > & {
@@ -123,6 +125,8 @@ export function createCornerWebApi(onConnection: ConnectionListener): CornerWebA
   }
 
   return {
+    acoustidKeyStatus: () => request<{ configured: boolean }>('./api/settings/acoustid-key'),
+    acoustidKeySet: async key => { await request('./api/settings/acoustid-key', mutation('PUT', { key })) },
     getAutoIdentification: () => request<AutoIdentificationState>('./api/auto-identification'),
     setAutoIdentificationEnabled: enabled => request<AutoIdentificationState>('./api/auto-identification', mutation('PATCH', { enabled })),
     autoIdentifyPlaying: (trackId, signal) => autoIdentificationMutation('./api/auto-identification/play', { trackId }, signal),

@@ -62,12 +62,14 @@ npm run dist:web  # 打包独立后台应用到 dist/web（macOS，不上传）
 
 ## 曲目识别
 
-Corner Web 的「设置」页可以开启「自动音频识别」（默认关闭），也可以选择歌曲介绍和歌词检索使用的默认模型。未识别曲目实际开始播放后，后台才会用 AcoustID 音频指纹和 MusicBrainz 查找录音。只有唯一、可信且曲名与艺术家齐全的匹配会直接更新曲库；多个候选或可信度不足的完整匹配会保存在「音乐库 → 待确认」，可稍后逐首选择或忽略。查询成功但没有候选的曲目会标为「未匹配」，以后播放时跳过自动查询，仍可手动识别。临时错误不会标成未匹配。开关与识别记录保存在 Web 服务端；关闭开关不会清空列表，识别也不会改写原音频文件。
+Corner Web 的「设置」页可以开启「自动音频识别」（默认关闭），也可以选择歌曲介绍和歌词检索使用的默认模型。未识别曲目实际开始播放后，后台才会用 AcoustID 音频指纹和 MusicBrainz 查找录音。系统综合指纹、文件名、已有标签与时长等线索，可信时自动更新曲库；无法确定时保留原信息，在「音乐库 → 未能确定」查看候选，无需选择。查询成功但没有候选的曲目会标为「未匹配」，以后播放时跳过自动查询，仍可手动识别。临时错误不会标成未匹配。开关与识别记录保存在 Web 服务端；关闭开关不会清空列表，识别也不会改写原音频文件。
 
-从曲目详情打开「识别歌曲」：默认使用 AcoustID 音频指纹，也可随时切换到 MusicBrainz 文字搜索。桌面的百度网盘与 WebDAV 曲目使用指纹时会临时下载音频（最多 256 MiB，下载等待上限 120 秒）。查询只返回候选；确认后才更新当前曲库，不改原文件。指纹对应的是录音，不一定能确定来自哪张专辑。
+桌面版在「设置 → 歌曲识别」中另有独立的「播放时自动识别」开关（默认关闭），配置和查询记录不与 Corner Web 混用。底部播放器显示曲库已保存的歌名、歌手与封面，并提供手动识别按钮；自动识别综合候选信息，可信时直接保存，无法确定时保留原信息并提示。只有实际开始播放才触发自动查询，切歌或关闭开关不会把旧曲目的结果写到另一首曲目。
+
+从曲目详情打开「识别歌曲」：默认使用 AcoustID 音频指纹，也可随时切换到 MusicBrainz 文字搜索。桌面的百度网盘与 WebDAV 曲目使用指纹时会临时下载音频（最多 256 MiB，下载等待上限 120 秒）。查询只返回候选，默认选中分数最高的录音；没有分数则沿用 MusicBrainz 的相关性顺序。可改选，点击「确认使用所选结果」才更新当前曲库，不改原文件。指纹对应的是录音，不一定能确定来自哪张专辑。
 
 - 运行识别的主机需有 `ffprobe`（用于读标签）及 [Chromaprint 的 `fpcalc`](https://github.com/acoustid/chromaprint/releases)（用于算指纹；macOS 可 `brew install ffmpeg chromaprint`）。如启动环境找不到 `fpcalc`，为对应进程设置 `CORNER_FPCALC_PATH` 为可执行文件的绝对路径。
-- 向 [AcoustID 注册应用](https://acoustid.org/new-application)获取应用 key。运行主进程时可用 `CORNER_ACOUSTID_CLIENT_KEY` 覆盖；在 macOS 上也可将 key 单独保存在 `~/Library/Application Support/corner/acoustid-client-key`（文件归当前用户所有，权限 `600`）。桌面和同一用户下的 Corner Web 会在识别时读取该文件，不须重启。不要把 key 放进仓库、浏览器或 CLI 参数里。AcoustID 只收到音频指纹、时长与应用 key，不收到原音频或文件路径；Corner 再向 MusicBrainz 查询匹配录音的元数据。
+- 向 [AcoustID 注册应用](https://acoustid.org/new-application)获取 Application API Key，在「歌曲识别」中填写并保存，即时生效；同一用户的桌面和 Corner Web 共用配置。macOS 配置保存在 `~/Library/Application Support/corner/acoustid-client-key`（文件归当前用户所有，权限 `600`）；文件优先于 `CORNER_ACOUSTID_CLIENT_KEY` 环境变量。不要把 key 放进仓库或 CLI 参数里。AcoustID 只收到音频指纹、时长与应用 key，不收到原音频或文件路径；Corner 再向 MusicBrainz 查询匹配录音的元数据。
 - 没有配置指纹依赖时仍可手动做文字搜索。网页和桌面各自维护曲库，不会访问对方曲库。
 
 ### Corner 命令行（CLI）

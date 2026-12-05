@@ -150,6 +150,11 @@ const api: IPCApi = {
   },
   trackDownload: (trackId: string, dest?: string): Promise<TrackDownloadResult> =>
     ipcRenderer.invoke(IPC_CHANNELS.trackDownload, trackId, dest),
+  acoustidKeyStatus: () => ipcRenderer.invoke(IPC_CHANNELS.acoustidKeyStatus),
+  acoustidKeySet: (key: string) => ipcRenderer.invoke(IPC_CHANNELS.acoustidKeySet, key),
+  desktopAutoIdentificationGet: () => ipcRenderer.invoke(IPC_CHANNELS.desktopAutoIdentificationGet),
+  desktopAutoIdentificationSet: (enabled: boolean) => ipcRenderer.invoke(IPC_CHANNELS.desktopAutoIdentificationSet, enabled),
+  desktopAutoIdentifyPlaying: (trackId: string) => ipcRenderer.invoke(IPC_CHANNELS.desktopAutoIdentifyPlaying, trackId),
   musicBrainzLookup: (trackId: string, method: TrackIdentificationMethod = 'auto'): Promise<MusicBrainzLookupResult> =>
     ipcRenderer.invoke(IPC_CHANNELS.musicBrainzLookup, trackId, method),
   trackApplyIdentification: (trackId: string, identification: TrackIdentification): Promise<TrackDetail> =>

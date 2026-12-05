@@ -851,8 +851,6 @@ button.web-connection {
 @media (max-width: 560px) {
   .web-page-heading:has(.web-heading-actions) { flex-wrap: wrap; }
   .web-heading-actions { flex-wrap: wrap; }
-  .web-auto-review .mb-identify-list li { grid-template-columns: 48px minmax(0, 1fr); }
-  .web-auto-review .mb-identify-list li > .quiet-button { grid-column: 1 / -1; width: 100%; }
 }
 
 @media (max-width: 350px) {

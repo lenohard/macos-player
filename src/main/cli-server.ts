@@ -5,7 +5,7 @@ import { join } from 'path'
 import { rowToTrack, type LibraryService } from './library'
 import { LocalTrackFileError } from './local-track-file'
 import type { LocalLibraryScanResult } from './local-library-scan'
-import { FingerprintError } from './acoustid'
+import { FingerprintError, acoustidKeySet, acoustidKeyStatus } from './acoustid'
 import { identifyMethod, identifyTrack } from './track-identification'
 import type { BaiduImportResult, PlaybackState, RemoteCommand, Track, TrackEditInput, TrackIdentification } from '../shared/ipc'
 import type { SongInfoService } from './song-info'
@@ -234,6 +234,20 @@ async function handleRequest(
     if (!desktop && read && path.startsWith('/web/')) {
       return await serveWebAsset(path, req, res)
     }
+    if (!desktop && path === '/settings/acoustid-key') {
+      if (method === 'GET') return jsonReply(res, 200, acoustidKeyStatus())
+      if (method === 'PUT') {
+        try {
+          const body = await readJsonBody(req, 1024) as { key?: unknown } | null
+          acoustidKeySet(body?.key)
+          return jsonReply(res, 200, { ok: true })
+        } catch (error) {
+          const status = error instanceof FingerprintError ? error.status : 400
+          return jsonReply(res, status, { error: error instanceof FingerprintError ? error.message : '请求格式无效。' })
+        }
+      }
+    }
+
     if (ctx.songInfoSettings && path === '/settings/song-info-model') {
       if (method === 'GET') return jsonReply(res, 200, ctx.songInfoSettings.get())
       if (method === 'PATCH') {

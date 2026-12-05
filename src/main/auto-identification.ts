@@ -1,6 +1,9 @@
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import type { LibraryService, TrackRow } from './library'
+import { decideAutoApply, scoreCandidates } from './identification-scoring'
+import type { CandidateScore, ScoreDecision } from './identification-scoring'
+import { trustedCoverUrl } from '../shared/cover-url'
 import type {
   AutoIdentificationMutation,
   AutoIdentificationPending,
@@ -14,15 +17,19 @@ import type {
 } from '../shared/ipc'
 
 /**
- * 播放时自动指纹识别（Corner Web 服务端）。
+ * 播放时自动指纹识别（Corner Web 与桌面各自独立的配置和记录）。
  *
  * 设计约束：
  * - 复用 identifyTrack(track,'fingerprint') 的全部限流/并发保护；本模块额外保证
  *   同一时刻只发起一次自动请求（避免与前端/手工识别抢占），忙时返回 429 供前端退避。
- * - 识别候选绝不自动猜：只有「唯一候选、得分 >=95、题名与艺术家齐全、结果完整
- *   （无 incomplete）」时才自动写入；否则保留完整候选列表进入待确认；
+ * - 自动写入由综合置信度决定（identification-scoring.ts，门槛见 decideAutoApply）：
+ *   计分证据 = 检索/指纹分数 + 文件名 + 既有标签 + 时长（同源只计一次）；要求
+ *   provider 分 ≥ 90、≥2 项证据且含本地证据、置信度 ≥ 95、跨身份显著领先、
+ *   同身份录音未贴身难分、版本标记（live/remaster 等）一致。候选一致与 AcoustID
+ *   命中溯源只入审计（含免责说明），不计分：同一次命中可映射多个录音，hit ≠ 独立提交。
+ *   低置信度/incomplete 一律不写入，回落待确认；incomplete 0 候选不落地、可重试；
  * - 零候选走 no-result 永久无匹配，不进待确认。
- * - 暂时性错误（网络/限流等）与 incomplete 结果不写任何持久记录，不计为无匹配，允许随后重试。
+ * - 暂时性错误及 incomplete 零候选不写持久记录、不计为无匹配，允许随后重试。
  * - 无匹配（AcoustID 正常返回但 0 候选、结果完整）永久记录 no-result，之后不再自动重查
  *   （含历史冷却已过期的旧行）；旧版本回滚兼容见 NO_MATCH_SENTINEL_AT。
  * - 开关关闭：保留队列与持久记录，不写尚未完成的自动结果（以启用代数判定，
@@ -30,7 +37,8 @@ import type {
  * - resolve 只接受 pending 中实际存的候选 recordingId（null = 忽略），且绝不覆盖
  *   更新的手工识别；曲目已识别/已删除时幂等清理。
  * - 独立轻量 SQLite 文件（<dataDir>/auto-identification.sqlite，同 node:sqlite 引擎）：
- *   不迁移主 library.sqlite，旧版本回滚后仍能正常打开主库。
+ *   不迁移主 library.sqlite，旧版本回滚后仍能正常打开主库。评分审计输出结构化
+ *   console 日志（不含本机路径/文件名原文）。
  */
 
 const PERSIST_TABLE = `
@@ -53,8 +61,6 @@ CREATE TABLE IF NOT EXISTS auto_identification_settings (
  * 仅为旧版本回滚后仍按「冷却未到期」跳过，避免回滚期间重查。
  */
 const NO_MATCH_SENTINEL_AT = 4102444800000 // 2100-01-01T00:00:00Z
-/** 自动应用门槛：唯一候选 + 分数下限 + 题名/艺术家齐全 + 结果完整。 */
-const AUTO_APPLY_MIN_SCORE = 95
 const TRACK_ID_PATTERN = /^[0-9a-f-]{36}$/i
 
 export interface AutoIdentificationDeps {
@@ -64,6 +70,8 @@ export interface AutoIdentificationDeps {
   dataDir: string
   /** 测试注入：时间源。 */
   now?: () => number
+  /** 桌面允许本地与已接入的网盘曲目；Web 保持仅本地曲目的默认限制。 */
+  allowCloudTracks?: boolean
 }
 
 type PersistState = 'active' | 'no-result' | 'ignored'
@@ -110,7 +118,8 @@ function toTrack(row: TrackRow): Track {
     durationSec: row.duration_sec,
     sourceId: row.source_id,
     playbackUrl: `app-media://${row.id}/audio`,
-    identified: Boolean(row.mb_recording_id || row.ai_identified_at != null)
+    identified: Boolean(row.mb_recording_id || row.ai_identified_at != null),
+    coverUrl: trustedCoverUrl(row.cover_url)
   }
 }
 
@@ -191,8 +200,8 @@ export class AutoIdentificationService {
     }
     if (this.inFlight) throw new AutoIdentificationError('已有自动识别正在处理，请稍后重试。', 429)
     const track = this.library.getTrackDetail(trackId)
-    if (!track || track.sourceId !== 'local') {
-      throw new AutoIdentificationError('曲目不存在或不是本地曲目。', 404)
+    if (!track || (!this.deps.allowCloudTracks && track.sourceId !== 'local')) {
+      throw new AutoIdentificationError('曲目不存在或不是受支持的曲目。', 404)
     }
     const persisted = this.rowOf(trackId)
     // no-result 永久跳过：不看 next_attempt_at（旧冷却行/已到期行同样不再自动重查）。
@@ -212,8 +221,7 @@ export class AutoIdentificationService {
         this.remove(trackId)
         return
       }
-      if (result.incomplete && result.candidates.length <= 1) return
-      this.absorbResult(trackId, result)
+      this.absorbResult(current, result)
     })()
     this.inFlight = run
     try {
@@ -278,6 +286,14 @@ export class AutoIdentificationService {
     return updated ? { state: this.state(), track: toTrack(updated) } : { state: this.state() }
   }
 
+  // ---- 评分审计（结构化日志，不落库、不含路径/文件名） ----
+
+  private logAudit(trackId: string, decision: ScoreDecision, scores: CandidateScore[]): void {
+    console.log(`[Auto identification] ${JSON.stringify({
+      trackId, decision: decision.action, reason: decision.reason, scores
+    })}`)
+  }
+
   // ---- 内部 ----
 
   private activeRows(): PersistRow[] {
@@ -318,39 +334,49 @@ export class AutoIdentificationService {
   }
 
   /**
-   * 识别结果落地：唯一高分完整候选 → 自动写入；否则（多候选/无候选/唯一但不达标）
-   * 记录待确认或 no-result 永久无匹配。
+   * 识别结果落地：按综合置信度决策（identification-scoring.ts）并记审计：
+   * 高置信完整候选 → 自动写入；低置信/incomplete/多候选未显著领先/版本不一致 →
+   * 待确认；incomplete 0 候选 → 不落地可重试；零候选 → no-result 永久无匹配。
    */
-  private absorbResult(trackId: string, result: TrackIdentificationResult): void {
-    if (!result.candidates.length) {
+  private absorbResult(track: TrackDetail, result: TrackIdentificationResult): void {
+    const trackId = track.id
+    const scores = scoreCandidates(track, result)
+    const decision = decideAutoApply(scores, { incomplete: Boolean(result.incomplete) })
+    this.logAudit(trackId, decision, scores)
+    if (decision.action === 'deferred') return
+    if (decision.action === 'no-result') {
       // 已有待确认结果时，空结果覆盖会丢数据；保持原记录。
       if (this.rowOf(trackId)?.state !== 'active') {
         this.upsert(trackId, 'no-result', null, NO_MATCH_SENTINEL_AT)
       }
       return
     }
-    const single = result.candidates.length === 1 ? result.candidates[0] : null
-    if (single && !result.incomplete && single.score >= AUTO_APPLY_MIN_SCORE && single.title && single.artist) {
-      const input: TrackIdentification = {
-        recordingId: single.id,
-        releaseId: single.releaseId,
-        artistId: single.artistId,
-        album: single.album,
-        coverUrl: single.coverUrl,
-        score: single.score,
-        title: single.title,
-        artist: single.artist
-      }
-      try {
-        this.library.applyIdentification(trackId, input)
-      } catch {
-        // 应用失败（曲目正在删除/编辑等）：转待确认，不丢候选。
-        this.upsert(trackId, 'active', result, null)
-        return
-      }
-      this.remove(trackId)
+    if (decision.action === 'pending') {
+      this.upsert(trackId, 'active', result, null)
       return
     }
-    this.upsert(trackId, 'active', result, null)
+    const chosen = result.candidates.find(item => item.id === decision.candidateId)
+    if (!chosen) {
+      this.upsert(trackId, 'active', result, null)
+      return
+    }
+    const input: TrackIdentification = {
+      recordingId: chosen.id,
+      releaseId: chosen.releaseId,
+      artistId: chosen.artistId,
+      album: chosen.album,
+      coverUrl: chosen.coverUrl,
+      score: chosen.score,
+      title: chosen.title,
+      artist: chosen.artist
+    }
+    try {
+      this.library.applyIdentification(trackId, input)
+    } catch {
+      // 应用失败（曲目正在删除/编辑等）：转待确认，不丢候选。
+      this.upsert(trackId, 'active', result, null)
+      return
+    }
+    this.remove(trackId)
   }
 }

@@ -2,12 +2,8 @@ import type { AutoIdentificationPending } from '@shared/ipc'
 import ActionNotice from '../ActionNotice'
 import AppDialog from '../AppDialog'
 import CoverImage from '../CoverImage'
+import { formatDuration } from '../IdentificationCandidates'
 import type { AutoIdentificationResolution } from './useAutoIdentification'
-
-function formatDuration(seconds: number | null): string {
-  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return '未知'
-  return `${Math.floor(seconds / 60)}:${Math.floor(seconds % 60).toString().padStart(2, '0')}`
-}
 
 function PendingIdentification({ item, resolving, onResolve }: {
   item: AutoIdentificationPending
@@ -27,38 +23,37 @@ function PendingIdentification({ item, resolving, onResolve }: {
         </button>
       </header>
       <p className="web-auto-method">
-        {item.result.matchedBy === 'text' ? '文字搜索' : '音频指纹'} · 本地时长 {formatDuration(item.result.localDurationSec)}
+        未能确定 · {item.result.matchedBy === 'text' ? '文字搜索' : '音频指纹'} · 本地时长 {formatDuration(item.result.localDurationSec)}
       </p>
       {item.result.notice && <p className="web-auto-result-notice">{item.result.notice}</p>}
       {item.result.incomplete && !item.result.notice && (
-        <p className="web-auto-result-notice">指纹匹配不完整，请仔细核对候选。</p>
+        <p className="web-auto-result-notice">指纹匹配不完整，未能确定识别结果。</p>
       )}
-      {item.result.candidates.length === 0 ? (
-        <p className="web-auto-no-candidates">没有找到候选，可忽略此曲并在详情页改用文字搜索。</p>
-      ) : (
-        <ol className="mb-identify-list" aria-label={`${item.title} 的识别候选`}>
-          {item.result.candidates.map(candidate => (
-            <li key={candidate.id}>
-              <CoverImage className="mb-candidate-cover" fallbackClassName="mb-candidate-cover-empty"
-                src={candidate.coverUrl} loading="lazy" />
-              <div className="mb-candidate-copy">
-                <strong>{candidate.title || '未知曲名'}</strong>
-                <span>{candidate.artist || '未知艺术家'}</span>
-                <span className="mb-candidate-meta">
-                  {candidate.album || '未知专辑'} · {candidate.firstReleaseDate || '发行日期未知'}
-                </span>
-                <span className="mb-candidate-meta">
-                  候选 {formatDuration(candidate.durationSec)} · 匹配分 {candidate.score}
-                </span>
-              </div>
-              <button type="button" className="quiet-button" data-testid="auto-identification-candidate"
-                data-recording-id={candidate.id} aria-label={`使用候选：${candidate.title || '未知曲名'}`}
-                disabled={busy} onClick={() => void onResolve(item.trackId, candidate.id)}>
-                {resolvingThis && resolving.recordingId === candidate.id ? '保存中…' : '使用此结果'}
-              </button>
-            </li>
-          ))}
-        </ol>
+      {item.result.candidates.length > 0 && (
+        <details className="web-auto-candidates">
+          <summary>查看候选（{item.result.candidates.length}）</summary>
+          <ol className="mb-identify-list" aria-label={`${item.title} 的识别候选（仅供参考）`}>
+            {item.result.candidates.map(candidate => (
+              <li key={candidate.id}>
+                <div className="mb-candidate-choice" style={{ cursor: 'default' }}>
+                  <CoverImage className="mb-candidate-cover" fallbackClassName="mb-candidate-cover-empty"
+                    src={candidate.coverUrl} loading="lazy" />
+                  <div className="mb-candidate-copy">
+                    <strong>{candidate.title || '未知曲名'}</strong>
+                    <span>{candidate.artist || '未知艺术家'}</span>
+                    <span className="mb-candidate-meta">
+                      {candidate.album || '未知专辑'} · {candidate.firstReleaseDate || '发行日期未知'}
+                    </span>
+                    <span className="mb-candidate-meta">
+                      候选 {formatDuration(candidate.durationSec)}
+                      {candidate.score > 0 && ` · 匹配分 ${candidate.score}`}
+                    </span>
+                  </div>
+                </div>
+              </li>
+            ))}
+          </ol>
+        </details>
       )}
     </section>
   )
@@ -74,7 +69,7 @@ export default function AutoIdentificationReview({ pending, resolving, error, on
   onDismissError(): void
 }) {
   return (
-    <AppDialog title="自动识别待确认" onClose={onClose} footer={
+    <AppDialog title="自动识别未能确定" onClose={onClose} footer={
       <>
         <button type="button" className="quiet-button" disabled={resolving !== null}
           onClick={() => void onRefresh()}>刷新</button>
@@ -82,12 +77,12 @@ export default function AutoIdentificationReview({ pending, resolving, error, on
       </>
     }>
       <div className="web-auto-review" data-testid="auto-identification-dialog">
-        <p className="web-auto-review-intro">核对候选后保存，或忽略不匹配的曲目。操作后可继续审核下一首，不会改动音频文件。</p>
+        <p className="web-auto-review-intro">这些曲目仍保留原有曲名和艺术家，不会自动覆盖。候选仅供参考，无需选择；可忽略无需保留的条目，或直接完成。</p>
         {error && <ActionNotice title="自动识别操作未完成" message={error} onDismiss={onDismissError}
           action={{ label: '重试读取', run: () => void onRefresh() }} />}
         {pending.length === 0 ? (
           <div className="web-auto-review-empty" role="status">
-            <span aria-hidden="true">✓</span><strong>没有待确认的曲目</strong>
+            <span aria-hidden="true">✓</span><strong>没有未能确定的曲目</strong>
             <p>开启自动识别后，播放未识别的音乐时会在后台查找候选。</p>
           </div>
         ) : (

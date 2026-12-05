@@ -158,7 +158,8 @@ export function rowToTrack(row: TrackRow): Track {
     durationSec: row.duration_sec,
     sourceId: row.source_id,
     playbackUrl: trackPlaybackUrl(row.id),
-    identified: Boolean(row.mb_recording_id || row.ai_identified_at != null)
+    identified: Boolean(row.mb_recording_id || row.ai_identified_at != null),
+    coverUrl: trustedCoverUrl(row.cover_url)
   }
 }
 

@@ -12,6 +12,7 @@ import type {
   RepeatMode,
   SyncProgress,
   Track,
+  TrackDetail as TrackDetailData,
   TrackContextMenuAction,
   UpdateSnapshot,
   WebDAVStatus
@@ -81,7 +82,7 @@ function messageFrom(error: unknown, title: string): Problem {
   return { title, message }
 }
 
-const SETTINGS_TITLES = { connections: '连接', backup: '备份与恢复', ai: '大模型', about: '关于 corner' } as const
+const SETTINGS_TITLES = { connections: '连接', identification: '歌曲识别', backup: '备份与恢复', ai: '大模型', about: '关于 corner' } as const
 
 function pickRandomTracks(source: Track[], count: number): Track[] {
   if (source.length <= count) return [...source]
@@ -148,6 +149,8 @@ export default function App() {
   const [playOrder, setPlayOrder] = useState<number[]>([])
   const [temporaryTrack, setTemporaryTrack] = useState<Track | null>(null)
   const [detailTrack, setDetailTrack] = useState<Track | null>(null)
+  const [currentTrackDetail, setCurrentTrackDetail] = useState<TrackDetailData | null>(null)
+  const [playingTrack, setPlayingTrack] = useState<Track | null>(null)
   const [playbackRequest, setPlaybackRequest] = useState(0)
   const [queueHydrated, setQueueHydrated] = useState(false)
   const playerBarRef = useRef<PlayerBarHandle>(null)
@@ -193,7 +196,11 @@ export default function App() {
   const [webdavRoots, setWebdavRoots] = useState<LibraryRootInfo[]>([])
   const [isWebdavBusy, setIsWebdavBusy] = useState(false)
   const [webdavPanel, setWebdavPanel] = useState<CloudPanel>('browse')
-  const [settingsSection, setSettingsSection] = useState<'connections' | 'backup' | 'ai' | 'about'>('connections')
+  const [settingsSection, setSettingsSection] = useState<'connections' | 'identification' | 'backup' | 'ai' | 'about'>('connections')
+  const [autoIdentifyUncertainId, setAutoIdentifyUncertainId] = useState<string | null>(null)
+  const [autoIdentifyEnabled, setAutoIdentifyEnabled] = useState<boolean | null>(null)
+  const [autoIdentifyBusy, setAutoIdentifyBusy] = useState(false)
+  const [autoIdentifyError, setAutoIdentifyError] = useState<string | null>(null)
   const [webdavConfigForm, setWebdavConfigForm] = useState({ url: '', username: '', password: '' })
   const [webdavImportName, setWebdavImportName] = useState('')
   const queueRowRef = useRef<HTMLButtonElement | null>(null)
@@ -212,6 +219,45 @@ export default function App() {
 
   const updateBusy =
     updateSnapshot.status === 'checking' || updateSnapshot.status === 'downloading'
+
+  const mergeLibraryTrack = useCallback((updated: Track): void => {
+    const merge = (item: Track): Track => item.id === updated.id ? { ...item, ...updated } : item
+    setDetailTrack(current => current ? merge(current) : current)
+    setCurrentTrackDetail(current => current?.id === updated.id ? { ...current, ...updated } : current)
+    setPlayingTrack(current => current ? merge(current) : current)
+    setLocalTracks(items => items.map(merge))
+    setLibraryTracks(items => items.map(merge))
+    setPlaylistTracks(items => items.map(merge))
+    setFavoriteTracks(items => items.map(merge))
+    setTracks(items => items.map(merge))
+    setTemporaryTrack(current => current ? merge(current) : current)
+  }, [])
+
+  const loadAutoIdentification = useCallback(async (): Promise<void> => {
+    setAutoIdentifyError(null)
+    try {
+      const settings = await window.api.desktopAutoIdentificationGet()
+      setAutoIdentifyEnabled(settings.enabled)
+    } catch {
+      setAutoIdentifyError('暂时无法读取自动识别设置。')
+    }
+  }, [])
+
+  const changeAutoIdentification = useCallback(async (enabled: boolean): Promise<void> => {
+    if (autoIdentifyBusy) return
+    setAutoIdentifyBusy(true)
+    setAutoIdentifyError(null)
+    try {
+      const settings = await window.api.desktopAutoIdentificationSet(enabled)
+      setAutoIdentifyEnabled(settings.enabled)
+    } catch {
+      setAutoIdentifyError('自动识别设置未能保存，请重试。')
+    } finally {
+      setAutoIdentifyBusy(false)
+    }
+  }, [autoIdentifyBusy])
+
+  useEffect(() => { void loadAutoIdentification() }, [loadAutoIdentification])
 
   const activeSourceId = mainView.kind === 'source' ? mainView.sourceId : 'baidu'
   const activePlaylistId = mainView.kind === 'playlist' ? mainView.playlistId : null
@@ -316,11 +362,11 @@ export default function App() {
     void Promise.all([...changedIds].map(id => window.api.trackGetDetail(id).catch(() => null))).then(updates => {
       for (const updated of updates) {
         if (!updated) continue
-        setDetailTrack(track => track?.id === updated.id ? { ...track, ...updated } : track)
-        setLocalTracks(tracks => tracks.map(track => track.id === updated.id ? { ...track, ...updated } : track))
+        mergeLibraryTrack(updated)
       }
     })
-  }, [aiTasks, aiLoading, aiLoadError, loadLibraryPage, refreshFavorites, refreshPlaylistTracks, activePlaylistId])
+  }, [aiTasks, aiLoading, aiLoadError, loadLibraryPage, refreshFavorites, refreshPlaylistTracks, activePlaylistId,
+    mergeLibraryTrack])
 
   useEffect(() => window.api.onLibraryChanged(() => {
     void refreshPlaylists()
@@ -1081,6 +1127,31 @@ export default function App() {
   const currentTrackId = currentTrack?.id ?? null
   const detailReturnView = mainView.kind === 'trackDetail' ? mainView.returnTo : null
 
+  // 底部封面与手动识别均按当前 id 获取详情；切歌后立即清空，拒绝旧请求回写。
+  useEffect(() => {
+    let active = true
+    setCurrentTrackDetail(null)
+    if (!currentTrackId) return () => { active = false }
+    void window.api.trackGetDetail(currentTrackId).then(detail => {
+      if (active) setCurrentTrackDetail(detail)
+    }).catch(() => undefined)
+    return () => { active = false }
+  }, [currentTrackId])
+
+  // 只有 audio 的实际 playing 事件会更新 playingTrack；服务端负责开关、去重及防覆盖。
+  useEffect(() => {
+    if (!autoIdentifyEnabled || !playingTrack || playingTrack.identified || currentTrackDetail?.identified) return
+    let active = true
+    void window.api.desktopAutoIdentifyPlaying(playingTrack.id).then(mutation => {
+      if (!active) return
+      if (mutation.track) mergeLibraryTrack(mutation.track)
+      setAutoIdentifyUncertainId(mutation.state.pending.some(item => item.trackId === playingTrack.id) ? playingTrack.id : null)
+    }).catch(() => {
+      // 后台识别失败不影响播放；重播其他曲目后再回来可重试。
+    })
+    return () => { active = false }
+  }, [autoIdentifyEnabled, playingTrack, currentTrackDetail?.identified, mergeLibraryTrack])
+
   // Report playback state so main can record play history.
   useEffect(() => {
     void window.api.pushPlaybackState({
@@ -1317,6 +1388,11 @@ export default function App() {
               baiduBusy={isBaiduBusy}
               onBaiduLogin={() => void loginBaidu()}
               onBaiduLogout={() => void logoutBaidu()}
+              autoIdentificationEnabled={autoIdentifyEnabled}
+              autoIdentificationBusy={autoIdentifyBusy}
+              autoIdentificationError={autoIdentifyError}
+              onAutoIdentificationChange={enabled => void changeAutoIdentification(enabled)}
+              onAutoIdentificationRetry={() => void loadAutoIdentification()}
               webdavStatus={webdavStatus}
               webdavBusy={isWebdavBusy}
               webdavForm={webdavConfigForm}
@@ -1340,16 +1416,7 @@ export default function App() {
               onBack={() => setMainView(detailReturnView)}
               onPlay={() => playTemporary(detailTrack)}
               onLibraryChanged={updated => {
-                if (updated) {
-                  const merge = (item: Track): Track => item.id === updated.id ? { ...item, ...updated } : item
-                  setDetailTrack(current => current?.id === updated.id ? { ...current, ...updated } : current)
-                  setLocalTracks(items => items.map(merge))
-                  setLibraryTracks(items => items.map(merge))
-                  setPlaylistTracks(items => items.map(merge))
-                  setFavoriteTracks(items => items.map(merge))
-                  setTracks(items => items.map(merge))
-                  setTemporaryTrack(current => current ? merge(current) : current)
-                }
+                if (updated) mergeLibraryTrack(updated)
                 void loadLibraryPage(cloudSourceRef.current, libraryOffset)
               }}
             />
@@ -2145,6 +2212,9 @@ export default function App() {
           setDurationSec(duration)
         }}
         onAddToPlaylist={playlistId => void addCurrentTrackToPlaylist(playlistId)}
+        onTrackPlaying={setPlayingTrack}
+        identification={{ detail: currentTrackDetail, onApplied: mergeLibraryTrack,
+          uncertain: autoIdentifyUncertainId === currentTrack?.id }}
         isFavorite={currentTrack !== undefined && favoriteTracks.some(track => track.id === currentTrack.id)}
         onToggleFavorite={() => void toggleCurrentFavorite()}
         onOpenDetail={() => {

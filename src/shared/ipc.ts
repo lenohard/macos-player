@@ -55,6 +55,11 @@ export const IPC_CHANNELS = {
   songInfoCancelTask: 'songInfo:cancelTask',
   songInfoRetryTask: 'songInfo:retryTask',
   songInfoDeleteTask: 'songInfo:deleteTask',
+  acoustidKeyStatus: 'acoustid:keyStatus',
+  acoustidKeySet: 'acoustid:keySet',
+  desktopAutoIdentificationGet: 'desktopAutoIdentification:get',
+  desktopAutoIdentificationSet: 'desktopAutoIdentification:set',
+  desktopAutoIdentifyPlaying: 'desktopAutoIdentification:identifyPlaying',
   musicBrainzLookup: 'musicBrainz:lookup',
   trackApplyIdentification: 'track:applyIdentification',
   trackDownload: 'track:download',
@@ -105,6 +110,8 @@ export interface Track {
   playbackUrl: string
   /** 是否已通过 MusicBrainz 或 AI 识别。 */
   identified?: boolean
+  /** 曲库中已保存的受信任封面地址。 */
+  coverUrl?: string | null
 }
 
 export interface TrackDetail extends Track {
@@ -538,7 +545,13 @@ export interface IPCApi {
   /** 任务列表稳定变化时触发（进度事件可合并），返回取消订阅函数。 */
   onSongInfoTasksChanged(listener: () => void): () => void
   trackDownload(trackId: string, dest?: string): Promise<TrackDownloadResult>
-  /** 单曲候选识别（只读，不写库）；本地 auto 按标签质量选择文字或指纹。 */
+  acoustidKeyStatus(): Promise<{ configured: boolean }>
+  acoustidKeySet(key: string): Promise<void>
+  /** 桌面播放时自动识别；配置和查询记录独立于 Corner Web。 */
+  desktopAutoIdentificationGet(): Promise<{ enabled: boolean }>
+  desktopAutoIdentificationSet(enabled: boolean): Promise<{ enabled: boolean }>
+  desktopAutoIdentifyPlaying(trackId: string): Promise<AutoIdentificationMutation>
+  /** 单曲候选识别（只读，不写库）；auto 默认使用音频指纹。 */
   musicBrainzLookup(trackId: string, method?: TrackIdentificationMethod): Promise<TrackIdentificationResult>
   /** 保存识别结果：标题/艺术家/专辑/封面/MB id 写入曲目。 */
   trackApplyIdentification(trackId: string, identification: TrackIdentification): Promise<TrackDetail>

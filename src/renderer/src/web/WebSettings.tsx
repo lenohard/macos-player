@@ -110,7 +110,7 @@ export default function WebSettings({ api, auto }: {
       <section className="web-settings-section" aria-labelledby="web-auto-setting-title">
         <div className="web-settings-section-heading">
           <div><h2 id="web-auto-setting-title">自动音频识别</h2>
-            <p>可信的唯一匹配会自动保存；多个或不确定的候选留待确认。</p></div>
+            <p>综合候选信息后，可信结果会自动保存；无法确定的曲目保留原始信息并显示为「未能确定」。</p></div>
           <button type="button" role="switch" className="web-auto-toggle"
             data-testid="auto-identification-toggle" aria-label="自动音频识别"
             aria-checked={auto.state.enabled} disabled={auto.loading || auto.toggleBusy}
@@ -119,7 +119,7 @@ export default function WebSettings({ api, auto }: {
             <span>{auto.toggleBusy ? '保存中…' : auto.state.enabled ? '已开启' : '已关闭'}</span>
           </button>
         </div>
-        <p className="web-settings-note">默认关闭。待确认的候选可从音乐库顶部的「待确认」入口连续审核。</p>
+        <p className="web-settings-note">默认关闭。可从音乐库顶部的「未能确定」入口查看原曲信息与可选候选，无需选择候选。</p>
         {auto.error && <ActionNotice title="自动识别状态未能更新" message={auto.error}
           action={{ label: '重试', run: () => void auto.refresh() }} onDismiss={auto.clearError} />}
         {auto.playbackMessage && <p className="web-auto-playback-message" role="status"

@@ -1,5 +1,6 @@
 import { get as httpsGet } from 'https'
 import type { MusicBrainzCandidate, TrackIdentificationResult } from '../shared/ipc'
+import type { CandidateWithProvenance } from './identification-scoring'
 
 // MusicBrainz 单曲候选识别核心（只查询、只返回候选，不写库；候选须由用户在 UI 确认后再入库）。
 // 直连 musicbrainz.org：本机代理对 MB 返回 503，必须走 node:https 直连（https 模块不读代理环境变量）。
@@ -26,7 +27,7 @@ const MAX_QUERIES_PER_LOOKUP = 3
 /**
  * 查询单曲的 MusicBrainz 候选。完整标题优先查询；标题含「歌名 - 歌手」等分隔符时
  * 一定再做双向拆分查询（完整文件名查询容易命中宽泛错误结果），多路结果合并去重。
- * 本地时长只作为排序信号（无时长/时长稍差的候选不被过滤）；score 保留 MB 原始分。
+ * 录音检索分优先，分数相同才参考时长；无分时保留 MusicBrainz 的相关性顺序。
  * 错误以带中文说明的 Error 抛出；ffprobe 失败不算错误。
  */
 export async function lookupMusicBrainz(
@@ -248,17 +249,22 @@ async function requestMusicBrainz(url: string, retries: number): Promise<unknown
   }
 }
 
-/** Resolve AcoustID recording IDs using the same MusicBrainz queue and parser. */
-export async function lookupMatchingRecordings(matches: ReadonlyArray<{ id: string; score: number }>): Promise<{ candidates: MusicBrainzCandidate[]; incomplete: boolean }> {
+/**
+ * Resolve AcoustID recording IDs using the same MusicBrainz queue and parser.
+ * 保留命中溯源（matches[].hits → 候选 hitCount）供审计；hit ≠ 独立提交，
+ * 不作为独立佐证计数。
+ */
+export async function lookupMatchingRecordings(matches: ReadonlyArray<{ id: string; score: number; hits?: number }>): Promise<{ candidates: CandidateWithProvenance[]; incomplete: boolean }> {
   const results = await Promise.allSettled(matches.map(async hit => {
     const response = await requestMusicBrainz(`${SEARCH_URL}${hit.id}?fmt=json&inc=artists+releases`, 1)
-    return parseRecordings({ recordings: [{ ...asRecord(response), score: hit.score }] })
+    const parsed = parseRecordings({ recordings: [{ ...asRecord(response), score: hit.score }] })
+    return parsed.map(candidate => hit.hits !== undefined ? { ...candidate, hitCount: hit.hits } : candidate)
   }))
-  const candidates: MusicBrainzCandidate[] = []
+  const candidates: CandidateWithProvenance[] = []
   for (const result of results) if (result.status === 'fulfilled') candidates.push(...result.value)
   const failure = results.find(result => result.status === 'rejected')
   if (!candidates.length && failure) throw failure.reason
-  return { candidates, incomplete: candidates.length < matches.length }
+  return { candidates: rankCandidates(candidates, null), incomplete: candidates.length < matches.length }
 }
 
 // ---------- 响应解析与排序 ----------
@@ -348,16 +354,11 @@ function parseRecordings(body: unknown): MusicBrainzCandidate[] {
   return out
 }
 
-/**
- * 时长只作小幅排序加权（≤3 分），不做硬过滤、也不改写 score：
- * 无时长或版本时长稍差的候选仍保留，仅在 MB 原始分接近时靠前。
- */
-function rankCandidates(candidates: MusicBrainzCandidate[], localDurationSec: number | null): MusicBrainzCandidate[] {
-  return candidates
-    .map(candidate => ({ candidate, rank: candidate.score + durationBonus(localDurationSec, candidate.durationSec) }))
-    .sort((a, b) => b.rank - a.rank || b.candidate.score - a.candidate.score)
-    .map(item => item.candidate)
-    .slice(0, MAX_CANDIDATES)
+/** Scores take precedence; preserve MusicBrainz relevance order when scores are unavailable. */
+function rankCandidates<T extends MusicBrainzCandidate>(candidates: T[], localDurationSec: number | null): T[] {
+  return candidates.sort((a, b) => b.score - a.score || (a.score > 0
+    ? durationBonus(localDurationSec, b.durationSec) - durationBonus(localDurationSec, a.durationSec)
+    : 0)).slice(0, MAX_CANDIDATES)
 }
 
 function durationBonus(localSec: number | null, candidateSec: number | null): number {

@@ -44,6 +44,8 @@ import { syncWebDAVDirectory, resyncWebDAVDirectory } from './webdav-sync'
 import { SongInfoService } from './song-info'
 import { downloadTrack } from './download'
 import { identifyMethod, identifyTrack } from './track-identification'
+import { acoustidKeySet, acoustidKeyStatus } from './acoustid'
+import { AutoIdentificationService } from './auto-identification'
 import { setPlaybackState, startCliServer } from './cli-server'
 import { DesktopPlaybackCommands, installDesktopCli } from './desktop-cli'
 
@@ -97,6 +99,19 @@ let songInfoService: SongInfoService | null = null
 function getSongInfo(): SongInfoService {
   if (!songInfoService) songInfoService = new SongInfoService(getLibrary(), () => aiService.getConfig())
   return songInfoService
+}
+
+let desktopAutoIdentification: AutoIdentificationService | null = null
+function getDesktopAutoIdentification(): AutoIdentificationService {
+  if (!desktopAutoIdentification) {
+    desktopAutoIdentification = new AutoIdentificationService(getLibrary(), {
+      identify: track => identifyTrack(track, 'fingerprint', { baidu: baiduService, webdav: webdavService }),
+      dataDir: process.env.CORNER_DATA_DIR!,
+      allowCloudTracks: true
+    })
+    app.once('before-quit', () => desktopAutoIdentification?.close())
+  }
+  return desktopAutoIdentification
 }
 
 function emitSyncProgress(progress: SyncProgress): void {
@@ -453,6 +468,14 @@ ipcMain.handle(IPC_CHANNELS.songInfoRetryTask, (_event, id: string) => getSongIn
 ipcMain.handle(IPC_CHANNELS.songInfoDeleteTask, (_event, id: string) => getSongInfo().deleteTask(id))
 
 // MusicBrainz 识别：候选检索不写库，用户确认后由 trackApplyIdentification 写入。
+ipcMain.handle(IPC_CHANNELS.acoustidKeyStatus, () => acoustidKeyStatus())
+ipcMain.handle(IPC_CHANNELS.acoustidKeySet, (_event, key: unknown) => acoustidKeySet(key))
+ipcMain.handle(IPC_CHANNELS.desktopAutoIdentificationGet, () => ({ enabled: getDesktopAutoIdentification().state().enabled }))
+ipcMain.handle(IPC_CHANNELS.desktopAutoIdentificationSet, (_event, enabled: unknown) =>
+  ({ enabled: getDesktopAutoIdentification().setEnabled(enabled as boolean).enabled }))
+ipcMain.handle(IPC_CHANNELS.desktopAutoIdentifyPlaying, (_event, trackId: string) =>
+  getDesktopAutoIdentification().identifyPlaying(trackId))
+
 ipcMain.handle(IPC_CHANNELS.musicBrainzLookup, async (_event, trackId: string, method: unknown) => {
   const track = getLibrary().getTrackDetail(trackId)
   if (!track) throw new Error('曲目不存在。')

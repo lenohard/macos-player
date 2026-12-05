@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
-import { closeSync, constants, existsSync, fstatSync, openSync, readSync } from 'node:fs'
+import { closeSync, constants, existsSync, fstatSync, openSync, readSync, mkdirSync, writeFileSync, renameSync, unlinkSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
 import { app } from 'electron'
 import { request } from 'node:https'
 import { isAbsolute, join } from 'node:path'
@@ -19,12 +20,16 @@ export class FingerprintError extends Error {
 export interface FingerprintMatch {
   id: string
   score: number
+  /**
+   * 含该录音的 AcoustID 命中记录数（命中溯源，仅供审计参考）。
+   * 注意：hit ≠ 独立提交，命中记录之间可能相关，不能当独立佐证计数。
+   */
+  hits: number
 }
 
 function deviceClientKey(): string | undefined {
   // Finder and launchd do not inherit shell exports. Both macOS bundles can read
   // the same per-user key without coupling their profiles or restarting them.
-  if (process.platform !== 'darwin') return undefined
   let fd: number
   try {
     fd = openSync(join(app.getPath('appData'), 'corner', 'acoustid-client-key'),
@@ -35,7 +40,7 @@ function deviceClientKey(): string | undefined {
   }
   try {
     const stat = fstatSync(fd)
-    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0 || stat.size > 512) {
+    if (!stat.isFile() || (process.platform !== 'win32' && (stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0)) || stat.size > 512) {
       throw new FingerprintError('AcoustID 钥匙文件须为本人拥有的普通文件，权限设为 600，并且只包含应用 key。')
     }
     const buffer = Buffer.alloc(513)
@@ -50,8 +55,29 @@ function deviceClientKey(): string | undefined {
   }
 }
 
+export function acoustidKeyStatus(): { configured: boolean } {
+  return { configured: Boolean(deviceClientKey() || process.env.CORNER_ACOUSTID_CLIENT_KEY?.trim()) }
+}
+
+export function acoustidKeySet(value: unknown): void {
+  const key = typeof value === 'string' ? value.trim() : ''
+  if (!/^[A-Za-z0-9_-]{4,512}$/.test(key)) throw new FingerprintError('请输入有效格式的 AcoustID Application API Key。', 400)
+  const dir = join(app.getPath('appData'), 'corner')
+  const target = join(dir, 'acoustid-client-key')
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const temp = join(dir, `.acoustid-key-${randomBytes(16).toString('hex')}.tmp`)
+  try {
+    writeFileSync(temp, key + '\n', { mode: 0o600, flag: 'wx' })
+    renameSync(temp, target)
+  } catch {
+    throw new FingerprintError('保存 AcoustID 应用 key 失败，请检查本机配置目录的权限。', 500)
+  } finally {
+    try { unlinkSync(temp) } catch { /* absent after rename */ }
+  }
+}
+
 export function fingerprintTool(): { key: string; executable: string } {
-  const key = process.env.CORNER_ACOUSTID_CLIENT_KEY?.trim() || deviceClientKey()
+  const key = deviceClientKey() || process.env.CORNER_ACOUSTID_CLIENT_KEY?.trim()
   if (!key) throw new FingerprintError('尚未配置 AcoustID 应用 key。请按 Corner README 配置后重试，或先用文字搜索。')
   const override = process.env.CORNER_FPCALC_PATH?.trim()
   if (override && (!isAbsolute(override) || !existsSync(override))) {
@@ -119,21 +145,28 @@ export async function matchFingerprint(
   }
   if (result?.status !== 'ok' || !Array.isArray(result.results)) {
     throw new FingerprintError(result?.error?.code === 4
-      ? 'AcoustID 拒绝了应用 key，请检查 CORNER_ACOUSTID_CLIENT_KEY。'
+      ? 'AcoustID 拒绝了应用 key，请在歌曲识别中填写有效的 Application API Key。'
       : 'AcoustID 未能完成识别，请检查配置或稍后重试。')
   }
   const matches = new Map<string, number>()
+  const hits = new Map<string, number>()
   for (const hit of result.results) {
     const score = hit?.score
     if (typeof score !== 'number' || !Number.isFinite(score) || score <= 0 || score > 1 ||
         !Array.isArray(hit.recordings)) continue
+    const seenInHit = new Set<string>()
     for (const recording of hit.recordings) {
       const id = recording?.id
       if (typeof id !== 'string' || !MBID.test(id)) continue
       const normalized = id.toLowerCase()
       matches.set(normalized, Math.max(matches.get(normalized) ?? 0, score))
+      // 每条命中内同录音只计一次；跨命中累加（命中溯源，非独立佐证）。
+      if (!seenInHit.has(normalized)) {
+        seenInHit.add(normalized)
+        hits.set(normalized, (hits.get(normalized) ?? 0) + 1)
+      }
     }
   }
   return { duration: Math.round(duration), matches: [...matches].sort((a, b) => b[1] - a[1]).slice(0, MAX_IDS)
-    .map(([id, score]) => ({ id, score: Math.round(score * 100) })) }
+    .map(([id, score]) => ({ id, score: Math.round(score * 100), hits: hits.get(id) ?? 1 })) }
 }

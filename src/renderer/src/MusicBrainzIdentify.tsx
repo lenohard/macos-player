@@ -8,43 +8,47 @@ import type {
 } from '@shared/ipc'
 import ActionNotice, { problemHint } from './ActionNotice'
 import AppDialog from './AppDialog'
-import CoverImage from './CoverImage'
+import IdentificationCandidates from './IdentificationCandidates'
 
-type IdentifyApi = Pick<IPCApi, 'musicBrainzLookup' | 'trackApplyIdentification'>
+type IdentifyApi = Pick<IPCApi,
+  'musicBrainzLookup' | 'trackApplyIdentification' | 'acoustidKeyStatus' | 'acoustidKeySet'
+>
 
 interface MusicBrainzIdentifyProps {
   detail: TrackDetail | null
   api?: IdentifyApi
   onApplied(detail: TrackDetail): void
-}
-
-function formatDuration(seconds: number | null): string {
-  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return '未知'
-  const minutes = Math.floor(seconds / 60)
-  const remaining = Math.floor(seconds % 60)
-  return `${minutes}:${remaining.toString().padStart(2, '0')}`
-}
-
-function durationHint(localSec: number | null, candidateSec: number | null): string {
-  if (localSec === null || candidateSec === null) return '时长未知'
-  const diff = Math.abs(localSec - candidateSec)
-  if (diff <= 2) return '时长一致'
-  return `时长差 ${diff} 秒`
+  /** 桌面播放器直接打开识别窗口；详情页仍保留原有按钮入口。 */
+  initialOpen?: boolean
+  showHeader?: boolean
+  onClose?(): void
 }
 
 /**
  * MusicBrainz 识别：候选检索不写库，用户点「使用此结果」后才写入
  * 标题/艺术家/专辑/封面/recording id 等字段。
  */
-export default function MusicBrainzIdentify({ detail, api = window.api, onApplied }: MusicBrainzIdentifyProps) {
-  const [open, setOpen] = useState(false)
+export default function MusicBrainzIdentify({ detail, api = window.api, onApplied,
+  initialOpen = false, showHeader = true, onClose }: MusicBrainzIdentifyProps) {
+  const [open, setOpen] = useState(initialOpen)
   const [loading, setLoading] = useState(false)
   const [requestedMethod, setRequestedMethod] = useState<TrackIdentificationMethod>('fingerprint')
   const [error, setError] = useState<string | null>(null)
   const [result, setResult] = useState<TrackIdentificationResult | null>(null)
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const selected = result?.candidates.find(candidate => candidate.id === selectedId)
   const [applyingId, setApplyingId] = useState<string | null>(null)
   const [applied, setApplied] = useState<string | null>(null)
+  const [acoustidKey, setAcoustidKey] = useState('')
+  const [acoustidKeyConfigured, setAcoustidKeyConfigured] = useState<boolean | null>(null)
+  const [acoustidKeySaving, setAcoustidKeySaving] = useState(false)
+  const [acoustidKeySaved, setAcoustidKeySaved] = useState(false)
+  const [acoustidKeyProblem, setAcoustidKeyProblem] = useState<{
+    message: string
+    operation: 'status' | 'save'
+  } | null>(null)
   const requestGenerationRef = useRef(0)
+  const acoustidKeyGenerationRef = useRef(0)
   const lookupInFlightRef = useRef(false)
   const applyInFlightRef = useRef(false)
   const detailId = detail?.id
@@ -53,30 +57,103 @@ export default function MusicBrainzIdentify({ detail, api = window.api, onApplie
 
   useEffect(() => {
     requestGenerationRef.current += 1
+    acoustidKeyGenerationRef.current += 1
     lookupInFlightRef.current = false
     applyInFlightRef.current = false
-    setOpen(false)
+    setOpen(initialOpen)
     setLoading(false)
     setError(null)
     setResult(null)
+    setSelectedId(null)
     setApplyingId(null)
     setApplied(null)
+    setAcoustidKey('')
+    setAcoustidKeyConfigured(null)
+    setAcoustidKeySaving(false)
+    setAcoustidKeySaved(false)
+    setAcoustidKeyProblem(null)
     return () => { requestGenerationRef.current += 1 }
   }, [detailId])
 
+  useEffect(() => {
+    if (!open) return
+    void loadAcoustidKeyStatus()
+    if (!result && !loading) void runLookup(defaultMethod)
+    return () => { acoustidKeyGenerationRef.current += 1 }
+  }, [open, detailId, api])
+
+  function readableKeyError(problem: unknown): string {
+    const message = problem instanceof Error
+      ? problem.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')
+      : ''
+    return message || problemHint(problem)
+  }
+
+  async function loadAcoustidKeyStatus(): Promise<void> {
+    const generation = ++acoustidKeyGenerationRef.current
+    setAcoustidKeyConfigured(null)
+    setAcoustidKeyProblem(null)
+    setAcoustidKeySaved(false)
+    try {
+      const status = await api.acoustidKeyStatus()
+      if (generation === acoustidKeyGenerationRef.current) setAcoustidKeyConfigured(status.configured)
+    } catch (problem) {
+      if (generation === acoustidKeyGenerationRef.current) {
+        setAcoustidKeyProblem({ message: readableKeyError(problem), operation: 'status' })
+      }
+    }
+  }
+
+  async function saveAcoustidKey(): Promise<void> {
+    const key = acoustidKey.trim()
+    if (!key || acoustidKeySaving || applyInFlightRef.current) return
+    const generation = ++acoustidKeyGenerationRef.current
+    setAcoustidKeySaving(true)
+    setAcoustidKeyProblem(null)
+    setAcoustidKeySaved(false)
+    try {
+      await api.acoustidKeySet(key)
+      if (generation !== acoustidKeyGenerationRef.current) return
+      setAcoustidKey('')
+      setAcoustidKeyConfigured(true)
+      setAcoustidKeySaved(true)
+    } catch (problem) {
+      if (generation === acoustidKeyGenerationRef.current) {
+        setAcoustidKeyProblem({
+          message: readableKeyError(problem).split(key).join('••••••'),
+          operation: 'save'
+        })
+      }
+    } finally {
+      if (generation === acoustidKeyGenerationRef.current) setAcoustidKeySaving(false)
+    }
+  }
+
+  function closeDialog(): void {
+    acoustidKeyGenerationRef.current += 1
+    setOpen(false)
+    onClose?.()
+    setAcoustidKey('')
+    setAcoustidKeySaving(false)
+    setAcoustidKeySaved(false)
+    setAcoustidKeyProblem(null)
+  }
+
   async function runLookup(method: TrackIdentificationMethod = defaultMethod): Promise<void> {
     const trackId = detail?.id
-    if (!trackId || applyInFlightRef.current) return
+    if (!trackId || applyInFlightRef.current || lookupInFlightRef.current) return
     const generation = ++requestGenerationRef.current
     lookupInFlightRef.current = true
     setRequestedMethod(method)
     setLoading(true)
+    setSelectedId(null)
     setError(null)
     setApplied(null)
     try {
       const found = await api.musicBrainzLookup(trackId, method)
       if (generation !== requestGenerationRef.current) return
       setResult(found)
+      setSelectedId(found.candidates[0]?.id ?? null)
     } catch (problem) {
       if (generation !== requestGenerationRef.current) return
       const message = problem instanceof Error ? problem.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '') : ''
@@ -111,7 +188,7 @@ export default function MusicBrainzIdentify({ detail, api = window.api, onApplie
       if (generation !== requestGenerationRef.current) return
       onApplied(updated)
       setApplied(candidate.title || '未知曲名')
-      setOpen(false)
+      closeDialog()
     } catch (problem) {
       if (generation === requestGenerationRef.current) setError(problemHint(problem))
     } finally {
@@ -131,7 +208,7 @@ export default function MusicBrainzIdentify({ detail, api = window.api, onApplie
 
   return (
     <>
-      <div className="mb-identify-header">
+      {showHeader && <div className="mb-identify-header">
         <div>
           <h3>歌曲识别</h3>
           <p className="ai-field-note">
@@ -144,22 +221,89 @@ export default function MusicBrainzIdentify({ detail, api = window.api, onApplie
           onClick={openDialog} disabled={loading}>
           {identified ? '重新识别' : '识别歌曲'}
         </button>
-      </div>
+      </div>}
       {applied && !open && (
         <ActionNotice title="已保存识别结果" message={applied} tone="success" onDismiss={() => setApplied(null)} />
       )}
       {open && (
-        <AppDialog title="歌曲识别" onClose={() => setOpen(false)} footer={
-          <>
-            <button type="button" className="quiet-button" onClick={() => void runLookup('text')}
-              disabled={applyingId !== null}>MusicBrainz 文字搜索</button>
-            <button type="button" className="primary-button" onClick={() => void runLookup('fingerprint')}
-              disabled={applyingId !== null}>AcoustID 音频指纹</button>
-          </>
+        <AppDialog title="歌曲识别" onClose={closeDialog} footer={
+          <button type="button" className="primary-button"
+            disabled={loading || applyingId !== null || !selected}
+            onClick={() => { if (selected) void applyCandidate(selected) }}>
+            {applyingId ? '保存中…' : '确认使用所选结果'}
+          </button>
         }>
           <div className="mb-identify">
+            <section className="mb-acoustid-key" aria-label="AcoustID API Key 设置">
+              <div className="mb-acoustid-key-heading">
+                <h4>AcoustID Application API Key</h4>
+                <span className={`settings-status${acoustidKeyConfigured ? ' connected' : ''}`} role="status">
+                  {acoustidKeyConfigured === null ? '检查中…' : acoustidKeyConfigured ? '已配置' : '未配置'}
+                </span>
+              </div>
+              <p className="ai-field-note">
+                音频指纹识别需要此 Key。已保存的 Key 不会显示，输入新 Key 可替换；保存后立即生效。
+              </p>
+              <form className="mb-acoustid-key-form" onSubmit={event => {
+                event.preventDefault()
+                void saveAcoustidKey()
+              }}>
+                <label className="ai-field-label" htmlFor="acoustid-application-key">Application API Key</label>
+                <div className="mb-acoustid-key-row">
+                  <input
+                    id="acoustid-application-key"
+                    type="password"
+                    value={acoustidKey}
+                    onChange={event => {
+                      setAcoustidKey(event.target.value)
+                      setAcoustidKeyProblem(null)
+                      setAcoustidKeySaved(false)
+                    }}
+                    placeholder={acoustidKeyConfigured ? '输入新 Key 以替换（不显示已保存内容）' : '输入 AcoustID Application API Key'}
+                    autoComplete="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    disabled={acoustidKeySaving}
+                  />
+                  <button type="submit" className="primary-button"
+                    disabled={!acoustidKey.trim() || acoustidKeySaving || applyingId !== null}>
+                    {acoustidKeySaving ? '保存中…' : acoustidKeyConfigured ? '替换 Key' : '保存 Key'}
+                  </button>
+                </div>
+              </form>
+              {acoustidKeyProblem && (
+                <ActionNotice
+                  title={acoustidKeyProblem.operation === 'save' ? 'AcoustID Key 保存失败' : 'AcoustID Key 状态读取失败'}
+                  message={acoustidKeyProblem.message}
+                  action={{
+                    label: '重试',
+                    run: () => {
+                      if (acoustidKeyProblem.operation === 'save') void saveAcoustidKey()
+                      else void loadAcoustidKeyStatus()
+                    }
+                  }}
+                  onDismiss={() => setAcoustidKeyProblem(null)}
+                />
+              )}
+              {acoustidKeySaved && (
+                <ActionNotice title="AcoustID Key 已保存"
+                  message={loading ? '已生效，当前识别结束后可重试音频指纹。' : '已生效，可立即重试音频指纹识别。'}
+                  tone="success"
+                  action={loading ? undefined : { label: '重试音频识别', run: () => {
+                    setAcoustidKeySaved(false)
+                    void runLookup('fingerprint')
+                  } }}
+                  onDismiss={() => setAcoustidKeySaved(false)} />
+              )}
+            </section>
+            <div className="mb-identify-methods">
+              <button type="button" className="quiet-button" onClick={() => void runLookup('text')}
+                disabled={acoustidKeySaving || applyingId !== null}>MusicBrainz 文字搜索</button>
+              <button type="button" className="quiet-button" onClick={() => void runLookup('fingerprint')}
+                disabled={acoustidKeySaving || applyingId !== null}>AcoustID 音频指纹</button>
+            </div>
             <p className="ai-field-note">
-              候选仅供预览，确认后才写入音乐库，不改动音频文件标签。分数仅供排序参考。
+              默认选中最佳候选，可改选。确认后才写入音乐库，不改动音频文件标签。分数仅供排序参考。
             </p>
             <p className="ai-field-note">
               音频识别会临时读取或下载音频；AcoustID 只接收指纹和时长，不接收原始音频。它识别的是录音，同一录音可能对应多个专辑。
@@ -190,33 +334,8 @@ export default function MusicBrainzIdentify({ detail, api = window.api, onApplie
                 : '没有找到候选结果，可换一种识别方式重试。'}</p>
             )}
             {!loading && result && result.candidates.length > 0 && (
-              <ol className="mb-identify-list">
-                {result.candidates.map(candidate => (
-                  <li key={candidate.id}>
-                    <CoverImage className="mb-candidate-cover" fallbackClassName="mb-candidate-cover-empty"
-                      src={candidate.coverUrl} loading="lazy" />
-                    <div className="mb-candidate-copy">
-                      <strong>{candidate.title || '未知曲名'}</strong>
-                      <span>{candidate.artist || '未知艺术家'}</span>
-                      <span className="mb-candidate-meta">
-                        {candidate.album || '未知专辑'} · {candidate.firstReleaseDate || '发行日期未知'}
-                      </span>
-                      <span className="mb-candidate-meta">
-                        当前 {formatDuration(result.localDurationSec)} · 候选 {formatDuration(candidate.durationSec)}
-                        {' · '}
-                        {durationHint(result.localDurationSec, candidate.durationSec)}
-                        {' · '}
-                        匹配分 {candidate.score}
-                      </span>
-                    </div>
-                    <button type="button" className="quiet-button"
-                      disabled={applyingId !== null}
-                      onClick={() => void applyCandidate(candidate)}>
-                      {applyingId === candidate.id ? '保存中…' : '使用此结果'}
-                    </button>
-                  </li>
-                ))}
-              </ol>
+              <IdentificationCandidates result={result} selectedId={selectedId} onSelect={setSelectedId}
+                disabled={applyingId !== null} label="歌曲识别候选" />
             )}
           </div>
         </AppDialog>

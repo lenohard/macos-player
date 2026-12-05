@@ -1,13 +1,25 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
-import { AutoIdentificationError, AutoIdentificationService } from './auto-identification.ts'
 
 // 隔离单测：不触网、不依赖 electron。库用最小 mock（duck-typed），SQLite 落临时目录。
-// 运行：node --test src/main/auto-identification.test.mjs
+// 运行：node --experimental-transform-types --test src/main/auto-identification.test.mjs
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('.') && !/\.[cm]?[jt]s$/.test(specifier) && context.parentURL?.endsWith('.ts')) {
+      const candidate = new URL(`${specifier}.ts`, context.parentURL)
+      if (existsSync(fileURLToPath(candidate))) return { url: candidate.href, shortCircuit: true }
+    }
+    return nextResolve(specifier, context)
+  }
+})
+
+const { AutoIdentificationError, AutoIdentificationService } = await import('./auto-identification.ts')
 
 /** 极简曲目行：只包含 AutoIdentificationService 实际读取的字段。 */
 function makeRow(overrides = {}) {
@@ -70,8 +82,9 @@ function makeService(library, opts = {}) {
   let respond = () => result([candidate()])
   const service = new AutoIdentificationService(library, {
     identify: async track => { calls.push(track.id); return respond(track) },
-    dataDir: dir,
-    now: () => clock.now
+      dataDir: dir,
+      allowCloudTracks: opts.allowCloudTracks,
+      now: () => clock.now
   })
   return {
     service, dir, clock, calls,
@@ -90,6 +103,23 @@ test('默认关闭：play 不识别，GET 返回空 pending', async () => {
     assert.deepEqual(mutation, { state: { enabled: false, pending: [], noMatch: [] } })
     assert.equal(mutation.track, undefined)
   } finally { harness.cleanup() }
+})
+
+test('桌面可识别网盘曲目并返回受信任封面；Web 默认仍只接受本地曲目', async () => {
+  const row = makeRow({ source_id: 'baidu', cover_url: 'https://coverartarchive.org/release/abc/front-250' })
+  const library = makeLibrary([row])
+  const web = makeService(library)
+  try {
+    await assert.rejects(web.service.identifyPlaying(TRACK_ID), error => error.status === 404)
+  } finally { web.cleanup() }
+  const desktop = makeService(library, { allowCloudTracks: true })
+  try {
+    desktop.service.setEnabled(true)
+    const mutation = await desktop.service.identifyPlaying(TRACK_ID)
+    assert.equal(desktop.calls.length, 1)
+    assert.equal(mutation.track.coverUrl, row.cover_url)
+    assert.equal(mutation.track.title, 'Song')
+  } finally { desktop.cleanup() }
 })
 
 test('唯一高分完整候选自动写入并返回 track', async () => {
@@ -113,7 +143,7 @@ test('低分/缺字段的唯一候选只进待确认', async () => {
   const harness = makeService(library)
   try {
     harness.service.setEnabled(true)
-    harness.respond(() => result([candidate({ score: 94 })]))
+    harness.respond(() => result([candidate({ score: 85 })]))
     const low = await harness.service.identifyPlaying(TRACK_ID)
     assert.equal(low.track, undefined)
     assert.equal(low.state.pending.length, 1)
@@ -252,21 +282,89 @@ test('暂时性错误不落任何持久记录，可立即重试且不计为无�
   } finally { harness.cleanup() }
 })
 
-test('incomplete 且 0/1 候选不落地不冷却，也不计为无匹配', async () => {
-  const harness = makeService(makeLibrary([makeRow()]))
+test('incomplete 绝不自动写入：单候选进待确认，零候选不落地可重试', async () => {
+  const library = makeLibrary([makeRow()])
+  const harness = makeService(library)
   try {
     harness.service.setEnabled(true)
+    // 0 候选 incomplete：不落地、不冷却、不计无匹配，可立即重试
     harness.respond(() => result([], { incomplete: true }))
     await harness.service.identifyPlaying(TRACK_ID)
-    harness.respond(() => result([candidate()], { incomplete: true }))
-    await harness.service.identifyPlaying(TRACK_ID)
-    assert.equal(harness.calls.length, 2) // 都未冷却
+    assert.equal(harness.calls.length, 1)
     assert.equal(harness.service.state().pending.length, 0)
-    assert.equal(harness.service.state().noMatch.length, 0) // incomplete 不算无匹配
-    // incomplete 多候选可保留
-    harness.respond(() => result([candidate(), candidate({ id: '55555555-5555-4555-8555-555555555555' })], { incomplete: true }))
+    assert.equal(harness.service.state().noMatch.length, 0)
+    // 单候选 incomplete（高分且时长吻合）也绝不写入，回落待确认
+    harness.respond(() => result([candidate({ score: 99 })], { incomplete: true }))
     const mutation = await harness.service.identifyPlaying(TRACK_ID)
+    assert.equal(harness.calls.length, 2)
+    assert.equal(mutation.track, undefined)
+    assert.equal(library.tracks.get(TRACK_ID).mb_recording_id, null)
     assert.equal(mutation.state.pending.length, 1)
+  } finally { harness.cleanup() }
+})
+
+test('多候选各一次命中：文件名/时长清晰胜出时自动选择最高置信', async () => {
+  const library = makeLibrary([makeRow({ title: 'Song', artist: 'Artist', path: '/music/Song - Artist.flac', duration_sec: 200 })])
+  const harness = makeService(library)
+  try {
+    harness.service.setEnabled(true)
+    harness.respond(() => result([
+      candidate({ title: 'Song', artist: 'Artist', score: 97, durationSec: 200, hitCount: 1 }),
+      candidate({ id: '44444444-4444-4444-8444-444444444444', title: 'Other', artist: 'Nobody', score: 88, durationSec: 300, hitCount: 1 })
+    ]))
+    const mutation = await harness.service.identifyPlaying(TRACK_ID)
+    assert.equal(mutation.track.identified, true)
+    assert.equal(library.tracks.get(TRACK_ID).mb_recording_id, '22222222-2222-4222-8222-222222222222')
+    assert.equal(mutation.state.pending.length, 0)
+  } finally { harness.cleanup() }
+})
+
+test('版本冲突（live 等标记不一致）不自动写入', async () => {
+  const library = makeLibrary([makeRow()]) // 'track.flac' 无版本标记
+  const harness = makeService(library)
+  try {
+    harness.service.setEnabled(true)
+    harness.respond(() => result([candidate({ title: 'Song (Live)', score: 100 })]))
+    const mutation = await harness.service.identifyPlaying(TRACK_ID)
+    assert.equal(mutation.track, undefined)
+    assert.equal(library.tracks.get(TRACK_ID).mb_recording_id, null)
+    assert.equal(mutation.state.pending.length, 1)
+  } finally { harness.cleanup() }
+})
+
+test('provider 硬门槛与单信号安全：分数 < 90 或只有识别服务分数不写入', async () => {
+  const full = makeRow({ title: 'Song', artist: 'Artist', path: '/music/Song - Artist.flac', duration_sec: 200 })
+  const library = makeLibrary([full, makeRow({ id: '33333333-3333-4333-8333-333333333333' })])
+  const harness = makeService(library)
+  try {
+    harness.service.setEnabled(true)
+    // 88 分 + 文件名/标签/时长全吻合（综合分 95.2）：仍被 provider ≥ 90 硬门槛拦下
+    harness.respond(() => result([candidate({ score: 88 })]))
+    const low = await harness.service.identifyPlaying(TRACK_ID)
+    assert.equal(low.track, undefined)
+    assert.equal(library.tracks.get(TRACK_ID).mb_recording_id, null)
+    // 只有识别服务分数（100 分）无任何本地佐证：不写入
+    harness.respond(() => result([candidate({ score: 100, durationSec: null })], { localDurationSec: null }))
+    const only = await harness.service.identifyPlaying('33333333-3333-4333-8333-333333333333')
+    assert.equal(only.track, undefined)
+    assert.equal(library.tracks.get('33333333-3333-4333-8333-333333333333').mb_recording_id, null)
+    assert.equal(only.state.pending.length, 2)
+  } finally { harness.cleanup() }
+})
+
+test('综合置信度：94 分 + 时长吻合自动写入；缺第二信号进待确认', async () => {
+  const library = makeLibrary([makeRow(), makeRow({ id: '33333333-3333-4333-8333-333333333333' })])
+  const harness = makeService(library)
+  try {
+    harness.service.setEnabled(true)
+    harness.respond(() => result([candidate({ score: 94 })])) // 时长 200/200 吻合
+    const lift = await harness.service.identifyPlaying(TRACK_ID)
+    assert.equal(lift.track.identified, true)
+    // 同样 94 分但无时长/文件名/标签佐证：只有 provider 一项，不写入
+    harness.respond(() => result([candidate({ score: 94, durationSec: null })], { localDurationSec: null }))
+    const alone = await harness.service.identifyPlaying('33333333-3333-4333-8333-333333333333')
+    assert.equal(alone.track, undefined)
+    assert.equal(alone.state.pending.length, 1)
   } finally { harness.cleanup() }
 })
 
@@ -407,7 +505,7 @@ test('resolve 对不存在曲目幂等成功', async () => {
 })
 
 test('响应不暴露本机 path', async () => {
-  const library = makeLibrary([makeRow({ path: '/Volumes/Mote/music/secret-path.flac' })])
+  const library = makeLibrary([makeRow({ path: '/Volumes/Mote/music/secret-path/Chosen - Performer.flac' })])
   const harness = makeService(library)
   try {
     harness.service.setEnabled(true)
