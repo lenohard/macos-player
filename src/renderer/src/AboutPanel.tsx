@@ -105,7 +105,7 @@ export default function AboutPanel({
 
       <div className="about-update">
         {snapshot.status === 'error' ? (
-          dismissedUpdate !== snapshot && <ActionNotice title="暂时无法更新" message="请检查网络连接，再检查一次更新。"
+          dismissedUpdate !== snapshot && <ActionNotice title="暂时无法更新" message={snapshot.error ?? '请稍后重试。'}
             onDismiss={() => setDismissedUpdate(snapshot)} />
         ) : <p className="about-status" role="status">{statusLabel(snapshot)}</p>}
         {snapshot.status === 'downloading' && snapshot.progress != null && (
