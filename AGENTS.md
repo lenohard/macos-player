@@ -32,7 +32,7 @@ Do not commit `node_modules/`, `out/`, or `*.tsbuildinfo`.
 | Shared | `src/shared/ipc.ts` | **Single source of truth** for channel names and DTOs |
 | Web | `src/renderer/web.html`, `src/renderer/src/web/` | Phone/desktop browser entry; reuses player and AI UI and consumes the same Corner library over HTTP |
 
-**Share Hub**: `/hub/corner/` proxies allowlisted browser routes to **Corner Web**, a separately built background-only app (`com.lenohard.corner.web`, launchd `com.user.corner-web`; `npm run dist:web`). The desktop app (`com.lenohard.corner.desktop`) is local-only + cloud providers and does not call the web service. Reuse source modules, not runtime packages, endpoints or databases. Keep the existing `local-library` and `server-library` data paths. See the [README](./README.md#share-hub-网页版).
+**Share Hub**: `/hub/corner/` proxies allowlisted browser routes to **Corner Web**, a separately built background-only app (`com.lenohard.corner.web`, launchd `com.user.corner-web`; `npm run dist:web`). The desktop app (`com.lenohard.corner.desktop`) works independently and uses local files + cloud providers. The sole sharing interface is the authenticated loopback Web shared-identification API; do not add it to the Share Hub allowlist. Do not share runtime packages or playback databases. Keep the existing `local-library` and `server-library` data paths. See the [README](./README.md#share-hub-网页版).
 
 **Security (do not weaken):**
 

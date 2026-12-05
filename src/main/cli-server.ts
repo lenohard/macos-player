@@ -14,6 +14,7 @@ import { audioContentType, streamLocalAudio } from './track-stream'
 import { serveWebAsset, serveWebAudio } from './web-serving'
 import { SongInfoModelSettingError, type WebSongInfoSettings } from './web-song-info-settings'
 import { AutoIdentificationError, AutoIdentificationService } from './auto-identification'
+import { SHARED_IDENTIFICATION_ROUTE, type SharedIdentification, type SharedIdentificationWeb } from './shared-identification'
 
 const RANDOM_PLAY_MAX = 500
 
@@ -26,6 +27,8 @@ interface CliServerContext extends DownloadTrackDeps {
   songInfoSettings?: WebSongInfoSettings
   /** 自动指纹识别（仅 Web 模式；桌面模式不提供）。 */
   autoIdentification?: AutoIdentificationService
+  sharedIdentification?: SharedIdentification
+  sharedWeb?: SharedIdentificationWeb
   desktop?: {
     sendCommand: (command: RemoteCommand) => Promise<boolean>
     resyncLibrary: (rootPath: string) => Promise<BaiduImportResult>
@@ -224,6 +227,13 @@ async function handleRequest(
     if (!isAuthorized(req)) {
       return jsonReply(res, 401, { error: 'Unauthorized' })
     }
+    if (ctx.sharedWeb && method === 'POST' && path === SHARED_IDENTIFICATION_ROUTE) {
+      let body: unknown
+      try { body = await readJsonBody(req, 8192) }
+      catch (error) { return jsonReply(res, error instanceof RequestBodyTooLargeError ? 413 : 400, { error: 'Invalid request body' }) }
+      const result = await ctx.sharedWeb.request(body)
+      return jsonReply(res, result.status, result.body)
+    }
     if (desktop && !read && /^(?:\/playlists(?:\/|$)|\/favorites(?:\/|$)|\/tracks\/|\/import$|\/libraries\/update$)/.test(path)) {
       res.once('finish', () => {
         if (res.statusCode < 300) desktop.onLibraryChanged()
@@ -305,7 +315,8 @@ async function handleRequest(
       if (!track || (!desktop && track.sourceId !== 'local')) return jsonReply(res, 404, { error: '曲目不存在。' })
       try {
         const method = identifyMethod(url.searchParams.get('method'))
-        return jsonReply(res, 200, await identifyTrack(track, method, desktop ? ctx : undefined))
+        const fallback = () => identifyTrack(track, method, desktop ? ctx : undefined)
+        return jsonReply(res, 200, await (ctx.sharedIdentification?.identify(track, fallback) ?? fallback()))
       } catch (error) {
         const status = error instanceof LocalTrackFileError ? error.statusCode : error instanceof FingerprintError ? error.status : 502
         return jsonReply(res, status, {
@@ -329,7 +340,9 @@ async function handleRequest(
           const body = (await readJsonBody(req, 16 * 1024)) as (TrackEditInput & { identification?: unknown }) | null
           const identification = parseIdentification(body?.identification)
           if (identification) {
-            return jsonReply(res, 200, ctx.library.applyIdentification(track.id, identification))
+            const saved = ctx.library.applyIdentification(track.id, identification)
+            ctx.sharedIdentification?.saved(saved, identification, true)
+            return jsonReply(res, 200, saved)
           }
           if (!body) return jsonReply(res, 400, { error: '缺少歌曲信息。' })
           const updated = await ctx.library.editTrack(track.id, body, !desktop)

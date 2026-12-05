@@ -47,6 +47,7 @@ import { identifyMethod, identifyTrack } from './track-identification'
 import { acoustidKeySet, acoustidKeyStatus } from './acoustid'
 import { AutoIdentificationService } from './auto-identification'
 import { setPlaybackState, startCliServer } from './cli-server'
+import { SharedIdentification } from './shared-identification'
 import { DesktopPlaybackCommands, installDesktopCli } from './desktop-cli'
 
 const AUDIO_EXTENSIONS = new Set(['.aac', '.flac', '.m4a', '.mp3', '.ogg', '.wav'])
@@ -101,12 +102,27 @@ function getSongInfo(): SongInfoService {
   return songInfoService
 }
 
+let sharedIdentification: SharedIdentification | undefined
+function getSharedIdentification(): SharedIdentification {
+  if (!sharedIdentification) {
+    sharedIdentification = new SharedIdentification(getLibrary(), {
+      endpointDir: process.env.CORNER_SHARE_ENDPOINT_DIR || join(app.getPath('appData'), 'corner'),
+      dataDir: process.env.CORNER_DATA_DIR!,
+      baidu: baiduService
+    })
+    app.once('before-quit', () => sharedIdentification?.close())
+  }
+  return sharedIdentification
+}
+
 let desktopAutoIdentification: AutoIdentificationService | null = null
 function getDesktopAutoIdentification(): AutoIdentificationService {
   if (!desktopAutoIdentification) {
     desktopAutoIdentification = new AutoIdentificationService(getLibrary(), {
       identify: (track, method) => identifyTrack(track, method, { baidu: baiduService, webdav: webdavService }),
       dataDir: process.env.CORNER_DATA_DIR!,
+      lookupShared: track => getSharedIdentification().lookup(track),
+      onSaved: (track, input, manual) => getSharedIdentification().saved(track, input, manual),
       allowCloudTracks: true
     })
     app.once('before-quit', () => desktopAutoIdentification?.close())
@@ -479,10 +495,14 @@ ipcMain.handle(IPC_CHANNELS.desktopAutoIdentifyPlaying, (_event, trackId: string
 ipcMain.handle(IPC_CHANNELS.musicBrainzLookup, async (_event, trackId: string, method: unknown) => {
   const track = getLibrary().getTrackDetail(trackId)
   if (!track) throw new Error('曲目不存在。')
-  return identifyTrack(track, identifyMethod(method), { baidu: baiduService, webdav: webdavService })
+  const mode = identifyMethod(method)
+  return getSharedIdentification().identify(track, () => identifyTrack(track, mode, { baidu: baiduService, webdav: webdavService }))
 })
-ipcMain.handle(IPC_CHANNELS.trackApplyIdentification, (_event, trackId: string, identification: TrackIdentification) =>
-  getLibrary().applyIdentification(trackId, identification))
+ipcMain.handle(IPC_CHANNELS.trackApplyIdentification, (_event, trackId: string, identification: TrackIdentification) => {
+  const saved = getLibrary().applyIdentification(trackId, identification)
+  getSharedIdentification().saved(saved, identification, true)
+  return saved
+})
 
 app.whenReady().then(() => {
   if (!ownsProfile) return
@@ -491,6 +511,7 @@ app.whenReady().then(() => {
     app.once('before-quit', startCliServer({
       library: desktopLibrary,
       songInfo: getSongInfo(),
+      sharedIdentification: getSharedIdentification(),
       endpointDir: join(desktopProfile, 'desktop-cli'),
       baidu: baiduService,
       webdav: webdavService,

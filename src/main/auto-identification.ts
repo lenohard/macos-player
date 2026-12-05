@@ -70,6 +70,8 @@ export interface AutoIdentificationDeps {
   identify: (track: TrackDetail, method: 'fingerprint' | 'text') => Promise<TrackIdentificationResult>
   /** 数据目录（web-service 传 getDataDir()；测试传临时目录）。 */
   dataDir: string
+  lookupShared?: (track: TrackDetail) => Promise<TrackIdentification | null>
+  onSaved?: (track: TrackDetail, input: TrackIdentification, manual: boolean) => void
   /** 测试注入：时间源。 */
   now?: () => number
   /** 桌面允许本地与已接入的网盘曲目；Web 保持仅本地曲目的默认限制。 */
@@ -369,12 +371,17 @@ export class AutoIdentificationService {
     if (persisted?.state === 'no-result') this.remove(trackId)
     const generation = this.generation
     const run = (async (): Promise<void> => {
-      // 两路同时发起；它们内部仍遵守 AcoustID 与 MusicBrainz 各自的限流。
-      const [fingerprint, text] = await Promise.allSettled([
-        queryChannel(this.deps, track, 'fingerprint', this.audit),
-        queryChannel(this.deps, track, 'text', this.audit)
-      ])
-      const result = mergeAutomaticResults(trackId, fingerprint, text, this.audit)
+      // 桌面与 Web 互通：已共享的已验证识别直接采用，免去重复查询；
+      // 否则两路同时发起，通道内部仍遵守 AcoustID 与 MusicBrainz 各自的限流。
+      const shared = this.deps.lookupShared ? await this.deps.lookupShared(track) : null
+      let result: TrackIdentificationResult | null = null
+      if (!shared) {
+        const [fingerprint, text] = await Promise.allSettled([
+          queryChannel(this.deps, track, 'fingerprint', this.audit),
+          queryChannel(this.deps, track, 'text', this.audit)
+        ])
+        result = mergeAutomaticResults(trackId, fingerprint, text, this.audit)
+      }
       // 落地前重查：开关在请求期间切换（含 OFF→ON）则不落地；曲目被手工识别/
       // 删除则清理旧记录。暂时性错误由 catch 交给调用方，不写任何持久状态。
       if (generation !== this.generation) return
@@ -383,7 +390,12 @@ export class AutoIdentificationService {
         this.remove(trackId)
         return
       }
-      this.absorbResult(current, result)
+      if (current.path !== track.path || current.remoteId !== track.remoteId ||
+          current.size !== track.size || current.modifiedAt !== track.modifiedAt) return
+      if (shared) {
+        this.library.applyIdentification(trackId, shared)
+        this.remove(trackId)
+      } else if (result) this.absorbResult(current, result)
     })()
     this.inFlight = run
     try {
@@ -439,7 +451,8 @@ export class AutoIdentificationService {
       artist: candidate.artist
     }
     try {
-      this.library.applyIdentification(trackId, input)
+      const saved = this.library.applyIdentification(trackId, input)
+      try { this.deps.onSaved?.(saved, input, true) } catch { /* sharing cannot undo a successful save */ }
     } catch (error) {
       throw new AutoIdentificationError(error instanceof Error ? error.message : '未能保存所选识别结果。', 409)
     }
@@ -531,7 +544,8 @@ export class AutoIdentificationService {
       artist: chosen.artist
     }
     try {
-      this.library.applyIdentification(trackId, input)
+      const saved = this.library.applyIdentification(trackId, input)
+      try { this.deps.onSaved?.(saved, input, false) } catch { /* sharing cannot undo a successful save */ }
     } catch {
       // 应用失败（曲目正在删除/编辑等）：转待确认，不丢候选。
       this.upsert(trackId, 'active', result, null)

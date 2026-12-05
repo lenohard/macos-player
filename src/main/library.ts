@@ -307,6 +307,24 @@ export class LibraryService {
     this.db.exec(`CREATE TABLE IF NOT EXISTS local_track_delete_intents (track_id TEXT PRIMARY KEY, path TEXT NOT NULL, created_at INTEGER NOT NULL)`)
   }
 
+  localPathsWithFileName(name: string, limit: number): string[] {
+    return (this.db.prepare(`SELECT path FROM tracks WHERE source_id = 'local' AND is_deleted = 0
+      AND substr(path, -(length(?) + 1)) = '/' || ? LIMIT ?`).all(name, name, limit) as { path: string }[])
+      .map(row => row.path)
+  }
+
+  countBaiduFileCandidates(name: string, size: number): number {
+    const rows = this.db.prepare(`SELECT id FROM tracks WHERE source_id = 'baidu' AND is_deleted = 0
+      AND size = ? AND substr(path, -(length(?) + 1)) = '/' || ? LIMIT 2`).all(size, name, name)
+    return rows.length
+  }
+
+  recentBaiduIdentifications(limit: number): TrackDetail[] {
+    return (this.db.prepare(`SELECT ${TRACK_COLUMNS}, manual_lyrics FROM tracks WHERE source_id = 'baidu'
+      AND is_deleted = 0 AND mb_recording_id IS NOT NULL ORDER BY mb_identified_at DESC, id LIMIT ?`).all(limit) as unknown as TrackRow[])
+      .map(rowToTrackDetail)
+  }
+
   createSyncToken(): number {
     this.lastSyncToken = Math.max(Date.now(), this.lastSyncToken + 1)
     return this.lastSyncToken

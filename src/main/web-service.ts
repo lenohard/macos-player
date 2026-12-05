@@ -12,6 +12,8 @@ import { TrackDurationService } from './track-duration'
 import { webSongInfoSettings } from './web-song-info-settings'
 import { AutoIdentificationService } from './auto-identification'
 import { identifyTrack } from './track-identification'
+import { SharedIdentificationStore } from './shared-identification-store'
+import { SharedIdentification, SharedIdentificationWeb } from './shared-identification'
 
 app.setName('Corner Web')
 
@@ -31,8 +33,17 @@ if (!app.requestSingleInstanceLock()) {
     const library = new LibraryService(openLibraryDatabase())
     const ai = new AiService()
     const trackDurations = new TrackDurationService(library)
+    const sharedStore = new SharedIdentificationStore(join(getDataDir(), 'shared-identification.sqlite'))
+    const sharedWeb = new SharedIdentificationWeb(sharedStore, library)
+    const sharedIdentification = new SharedIdentification(library, { web: sharedWeb })
+    app.once('before-quit', () => {
+      sharedIdentification.close()
+      sharedStore.close()
+    })
     const autoIdentification = new AutoIdentificationService(library, {
       identify: (track, method) => identifyTrack(track, method),
+      lookupShared: track => sharedIdentification.lookup(track),
+      onSaved: (track, input, manual) => sharedIdentification.saved(track, input, manual),
       dataDir: getDataDir()
     })
 
@@ -73,6 +84,8 @@ if (!app.requestSingleInstanceLock()) {
         trackId => trackDurations.ensureTrackDuration(trackId)),
       songInfoSettings: webSongInfoSettings(ai),
       autoIdentification,
+      sharedIdentification,
+      sharedWeb,
       endpointDir: process.env.CORNER_ENDPOINT_DIR || legacyProfile,
       rescanLocalLibrary: runScan,
       ensureTrackDuration: trackId => trackDurations.ensureTrackDuration(trackId)

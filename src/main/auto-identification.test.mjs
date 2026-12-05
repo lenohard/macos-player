@@ -89,6 +89,7 @@ function makeService(library, opts = {}) {
     },
       dataDir: dir,
       allowCloudTracks: opts.allowCloudTracks,
+      lookupShared: opts.lookupShared,
       now: () => clock.now
   })
   return {
@@ -99,6 +100,23 @@ function makeService(library, opts = {}) {
 }
 
 const TRACK_ID = '11111111-1111-4111-8111-111111111111'
+
+test('同一文件的共享结果可直接复用，不发起新的指纹请求；关掉自动识别仍不查询', async () => {
+  let lookups = 0
+  const identification = { ...candidate(), recordingId: candidate().id }
+  const harness = makeService(makeLibrary([makeRow()]), {
+    lookupShared: async () => { lookups += 1; return identification }
+  })
+  try {
+    await harness.service.identifyPlaying(TRACK_ID)
+    assert.equal(lookups, 0)
+    harness.service.setEnabled(true)
+    const mutation = await harness.service.identifyPlaying(TRACK_ID)
+    assert.equal(lookups, 1)
+    assert.equal(mutation.track.identified, true)
+    assert.equal(harness.calls.length, 0)
+  } finally { harness.cleanup() }
+})
 
 test('默认关闭：play 不识别，GET 返回空 pending', async () => {
   const harness = makeService(makeLibrary([makeRow()]))
