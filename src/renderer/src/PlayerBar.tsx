@@ -316,16 +316,6 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
             <span>{playbackError ?? displayTrack?.artist ?? (currentTrack ? '云盘音乐' : '选择音乐开始播放')}{identification?.uncertain && !displayTrack?.identified ? ' · 自动识别未能确定' : ''}</span>
           </div>
         </div>
-        {identification && (
-          <button
-            type="button"
-            className="icon-button player-identify-button"
-            disabled={!currentTrack || !identifyDetail || identifyOpen}
-            aria-label="识别当前歌曲"
-            title={identifyDetail ? '识别当前歌曲' : '正在读取曲目信息'}
-            onClick={() => setIdentifyOpen(true)}
-          >◎</button>
-        )}
       </div>
 
       <div className="transport">
@@ -430,17 +420,33 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
         </div>
       </div>
 
-      <div className="volume-control">
-        <span aria-hidden="true">音量</span>
-        <input
-          type="range"
-          min={0}
-          max={1}
-          step={0.01}
-          value={volume}
-          onChange={event => setVolume(Number(event.target.value))}
-          aria-label="音量"
-        />
+      <div className="player-actions">
+        {identification && (
+          <div
+            className="player-identify-control"
+            data-tooltip={identifyDetail ? '识别当前歌曲' : '正在读取曲目信息'}
+          >
+            <button
+              type="button"
+              className="player-identify-button"
+              disabled={!currentTrack || !identifyDetail || identifyOpen}
+              aria-label="识别当前歌曲"
+              onClick={() => setIdentifyOpen(true)}
+            >识别</button>
+          </div>
+        )}
+        <div className="volume-control">
+          <span aria-hidden="true">音量</span>
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.01}
+            value={volume}
+            onChange={event => setVolume(Number(event.target.value))}
+            aria-label="音量"
+          />
+        </div>
       </div>
       {identification && identifyOpen && identifyDetail && (
         <MusicBrainzIdentify

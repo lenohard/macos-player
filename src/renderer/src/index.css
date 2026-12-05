@@ -1335,6 +1335,7 @@ input:focus-visible {
 }
 
 .player-bar {
+  position: relative;
   grid-column: 1 / -1;
   grid-row: 2;
   display: grid;
@@ -1385,17 +1386,65 @@ input:focus-visible {
   background: var(--accent-soft);
 }
 
+.player-identify-control {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.player-identify-control::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 30;
+  padding: 6px 8px;
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.4;
+  white-space: nowrap;
+  pointer-events: none;
+  visibility: hidden;
+  opacity: 0;
+  background: var(--surface-solid);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
+  transition: opacity 120ms ease, visibility 120ms ease;
+}
+
+.player-identify-control:hover::after,
+.player-identify-control:focus-within::after {
+  visibility: visible;
+  opacity: 1;
+}
+
 .player-identify-button {
-  flex: 0 0 32px;
-  width: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 52px;
   height: 32px;
+  padding: 0 10px;
   color: var(--muted);
-  font-size: 20px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  transition: color 120ms ease, background 120ms ease, opacity 120ms ease;
 }
 
 .player-identify-button:not(:disabled):hover {
-  color: var(--accent);
-  background: var(--accent-soft);
+  color: var(--text);
+  background: var(--surface);
+}
+
+.player-identify-button:disabled {
+  cursor: default;
+  opacity: 0.42;
 }
 
 .player-cover {
@@ -1449,7 +1498,7 @@ input:focus-visible {
   align-items: center;
   justify-content: center;
   gap: 15px;
-  height: 25px;
+  height: 32px;
   position: relative;
 }
 
@@ -1510,8 +1559,9 @@ input:focus-visible {
 }
 
 .icon-button {
-  width: 22px;
-  height: 22px;
+  width: 32px;
+  height: 32px;
+  padding: 0;
   font-size: 25px;
   line-height: 1;
 }
@@ -1558,13 +1608,23 @@ input:focus-visible {
   cursor: pointer;
 }
 
+.player-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  min-width: 0;
+}
+
 .volume-control {
   display: flex;
   align-items: center;
   justify-content: flex-end;
   gap: 9px;
+  min-height: 32px;
   color: var(--muted);
   font-size: 11px;
+  line-height: 1;
 }
 
 .volume-control input {
@@ -1719,6 +1779,13 @@ input:focus-visible {
   .player-bar {
     grid-template-columns: minmax(140px, 1fr) minmax(250px, 1.5fr);
     gap: 16px;
+  }
+
+  .player-actions {
+    position: absolute;
+    top: 50%;
+    right: 16px;
+    transform: translateY(-50%);
   }
 
   .volume-control {
