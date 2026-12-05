@@ -33,7 +33,7 @@ if (!app.requestSingleInstanceLock()) {
     const library = new LibraryService(openLibraryDatabase())
     const ai = new AiService()
     const trackDurations = new TrackDurationService(library)
-    const sharedStore = new SharedIdentificationStore(join(getDataDir(), 'shared-identification.sqlite'))
+    const sharedStore = new SharedIdentificationStore(join(getDataDir(), 'name-size-identification.sqlite'))
     const sharedWeb = new SharedIdentificationWeb(sharedStore, library)
     const sharedIdentification = new SharedIdentification(library, { web: sharedWeb })
     app.once('before-quit', () => {

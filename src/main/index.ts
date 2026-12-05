@@ -107,8 +107,7 @@ function getSharedIdentification(): SharedIdentification {
   if (!sharedIdentification) {
     sharedIdentification = new SharedIdentification(getLibrary(), {
       endpointDir: process.env.CORNER_SHARE_ENDPOINT_DIR || join(app.getPath('appData'), 'corner'),
-      dataDir: process.env.CORNER_DATA_DIR!,
-      baidu: baiduService
+      dataDir: process.env.CORNER_DATA_DIR!
     })
     app.once('before-quit', () => sharedIdentification?.close())
   }

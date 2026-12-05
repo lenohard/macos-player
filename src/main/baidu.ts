@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'crypto'
+import { randomUUID } from 'crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
 import {
@@ -49,47 +49,9 @@ interface BaiduListResponse {
   list?: BaiduListEntry[]
 }
 
-interface BaiduUserResponse {
-  errno?: number
-  uk?: number | string
-}
-
-interface BaiduMetaEntry {
-  errno?: number
-  fs_id?: number | string
-  path?: string
-  isdir?: number
-  size?: number
-  server_mtime?: number
-}
-
-interface BaiduMetaResponse {
-  errno?: number
-  list?: BaiduMetaEntry[]
-}
-
-interface BaiduObjectMeta {
-  fsId: string
-  path: string
-  size: number
-  serverMtime: number
-}
-
-/** Exact snapshot of one Baidu Netdisk file, used to scope shared SHA256 identification. */
-export interface BaiduObjectVersion {
-  /** Stable account namespace: SHA-256 hex of `baidu-uk:<uk>` from the official account API. */
-  account: string
-  fsId: string
-  size: number
-  /** Server modification time in milliseconds (matches listDirectory). */
-  mtime: number
-}
-
 const AUTHORIZATION_ENDPOINT = 'https://openapi.baidu.com/oauth/2.0/authorize'
 const TOKEN_ENDPOINT = 'https://openapi.baidu.com/oauth/2.0/token'
 const FILE_ENDPOINT = 'https://pan.baidu.com/rest/2.0/xpan/file'
-const META_ENDPOINT = 'https://pan.baidu.com/rest/2.0/xpan/multimedia'
-const USER_INFO_ENDPOINT = 'https://pan.baidu.com/rest/2.0/xpan/nas'
 const DOWNLOAD_ENDPOINT = 'https://d.pcs.baidu.com/rest/2.0/pcs/file'
 
 function loadConfig(): BaiduConfig | null {
@@ -119,22 +81,9 @@ function isCallback(candidate: URL, redirect: URL): boolean {
     && candidate.pathname === redirect.pathname
 }
 
-function isDecimalFsId(value: string): boolean {
-  return /^[1-9]\d*$/.test(value)
-}
-
-async function parseJsonBody<T>(response: Response): Promise<T | null> {
-  try {
-    return await response.json() as T
-  } catch {
-    return null
-  }
-}
-
 export class BaiduService {
   private readonly config = loadConfig()
   private token: BaiduToken | null | undefined
-  private accounts = new WeakMap<BaiduToken, string>()
 
   async getStatus(): Promise<BaiduAuthStatus> {
     if (!this.config) return { configured: false, connected: false, expiresAt: null }
@@ -234,73 +183,6 @@ export class BaiduService {
     await downloadResponseToFile(await this.fetchDownload(path), destination)
   }
 
-  /**
-   * Captures the current server-side snapshot of one file: account namespace, fs_id,
-   * size and server mtime (ms). Metadata is fetched by fs_id and must match the
-   * requested path exactly, otherwise the call fails closed.
-   */
-  async getObjectVersion(path: string, fsId: string, signal: AbortSignal): Promise<BaiduObjectVersion> {
-    if (!isDecimalFsId(fsId)) throw new Error('百度网盘文件 ID 无效。')
-    if (path === '') throw new Error('百度网盘文件路径为空。')
-
-    const token = await this.getValidToken(signal)
-    const meta = await this.fetchObjectMeta(fsId, token, signal)
-    const account = await this.getAccount(token, signal)
-
-    return {
-      account,
-      fsId,
-      size: meta.size,
-      mtime: meta.serverMtime * 1000
-    }
-  }
-
-  /**
-   * Streams the exact bytes of a previously captured version. The snapshot is
-   * re-verified against live metadata (path, fs_id, size, mtime, account) with
-   * the same token that fetches the bytes; the response headers are validated
-   * (status 200, Content-Length = size). The caller must verify the exact total
-   * byte count before trusting the content hash.
-   */
-  async streamObject(path: string, version: BaiduObjectVersion, signal: AbortSignal): Promise<Response> {
-    if (path === '') throw new Error('百度网盘文件路径为空。')
-    if (!isDecimalFsId(version.fsId)) throw new Error('百度网盘版本记录的文件 ID 无效。')
-
-    const token = await this.getValidToken(signal)
-    const meta = await this.fetchObjectMeta(version.fsId, token, signal)
-    this.requireSnapshot(meta, path, version)
-
-    const account = await this.getAccount(token, signal)
-    if (version.account !== account) {
-      throw new Error('百度网盘版本记录与当前登录账号不一致。')
-    }
-
-    // The token captured above is the single credential for both verification and bytes.
-    const url = new URL(DOWNLOAD_ENDPOINT)
-    url.search = new URLSearchParams({
-      method: 'download',
-      access_token: token.accessToken,
-      path
-    }).toString()
-
-    const response = await fetchWithElectronNet(url.toString(), { 'User-Agent': 'pan.baidu.com' }, signal)
-    if (response.status !== 200) {
-      await response.body?.cancel().catch(() => undefined)
-      throw new Error(`百度网盘下载请求失败（HTTP ${response.status}）`)
-    }
-
-    const contentLengthHeader = response.headers.get('Content-Length')
-    if (contentLengthHeader !== null) {
-      const contentLength = Number(contentLengthHeader)
-      if (!Number.isSafeInteger(contentLength) || contentLength !== version.size) {
-        await response.body?.cancel().catch(() => undefined)
-        throw new Error(`百度网盘下载内容长度与版本记录不一致（${contentLengthHeader} ≠ ${version.size} 字节）。`)
-      }
-    }
-
-    return response
-  }
-
   private async fetchDownload(path: string, range?: string | null, signal?: AbortSignal): Promise<Response> {
     const token = await this.getValidToken()
     const url = new URL(DOWNLOAD_ENDPOINT)
@@ -313,103 +195,6 @@ export class BaiduService {
     const headers: Record<string, string> = { 'User-Agent': 'pan.baidu.com' }
     if (range && isAsciiHeaderValue(range)) headers.Range = range
     return fetchWithElectronNet(url.toString(), headers, signal)
-  }
-
-  private async fetchObjectMeta(
-    fsId: string,
-    token: BaiduToken,
-    signal: AbortSignal
-  ): Promise<BaiduObjectMeta> {
-    const url = new URL(META_ENDPOINT)
-    url.search = new URLSearchParams({
-      method: 'filemetas',
-      access_token: token.accessToken,
-      fsids: `[${fsId}]`
-    }).toString()
-
-    const response = await fetchWithElectronNet(url.toString(), { 'User-Agent': 'pan.baidu.com' }, signal)
-    const payload = await parseJsonBody<BaiduMetaResponse>(response)
-    if (!response.ok) throw new Error(`百度网盘请求失败（HTTP ${response.status}）`)
-    if (payload === null || payload.errno !== 0 || !Array.isArray(payload.list)) {
-      throw new Error(`百度网盘文件信息接口错误（${payload?.errno ?? '未知'}）`)
-    }
-
-    const entry = payload.list.find(item => String(item.fs_id) === fsId)
-    if (!entry || (entry.errno !== undefined && entry.errno !== 0)) {
-      throw new Error(`未找到百度网盘文件（fs_id ${fsId}）。`)
-    }
-    if (
-      (typeof entry.fs_id !== 'number' || !Number.isSafeInteger(entry.fs_id))
-      && (typeof entry.fs_id !== 'string' || !/^\d+$/.test(entry.fs_id))
-    ) {
-      throw new Error('百度网盘文件信息包含无效的文件 ID。')
-    }
-    if (typeof entry.path !== 'string' || entry.path === '') {
-      throw new Error('百度网盘文件信息缺少路径。')
-    }
-    if (entry.isdir !== 0) {
-      throw new Error('百度网盘对象不是普通文件。')
-    }
-    if (typeof entry.size !== 'number' || !Number.isSafeInteger(entry.size) || entry.size < 0) {
-      throw new Error('百度网盘文件信息缺少有效的大小。')
-    }
-    if (
-      typeof entry.server_mtime !== 'number'
-      || !Number.isSafeInteger(entry.server_mtime * 1000)
-      || entry.server_mtime <= 0
-    ) {
-      throw new Error('百度网盘文件信息缺少有效的修改时间。')
-    }
-
-    return {
-      fsId: String(entry.fs_id),
-      path: entry.path,
-      size: entry.size,
-      serverMtime: entry.server_mtime
-    }
-  }
-
-  private requireSnapshot(
-    meta: BaiduObjectMeta,
-    path: string,
-    version: { size: number; mtime: number }
-  ): void {
-    if (meta.path !== path) {
-      throw new Error('百度网盘文件路径与请求不符，文件可能已被移动。')
-    }
-    if (meta.size !== version.size) {
-      throw new Error('百度网盘文件大小与版本记录不一致，内容可能已更新。')
-    }
-    if (meta.serverMtime * 1000 !== version.mtime) {
-      throw new Error('百度网盘文件修改时间与版本记录不一致，内容可能已更新。')
-    }
-  }
-
-  private async getAccount(token: BaiduToken, signal: AbortSignal): Promise<string> {
-    const cached = this.accounts.get(token)
-    if (cached) return cached
-
-    const url = new URL(USER_INFO_ENDPOINT)
-    url.search = new URLSearchParams({
-      method: 'uinfo',
-      access_token: token.accessToken
-    }).toString()
-
-    const response = await fetchWithElectronNet(url.toString(), { 'User-Agent': 'pan.baidu.com' }, signal)
-    const payload = await parseJsonBody<BaiduUserResponse>(response)
-    if (!response.ok) throw new Error(`百度网盘请求失败（HTTP ${response.status}）`)
-    if (payload === null || (payload.errno !== undefined && payload.errno !== 0)) {
-      throw new Error(`百度网盘用户信息接口错误（${payload?.errno ?? '未知'}）`)
-    }
-
-    const uk = typeof payload.uk === 'number' && Number.isSafeInteger(payload.uk) ? String(payload.uk) : payload.uk
-    if (typeof uk !== 'string' || !/^[1-9]\d*$/.test(uk)) {
-      throw new Error('百度网盘用户信息缺少有效的用户标识。')
-    }
-
-    const account = createHash('sha256').update(`baidu-uk:${uk}`).digest('hex')
-    this.accounts.set(token, account)
-    return account
   }
 
   private requireConfig(): BaiduConfig {
@@ -499,10 +284,7 @@ export class BaiduService {
     })
   }
 
-  private async exchangeToken(
-    parameters: Record<string, string>,
-    signal?: AbortSignal
-  ): Promise<BaiduToken> {
+  private async exchangeToken(parameters: Record<string, string>): Promise<BaiduToken> {
     const config = this.requireConfig()
     const response = await net.fetch(TOKEN_ENDPOINT, {
       method: 'POST',
@@ -511,8 +293,7 @@ export class BaiduService {
         client_id: config.clientId,
         client_secret: config.clientSecret,
         ...parameters
-      }),
-      signal
+      })
     })
     const payload = await response.json() as BaiduTokenResponse
 
@@ -529,8 +310,7 @@ export class BaiduService {
     }
   }
 
-  private async getValidToken(signal?: AbortSignal): Promise<BaiduToken> {
-    if (signal?.aborted) throw signal.reason
+  private async getValidToken(): Promise<BaiduToken> {
     if (this.token === undefined) this.token = this.loadToken()
     if (!this.token) throw new Error('尚未登录百度网盘。')
 
@@ -541,18 +321,15 @@ export class BaiduService {
       throw new Error('百度登录已过期，请重新登录。')
     }
 
-    const previous = this.token
     try {
-      const renewed = await this.exchangeToken({
+      this.token = await this.exchangeToken({
         grant_type: 'refresh_token',
-        refresh_token: previous.refreshToken!
-      }, signal)
-      if (this.token !== previous) throw new Error('百度网盘登录状态已改变，请重试。')
-      this.token = renewed
-      this.saveToken(renewed)
-      return renewed
+        refresh_token: this.token.refreshToken
+      })
+      this.saveToken(this.token)
+      return this.token
     } catch (error) {
-      if (this.token === previous && !signal?.aborted) await this.logout()
+      await this.logout()
       throw error
     }
   }

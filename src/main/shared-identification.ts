@@ -1,22 +1,19 @@
 import { basename, join } from 'node:path'
 import { lstat, readFile, realpath } from 'node:fs/promises'
-import { Readable } from 'node:stream'
-import type { ReadableStream } from 'node:stream/web'
+import { createHash } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import type { TrackDetail, TrackIdentification, TrackIdentificationResult } from '../shared/ipc'
-import type { BaiduService } from './baidu'
 import type { LibraryService } from './library'
 import { validateLocalTrackFile } from './local-track-file'
-import { digestBytes, digestLocalAudio, MAX_SHARED_AUDIO_BYTES } from './identification-digest'
-import { isDigest, parseCloudVersion, parseSharedIdentification, type CloudVersion,
+import { isDigest, parseSharedIdentification,
   type SharedIdentificationStore } from './shared-identification-store'
 
-export const SHARED_IDENTIFICATION_ROUTE = '/internal/shared-identification/v1'
+export const SHARED_IDENTIFICATION_ROUTE = '/internal/shared-identification/v2'
 const MAX_BACKFILL_TRACKS = 5
 const MAX_BACKFILL_CANDIDATES = 30
 const FLUSH_MS = 30_000
 
-interface Proof { hash: string; cloud?: CloudVersion }
+interface Proof { hash: string }
 type Match = { status: 'hit'; identification: TrackIdentification } | { status: 'miss' | 'conflict' }
 interface Publication extends Proof { identification: TrackIdentification; manual: boolean }
 
@@ -26,7 +23,7 @@ export class SharedIdentificationWeb {
 
   lookup(hash: string): Match { return this.store.lookup(hash) }
   publish(entry: Publication): boolean {
-    return this.store.publish(entry.hash, entry.identification, entry.manual, entry.cloud)
+    return this.store.publish(entry.hash, entry.identification, entry.manual)
   }
 
   async request(body: unknown): Promise<{ status: number; body: unknown }> {
@@ -34,41 +31,30 @@ export class SharedIdentificationWeb {
     const bad = () => reply({ error: 'Invalid shared identification request' }, 400)
     if (!body || typeof body !== 'object' || Array.isArray(body)) return bad()
     const input = body as Record<string, unknown>
-    if (input.op === 'lookup' && isDigest(input.hash)) {
-      if (input.cloud !== undefined) {
-        const cloud = parseCloudVersion(input.cloud)
-        if (!cloud) return bad()
-        if (this.store.cloudHash(cloud) !== input.hash) return reply({ status: 'miss' })
-      }
-      return reply(this.lookup(input.hash))
-    }
+    if (input.op === 'lookup' && isDigest(input.hash)) return reply(this.lookup(input.hash))
     if (input.op === 'publish' && isDigest(input.hash) && typeof input.manual === 'boolean') {
       const identification = parseSharedIdentification(input.identification)
-      const cloud = input.cloud === undefined ? undefined : parseCloudVersion(input.cloud)
-      if (!identification || cloud === null) return bad()
-      return reply({ accepted: this.publish({ hash: input.hash, identification, manual: input.manual, cloud }) })
+      if (!identification) return bad()
+      return reply({ accepted: this.publish({ hash: input.hash, identification, manual: input.manual }) })
     }
-    if (input.op !== 'cloud') return bad()
-    const cloud = parseCloudVersion(input.cloud)
-    if (!cloud || cloud.size < 1 || cloud.size > MAX_SHARED_AUDIO_BYTES) return bad()
-    if (isDigest(input.hash)) return reply({ eligible: true, accepted: this.store.link(cloud, input.hash) })
-    if (input.hash !== undefined || typeof input.name !== 'string' || !input.name ||
-        input.name.length > 512 || basename(input.name) !== input.name || input.name.includes('\0')) return bad()
-    const cached = this.store.cloudHash(cloud)
-    if (cached && input.verify !== true) return reply({ eligible: true, hash: cached })
-    const candidates = await this.localCandidates(input.name, cloud.size)
-    // Multiple same-name-and-size files require review, not an arbitrary automatic match.
+    if (input.op !== 'candidate') return bad()
+    const { name, size } = input
+    if (typeof size !== 'number' || !Number.isSafeInteger(size) || size <= 0 ||
+        typeof name !== 'string' || !name || name.length > 512 || basename(name) !== name || name.includes('\0')) return bad()
+    const candidates = await this.localCandidates(name, size)
     if (candidates.length !== 1) return reply({ eligible: false })
     const candidate = candidates[0]
-    if (!cached && candidate.mbRecordingId) {
-      // On-demand backfill: at most one Web file, only if it was already identified.
+    const hash = matchKey(name, size)
+    const existing = this.lookup(hash)
+    if (candidate.mbRecordingId && (existing.status === 'miss' ||
+        (existing.status === 'hit' && existing.identification.recordingId !== candidate.mbRecordingId))) {
       const proof = await localProof(candidate, true, candidate.identifiedAt ?? 0)
-      if (proof) this.publish({ ...proof, identification: identificationOf(candidate), manual: false })
+      if (proof?.hash === hash) this.publish({ ...proof, identification: identificationOf(candidate), manual: false })
     }
     return reply({ eligible: true })
   }
 
-  private async localCandidates(name: string, size: number): Promise<TrackDetail[]> {
+  async localCandidates(name: string, size: number): Promise<TrackDetail[]> {
     const candidates: TrackDetail[] = []
     const paths = this.library.localPathsWithFileName(name, MAX_BACKFILL_CANDIDATES + 1)
     if (paths.length > MAX_BACKFILL_CANDIDATES) return []
@@ -118,11 +104,7 @@ async function localProof(track: TrackDetail, web: boolean, unchangedSince: numb
     else if (await realpath(track.path) !== track.path) return null
     const before = await lstat(track.path)
     if (!before.isFile() || before.mtimeMs > unchangedSince || before.ctimeMs > unchangedSince) return null
-    const hash = await digestLocalAudio(track.path)
-    if (web) await validateLocalTrackFile(track.path)
-    const after = await lstat(track.path)
-    return hash && before.dev === after.dev && before.ino === after.ino && before.size === after.size &&
-      before.ctimeMs === after.ctimeMs && before.mtimeMs === after.mtimeMs ? { hash } : null
+    return before.size > 0 ? { hash: matchKey(basename(track.path), before.size) } : null
   } catch { return null }
 }
 
@@ -130,8 +112,9 @@ function sameTrackVersion(a: TrackDetail, b: TrackDetail): boolean {
   return a.path === b.path && a.remoteId === b.remoteId && a.modifiedAt === b.modifiedAt && a.size === b.size
 }
 
-function sameCloud(a: CloudVersion, b: CloudVersion): boolean {
-  return a.account === b.account && a.fsId === b.fsId && a.size === b.size && a.mtime === b.mtime
+// Encode the metadata tuple as a fixed-width registry key. No audio bytes are read.
+function matchKey(name: string, size: number): string {
+  return createHash('sha256').update(JSON.stringify(['name-size-v2', name, size])).digest('hex')
 }
 
 export class SharedIdentification {
@@ -140,19 +123,17 @@ export class SharedIdentification {
   private readonly timer?: ReturnType<typeof setInterval>
   private flushing = false
   private closing = false
-  private cloudBusy = false
   private backfillAttempted = false
   private readonly expected = new Map<string, { track: TrackDetail; startedAt: number; proof: Proof | null }>()
 
   constructor(private readonly library: LibraryService, deps: {
     web: SharedIdentificationWeb
-  } | { endpointDir: string; dataDir: string; baidu: BaiduService }) {
+  } | { endpointDir: string; dataDir: string }) {
     if ('web' in deps) {
       this.web = deps.web
     } else {
-      this.baidu = deps.baidu
       this.client = new LocalWebClient(deps.endpointDir)
-      this.outbox = new DatabaseSync(join(deps.dataDir, 'shared-identification-outbox.sqlite'))
+      this.outbox = new DatabaseSync(join(deps.dataDir, 'name-size-identification-outbox.sqlite'))
       this.outbox.exec(`CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS pending (track_id TEXT PRIMARY KEY, payload TEXT NOT NULL)`)
       this.timer = setInterval(() => void this.sync(), FLUSH_MS)
@@ -160,7 +141,6 @@ export class SharedIdentification {
     }
   }
   private readonly web?: SharedIdentificationWeb
-  private readonly baidu?: BaiduService
 
   close(): void {
     if (this.closing) return
@@ -180,8 +160,7 @@ export class SharedIdentification {
       const match = this.web ? this.web.lookup(proof.hash)
         : await this.client!.request({ op: 'lookup', ...proof }) as Match
       if (match?.status !== 'hit') return null
-      if (proof.cloud ? !sameCloud(proof.cloud, await this.baidu!.getObjectVersion(track.path, proof.cloud.fsId, AbortSignal.timeout(5000)))
-        : !(await this.sameLocalSince(track, startedAt))) return null
+      if (track.sourceId === 'local' && !(await this.sameLocalSince(track, startedAt))) return null
       return parseSharedIdentification(match.identification)
     } catch { return null }
     finally {
@@ -196,7 +175,7 @@ export class SharedIdentification {
     return { localDurationSec: track.durationSec, candidates: [{
       ...match, id: match.recordingId, title: match.title ?? track.title, score: match.score ?? 100,
       durationSec: null, firstReleaseDate: null
-    }], notice: '已找到同一音频文件的共享识别结果。' }
+    }], notice: '已找到名称和大小匹配的共享识别结果。' }
   }
 
   /** Called only after a successful local save; sync failure must not undo it. */
@@ -228,11 +207,9 @@ export class SharedIdentification {
   private async record(track: TrackDetail, identification: TrackIdentification, manual: boolean,
     expected?: { track: TrackDetail; startedAt: number; proof: Proof | null }): Promise<void> {
     if (expected && !sameTrackVersion(expected.track, track)) return
-    const proof = expected?.proof ?? await this.prove(track, expected?.startedAt ?? track.identifiedAt ?? 0, true)
+    const proof = expected?.proof ?? await this.prove(track, expected?.startedAt ?? track.identifiedAt ?? 0)
     if (!proof || this.closing) return
-    if (proof.cloud) {
-      if (!sameCloud(proof.cloud, await this.baidu!.getObjectVersion(track.path, proof.cloud.fsId, AbortSignal.timeout(5000)))) return
-    } else if (!(await this.sameLocalSince(track, expected?.startedAt ?? track.identifiedAt ?? 0))) return
+    if (track.sourceId === 'local' && !(await this.sameLocalSince(track, expected?.startedAt ?? track.identifiedAt ?? 0))) return
     const current = this.library.getTrackDetail(track.id)
     if (!current || current.path !== track.path || current.remoteId !== track.remoteId ||
         current.modifiedAt !== track.modifiedAt || current.size !== track.size ||
@@ -248,26 +225,21 @@ export class SharedIdentification {
     }
   }
 
-  private async prove(track: TrackDetail, unchangedSince: number, verify = false): Promise<Proof | null> {
-    if (track.sourceId === 'local') return localProof(track, Boolean(this.web), unchangedSince)
-    if (!this.baidu || track.sourceId !== 'baidu' || !track.remoteId || this.cloudBusy ||
-        track.size < 1 || track.size > MAX_SHARED_AUDIO_BYTES || track.modifiedAt > unchangedSince) return null
-    this.cloudBusy = true
-    try {
-      const signal = AbortSignal.timeout(30_000)
-      const cloud = await this.baidu.getObjectVersion(track.path, track.remoteId, signal)
-      if (cloud.size !== track.size || cloud.mtime !== track.modifiedAt) return null
-      if (this.library.countBaiduFileCandidates(basename(track.path), track.size) !== 1) return null
-      const reply = await this.client!.request({ op: 'cloud', cloud, name: basename(track.path), verify }) as { eligible?: boolean; hash?: unknown }
-      if (!reply.eligible) return null
-      if (isDigest(reply.hash)) return { hash: reply.hash, cloud }
-      const response = await this.baidu.streamObject(track.path, cloud, signal)
-      if (!response.body) return null
-      const hash = await digestBytes(Readable.fromWeb(response.body as unknown as ReadableStream<Uint8Array>), cloud.size)
-      if (!hash || !sameCloud(cloud, await this.baidu.getObjectVersion(track.path, track.remoteId, signal))) return null
-      const linked = await this.client!.request({ op: 'cloud', cloud, hash }) as { accepted?: boolean }
-      return linked.accepted ? { hash, cloud } : null
-    } finally { this.cloudBusy = false }
+  private async prove(track: TrackDetail, unchangedSince: number): Promise<Proof | null> {
+    const name = basename(track.path)
+    if (track.sourceId === 'local') {
+      const proof = await localProof(track, Boolean(this.web), unchangedSince)
+      if (proof && this.web) {
+        const size = (await validateLocalTrackFile(track.path)).size
+        const candidates = await this.web.localCandidates(name, size)
+        if (proof.hash !== matchKey(name, size) || candidates.length !== 1 || candidates[0].id !== track.id) return null
+      }
+      return proof
+    }
+    if (!this.client || track.sourceId !== 'baidu' || track.size <= 0 || track.modifiedAt > unchangedSince ||
+        this.library.countBaiduFileCandidates(name, track.size) !== 1) return null
+    const reply = await this.client.request({ op: 'candidate', name, size: track.size }) as { eligible?: boolean }
+    return reply.eligible ? { hash: matchKey(name, track.size) } : null
   }
 
   /** Bounded desktop history and durable retry of verified publications. */
@@ -284,7 +256,7 @@ export class SharedIdentification {
       if (this.closing) return
       const pending = this.outbox.prepare('SELECT track_id,payload FROM pending ORDER BY rowid LIMIT 1').get() as
         { track_id: string; payload: string } | undefined
-      if (pending && !this.cloudBusy) {
+      if (pending) {
         const { track, input, manual, startedAt } = JSON.parse(pending.payload) as {
           track: TrackDetail; input: TrackIdentification; manual: boolean; startedAt?: number
         }
