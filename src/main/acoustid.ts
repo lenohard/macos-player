@@ -11,9 +11,18 @@ const MAX_IDS = 4
 const MBID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const MAX_RESPONSE = 256 * 1024
 
+function timeoutSetting(name: string, fallback: number): number {
+  const value = Number(process.env[name])
+  return Number.isFinite(value) && value >= 1_000 && value <= 300_000 ? value : fallback
+}
+// 首轮真实声纹失败样本 P95≈2.6s、max=2.7s；30s 避免正常慢响应被误报。
+const ACOUSTID_REQUEST_TIMEOUT_MS = timeoutSetting('CORNER_ACOUSTID_TIMEOUT_MS', 30_000)
+
 export class FingerprintError extends Error {
+  readonly kind: 'timeout' | 'network' | 'busy' | 'error'
   constructor(message: string, readonly status = 422) {
     super(message)
+    this.kind = status === 504 ? 'timeout' : status === 429 ? 'busy' : status >= 500 ? 'network' : 'error'
   }
 }
 
@@ -96,7 +105,7 @@ function lookup(key: string, fingerprint: string, duration: number): Promise<unk
   const body = new URLSearchParams({ client: key, fingerprint, duration: String(Math.round(duration)), meta: 'recordings' }).toString()
   return new Promise((resolve, reject) => {
     const req = request('https://api.acoustid.org/v2/lookup', {
-      method: 'POST', signal: AbortSignal.timeout(12_000),
+      method: 'POST', signal: AbortSignal.timeout(ACOUSTID_REQUEST_TIMEOUT_MS),
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': Buffer.byteLength(body) }
     }, response => {
       const chunks: Buffer[] = []
@@ -131,7 +140,8 @@ export async function matchFingerprint(
     if (code === 'ENOENT' || code === 'EACCES' || code === 'ENOEXEC') {
       throw new FingerprintError('无法运行 fpcalc，请检查 CORNER_FPCALC_PATH 和程序是否适用于当前系统。')
     }
-    throw new FingerprintError('无法从这首曲目提取音频指纹，请确认文件完整且格式受支持。')
+    const timedOut = (error as { killed?: unknown }).killed === true
+    throw new FingerprintError(timedOut ? '音频指纹提取超时，请稍后重试。' : '无法从这首曲目提取音频指纹，请确认文件完整且格式受支持。', timedOut ? 504 : 422)
   }
   const duration = raw?.duration
   const fingerprint = raw?.fingerprint
@@ -140,8 +150,10 @@ export async function matchFingerprint(
     throw new FingerprintError('音频没有可用的时长或指纹。')
   }
   let result: { status?: string; results?: unknown; error?: { code?: number } } | undefined
-  try { result = await lookup(tool.key, fingerprint, duration) as typeof result } catch {
-    throw new FingerprintError('暂时无法连接 AcoustID，请稍后重试。')
+  try { result = await lookup(tool.key, fingerprint, duration) as typeof result } catch (error) {
+    const name = (error as { name?: unknown }).name
+    const timedOut = name === 'TimeoutError' || name === 'AbortError'
+    throw new FingerprintError(timedOut ? 'AcoustID 查询超时，请稍后重试。' : '暂时无法连接 AcoustID，请稍后重试。', timedOut ? 504 : 503)
   }
   if (result?.status !== 'ok' || !Array.isArray(result.results)) {
     throw new FingerprintError(result?.error?.code === 4

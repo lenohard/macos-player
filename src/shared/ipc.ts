@@ -162,8 +162,10 @@ export interface TrackIdentificationResult {
   /** 本地文件时长（秒）；探测失败时为 null。 */
   localDurationSec: number | null
   candidates: MusicBrainzCandidate[]
-  /** 实际产出候选的方式；旧服务端可能不返回。 */
+  /** 实际采用的主通道；双通道一致时以 fingerprint 为主。 */
   matchedBy?: 'text' | 'fingerprint'
+  /** 本次实际采用的来源；双通道一致时为两项，单边命中/冲突时仅含采用项。 */
+  sources?: Array<'text' | 'fingerprint'>
   /** 部分指纹匹配无法解析，不能视为唯一候选。 */
   incomplete?: boolean
   /** 自动降级等需要用户知晓的说明。 */
@@ -551,7 +553,7 @@ export interface IPCApi {
   desktopAutoIdentificationGet(): Promise<{ enabled: boolean }>
   desktopAutoIdentificationSet(enabled: boolean): Promise<{ enabled: boolean }>
   desktopAutoIdentifyPlaying(trackId: string): Promise<AutoIdentificationMutation>
-  /** 单曲候选识别（只读，不写库）；auto 默认使用音频指纹。 */
+  /** 手动单曲候选识别（只读，不写库）；auto 默认使用音频指纹。 */
   musicBrainzLookup(trackId: string, method?: TrackIdentificationMethod): Promise<TrackIdentificationResult>
   /** 保存识别结果：标题/艺术家/专辑/封面/MB id 写入曲目。 */
   trackApplyIdentification(trackId: string, identification: TrackIdentification): Promise<TrackDetail>

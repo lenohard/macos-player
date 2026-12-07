@@ -121,7 +121,7 @@ async function withCloudFile<T>(
         createWriteStream(path, { mode: 0o600, flags: 'wx' }), { signal })
     } catch (error) {
       if (error instanceof FingerprintError) throw error
-      throw new FingerprintError(signal.aborted ? '网盘音频读取超时，请稍后重试。' : '无法读取网盘音频，请检查网盘连接和登录状态。')
+      throw new FingerprintError(signal.aborted ? '网盘音频读取超时，请稍后重试。' : '无法读取网盘音频，请检查网盘连接和登录状态。', signal.aborted ? 504 : 503)
     }
     return await use(path)
   } finally {
@@ -147,8 +147,12 @@ function identifyFingerprint(track: TrackDetail, path: string | null, format: st
       return { localDurationSec: duration, candidates, matchedBy: 'fingerprint',
         ...(incomplete ? { incomplete: true, notice: '部分 MusicBrainz 录音资料未能读取，可稍后重试。' }
           : !candidates.length ? { notice: 'AcoustID 没有找到可关联的 MusicBrainz 录音。' } : {}) }
-    } catch {
-      throw new FingerprintError('已有音频指纹匹配，但暂时无法读取 MusicBrainz 录音资料，请重试。')
+    } catch (error) {
+      const timedOut = error instanceof Error && /超时/.test(error.message)
+      const busy = (error as { mbStatus?: unknown }).mbStatus === 503
+      throw new FingerprintError(timedOut ? '已有音频指纹匹配，但 MusicBrainz 录音资料读取超时，请重试。'
+        : busy ? '已有音频指纹匹配，但 MusicBrainz 服务繁忙，请稍后重试。'
+          : '已有音频指纹匹配，但暂时无法读取 MusicBrainz 录音资料，请重试。', timedOut ? 504 : busy ? 429 : 503)
     }
   })().finally(() => {
     nextFingerprintAt = Date.now() + 500

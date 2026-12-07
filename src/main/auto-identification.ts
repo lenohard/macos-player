@@ -1,8 +1,8 @@
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import type { LibraryService, TrackRow } from './library'
-import { decideAutoApply, scoreCandidates } from './identification-scoring'
-import type { CandidateScore, ScoreDecision } from './identification-scoring'
+import { compareCandidates, decideAutoApply, scoreCandidates } from './identification-scoring'
+import type { CandidateScore, CandidateSimilarityOptions, ScoreDecision } from './identification-scoring'
 import { trustedCoverUrl } from '../shared/cover-url'
 import type {
   AutoIdentificationMutation,
@@ -17,10 +17,10 @@ import type {
 } from '../shared/ipc'
 
 /**
- * 播放时自动指纹识别（Corner Web 与桌面各自独立的配置和记录）。
+ * 播放时双通道自动识别（Corner Web 与桌面各自独立的配置和记录）。
  *
  * 设计约束：
- * - 复用 identifyTrack(track,'fingerprint') 的全部限流/并发保护；本模块额外保证
+ * - 同时复用 identifyTrack 的 fingerprint 与 text 通道及限流；声纹优先，单边命中可作备选。
  *   同一时刻只发起一次自动请求（避免与前端/手工识别抢占），忙时返回 429 供前端退避。
  * - 自动写入由综合置信度决定（identification-scoring.ts，门槛见 decideAutoApply）：
  *   计分证据 = 检索/指纹分数 + 文件名 + 既有标签 + 时长（同源只计一次）；要求
@@ -28,17 +28,15 @@ import type {
  *   同身份录音未贴身难分、版本标记（live/remaster 等）一致。候选一致与 AcoustID
  *   命中溯源只入审计（含免责说明），不计分：同一次命中可映射多个录音，hit ≠ 独立提交。
  *   低置信度/incomplete 一律不写入，回落待确认；incomplete 0 候选不落地、可重试；
- * - 零候选走 no-result 永久无匹配，不进待确认。
- * - 暂时性错误及 incomplete 零候选不写持久记录、不计为无匹配，允许随后重试。
- * - 无匹配（AcoustID 正常返回但 0 候选、结果完整）永久记录 no-result，之后不再自动重查
- *   （含历史冷却已过期的旧行）；旧版本回滚兼容见 NO_MATCH_SENTINEL_AT。
+ * - 仅两路均正常完成且零候选才记 no-result；重新播放可重查，不永久屏蔽旧记录。
+ * - 超时/网络错误及 incomplete 零候选不写持久记录、不计为无匹配，允许随后重试。
  * - 开关关闭：保留队列与持久记录，不写尚未完成的自动结果（以启用代数判定，
  *   过渡期 OFF→ON 后也不落地旧请求的结果）；正在进行的请求不落地。
  * - resolve 只接受 pending 中实际存的候选 recordingId（null = 忽略），且绝不覆盖
  *   更新的手工识别；曲目已识别/已删除时幂等清理。
- * - 独立轻量 SQLite 文件（<dataDir>/auto-identification.sqlite，同 node:sqlite 引擎）：
- *   不迁移主 library.sqlite，旧版本回滚后仍能正常打开主库。评分审计输出结构化
- *   console 日志（不含本机路径/文件名原文）。
+ * - 独立轻量 SQLite 文件（<dataDir>/auto-identification.sqlite，同 node:sqlite 引擎），
+ *   不迁移主 library.sqlite。通道耗时、合并分歧与评分审计同时输出结构化 console 日志
+ *   并保留最近 1000 条到 auto_identification_events（不含本机路径/文件名原文）。
  */
 
 const PERSIST_TABLE = `
@@ -56,16 +54,20 @@ CREATE TABLE IF NOT EXISTS auto_identification_settings (
   value TEXT NOT NULL
 )
 `
-/**
- * 无匹配行 next_attempt_at 写入的远期哨兵：新版本对 no-result 一律跳过（不看此列），
- * 仅为旧版本回滚后仍按「冷却未到期」跳过，避免回滚期间重查。
- */
-const NO_MATCH_SENTINEL_AT = 4102444800000 // 2100-01-01T00:00:00Z
+const AUDIT_TABLE = `
+CREATE TABLE IF NOT EXISTS auto_identification_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  track_id TEXT NOT NULL,
+  event TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+)
+`
 const TRACK_ID_PATTERN = /^[0-9a-f-]{36}$/i
 
 export interface AutoIdentificationDeps {
-  /** 单曲指纹识别；实现须复用 identifyTrack(track,'fingerprint',...)。 */
-  identify: (track: TrackDetail) => Promise<TrackIdentificationResult>
+  /** 单曲识别；自动模式对同一曲目同时请求 fingerprint 与 text。 */
+  identify: (track: TrackDetail, method: 'fingerprint' | 'text') => Promise<TrackIdentificationResult>
   /** 数据目录（web-service 传 getDataDir()；测试传临时目录）。 */
   dataDir: string
   /** 测试注入：时间源。 */
@@ -92,16 +94,150 @@ export class AutoIdentificationError extends Error {
   }
 }
 
+type AutoChannel = 'fingerprint' | 'text'
+type Audit = (trackId: string, event: 'channel' | 'merge' | 'score', payload: Record<string, unknown>) => void
+type FailureKind = 'timeout' | 'network' | 'busy' | 'error'
+const CHANNEL_LABEL: Record<AutoChannel, string> = { fingerprint: '声纹', text: 'MusicBrainz 文字检索' }
+const FAILURE_LABEL: Record<FailureKind, string> = { timeout: '超时', network: '网络错误', busy: '服务繁忙', error: '查询失败' }
+
+function numericSetting(name: string, fallback: number, min: number, max: number): number {
+  const value = Number(process.env[name])
+  return process.env[name] && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback
+}
+
+// 可用环境变量调优；纯函数 compareCandidates 也接受同名字段便于回归测试。
+const SIMILARITY_OPTIONS: CandidateSimilarityOptions = {
+  minTitleScore: numericSetting('CORNER_IDENTIFICATION_TITLE_MIN', 85, 0, 100),
+  minArtistScore: numericSetting('CORNER_IDENTIFICATION_ARTIST_MIN', 80, 0, 100),
+  minCombinedScore: numericSetting('CORNER_IDENTIFICATION_COMBINED_MIN', 90, 0, 100),
+  maxDurationDifferenceSec: numericSetting('CORNER_IDENTIFICATION_DURATION_TOLERANCE_SEC', 10, 0, 120)
+}
+
+function failureDetails(error: unknown): { kind: FailureKind; message: string; status?: number } {
+  const value = (error && typeof error === 'object' ? error : {}) as { kind?: unknown; status?: unknown; mbStatus?: unknown; message?: unknown; name?: unknown }
+  const status = typeof value.status === 'number' ? value.status : typeof value.mbStatus === 'number' ? value.mbStatus : undefined
+  const message = typeof value.message === 'string' ? value.message : String(error)
+  const explicit = ['timeout', 'network', 'busy', 'error'].includes(String(value.kind)) ? value.kind as FailureKind : null
+  const kind = explicit ?? (status === 504 || value.name === 'TimeoutError' || value.name === 'AbortError' || /超时|timed?\s*out/i.test(message) ? 'timeout'
+    : status === 429 || value.mbStatus === 503 ? 'busy' : status !== undefined && status < 500 ? 'error' : 'network')
+  return { kind, message, status }
+}
+
+async function queryChannel(
+  deps: AutoIdentificationDeps, track: TrackDetail, channel: AutoChannel, audit: Audit
+): Promise<TrackIdentificationResult> {
+  const started = performance.now()
+  try {
+    const result = await deps.identify(track, channel)
+    audit(track.id, 'channel', {
+      channel, durationMs: Math.round(performance.now() - started),
+      outcome: result.incomplete ? 'incomplete' : result.candidates.length ? 'matched' : 'no-match',
+      candidateCount: result.candidates.length
+    })
+    return result
+  } catch (error) {
+    const failure = failureDetails(error)
+    audit(track.id, 'channel', {
+      channel, durationMs: Math.round(performance.now() - started),
+      outcome: failure.kind, message: failure.message
+    })
+    throw error
+  }
+}
+
+function joinNotices(...notices: Array<string | undefined>): string | undefined {
+  const text = notices.filter((item): item is string => Boolean(item)).join(' ')
+  return text || undefined
+}
+
+function mergeAutomaticResults(
+  trackId: string,
+  fingerprintOutcome: PromiseSettledResult<TrackIdentificationResult>,
+  textOutcome: PromiseSettledResult<TrackIdentificationResult>, audit: Audit
+): TrackIdentificationResult {
+  if (fingerprintOutcome.status === 'fulfilled' && textOutcome.status === 'fulfilled') {
+    const fingerprint = fingerprintOutcome.value
+    const text = textOutcome.value
+    const incomplete = Boolean(fingerprint.incomplete || text.incomplete) || undefined
+    if (fingerprint.candidates.length && text.candidates.length) {
+      let agreement: { fingerprint: MusicBrainzCandidate; text: MusicBrainzCandidate; similarity: ReturnType<typeof compareCandidates> } | null = null
+      for (const fp of fingerprint.candidates) {
+        for (const mb of text.candidates) {
+          const similarity = compareCandidates(fp, mb, SIMILARITY_OPTIONS)
+          if (!similarity.match) continue
+          if (!agreement || (similarity.exactId && !agreement.similarity.exactId) ||
+              (similarity.exactId === agreement.similarity.exactId && similarity.combinedScore > agreement.similarity.combinedScore)) {
+            agreement = { fingerprint: fp, text: mb, similarity }
+          }
+        }
+      }
+      if (agreement) {
+        audit(trackId, 'merge', { outcome: 'agree', similarity: agreement.similarity,
+          fingerprint: agreement.fingerprint.id, text: agreement.text.id })
+        return {
+          ...fingerprint,
+          candidates: [agreement.fingerprint, ...fingerprint.candidates.filter(item => item.id !== agreement!.fingerprint.id)],
+          matchedBy: 'fingerprint', sources: ['fingerprint', 'text'], incomplete,
+          notice: joinNotices(fingerprint.notice, '声纹与 MusicBrainz 文字检索结果一致。')
+        }
+      }
+      const similarity = compareCandidates(fingerprint.candidates[0], text.candidates[0], SIMILARITY_OPTIONS)
+      audit(trackId, 'merge', { outcome: 'conflict', similarity,
+        fingerprint: fingerprint.candidates[0], text: text.candidates[0] })
+      return {
+        ...fingerprint, sources: ['fingerprint'], incomplete,
+        notice: joinNotices(fingerprint.notice,
+          `两路结果不一致，已按声纹优先。声纹：${fingerprint.candidates[0].title} / ${fingerprint.candidates[0].artist ?? '未知艺术家'}；` +
+          `文字：${text.candidates[0].title} / ${text.candidates[0].artist ?? '未知艺术家'}。`)
+      }
+    }
+    const channel: AutoChannel = fingerprint.candidates.length ? 'fingerprint' : 'text'
+    const selected = fingerprint.candidates.length ? fingerprint : text
+    if (selected.candidates.length) {
+      return { ...selected, matchedBy: selected.matchedBy ?? channel, sources: [channel], incomplete,
+        notice: joinNotices(selected.notice, `仅${CHANNEL_LABEL[channel]}找到候选，另一路无匹配。`) }
+    }
+    return {
+      localDurationSec: fingerprint.localDurationSec ?? text.localDurationSec,
+      candidates: [], sources: ['fingerprint', 'text'], incomplete,
+      notice: joinNotices(fingerprint.notice, text.notice,
+        incomplete ? '两路结果不完整，本次不记为无匹配，可重试。' : '声纹与 MusicBrainz 文字检索均未找到候选。')
+    }
+  }
+
+  const outcomes = [
+    { channel: 'fingerprint' as const, outcome: fingerprintOutcome },
+    { channel: 'text' as const, outcome: textOutcome }
+  ]
+  const successful = outcomes.find((item): item is { channel: AutoChannel; outcome: PromiseFulfilledResult<TrackIdentificationResult> } =>
+    item.outcome.status === 'fulfilled')
+  const failures = outcomes.filter((item): item is { channel: AutoChannel; outcome: PromiseRejectedResult } =>
+    item.outcome.status === 'rejected').map(item => ({ channel: item.channel, ...failureDetails(item.outcome.reason) }))
+  if (successful?.outcome.value.candidates.length) {
+    const result = successful.outcome.value
+    return { ...result, matchedBy: result.matchedBy ?? successful.channel, sources: [successful.channel],
+      notice: joinNotices(result.notice,
+        `${failures.map(item => `${CHANNEL_LABEL[item.channel]}${FAILURE_LABEL[item.kind]}`).join('；')}；已采用${CHANNEL_LABEL[successful.channel]}候选。`) }
+  }
+  const summary = failures.map(item => `${CHANNEL_LABEL[item.channel]}${FAILURE_LABEL[item.kind]}：${item.message}`).join('；')
+  const status = failures.some(item => item.kind === 'timeout') ? 504
+    : failures.length === 2 && failures.every(item => item.kind === 'busy') ? 429
+      : failures.some(item => item.kind === 'network') ? 503 : failures[0]?.status ?? 502
+  throw new AutoIdentificationError(`${summary}${successful ? `；${CHANNEL_LABEL[successful.channel]}无候选，暂不能判定为无匹配` : ''}。请稍后重试。`, status)
+}
+
 function parsePersistedResult(json: string | null): TrackIdentificationResult | null {
   if (!json) return null
   try {
     const raw = JSON.parse(json) as TrackIdentificationResult
     if (!raw || typeof raw !== 'object' || !Array.isArray(raw.candidates)) return null
+    const sources = raw.sources?.filter((item): item is 'text' | 'fingerprint' => item === 'text' || item === 'fingerprint')
     return {
       localDurationSec: typeof raw.localDurationSec === 'number' ? raw.localDurationSec : null,
       candidates: raw.candidates.filter((item): item is MusicBrainzCandidate =>
         Boolean(item) && typeof item === 'object' && typeof (item as MusicBrainzCandidate).id === 'string'),
       matchedBy: raw.matchedBy === 'text' || raw.matchedBy === 'fingerprint' ? raw.matchedBy : undefined,
+      ...(sources?.length ? { sources } : {}),
       incomplete: raw.incomplete === true ? true : undefined,
       notice: typeof raw.notice === 'string' ? raw.notice : undefined
     }
@@ -134,6 +270,22 @@ export class AutoIdentificationService {
 
   private readonly library: LibraryService
   private readonly deps: AutoIdentificationDeps
+  private closed = false
+
+  /** 控制台 + 有界 SQLite 审计；桌面从 Finder 启动、stdout 丢弃时仍可复查。 */
+  private readonly audit: Audit = (trackId, event, payload) => {
+    console.log(`[Auto identification] ${JSON.stringify({ event, trackId, ...payload })}`)
+    if (this.closed) return
+    try {
+      this.db.prepare(`INSERT INTO auto_identification_events
+        (track_id, event, payload_json, created_at) VALUES (?, ?, ?, ?)`)
+        .run(trackId, event, JSON.stringify(payload), this.now())
+      this.db.exec(`DELETE FROM auto_identification_events
+        WHERE id <= (SELECT COALESCE(MAX(id), 0) - 1000 FROM auto_identification_events)`)
+    } catch (error) {
+      console.error('[Auto identification] audit write failed:', error)
+    }
+  }
 
   constructor(library: LibraryService, deps: AutoIdentificationDeps) {
     this.library = library
@@ -143,6 +295,7 @@ export class AutoIdentificationService {
     this.db.exec('PRAGMA journal_mode = WAL')
     this.db.exec(PERSIST_TABLE)
     this.db.exec(SETTINGS_TABLE)
+    this.db.exec(AUDIT_TABLE)
     const setting = this.db.prepare(
       'SELECT value FROM auto_identification_settings WHERE key = ?'
     ).get('enabled') as { value: string } | undefined
@@ -150,6 +303,8 @@ export class AutoIdentificationService {
   }
 
   close(): void {
+    if (this.closed) return
+    this.closed = true
     this.db.close()
   }
 
@@ -204,15 +359,22 @@ export class AutoIdentificationService {
       throw new AutoIdentificationError('曲目不存在或不是受支持的曲目。', 404)
     }
     const persisted = this.rowOf(trackId)
-    // no-result 永久跳过：不看 next_attempt_at（旧冷却行/已到期行同样不再自动重查）。
+    // active/ignored 保持用户已确认的状态；no-result 允许重新播放时复查。
     if (track.identified || track.mbRecordingId || persisted?.state === 'active' || persisted?.state === 'ignored' ||
-        persisted?.state === 'no-result' || !this.enabled) {
+        !this.enabled) {
       return { state: this.state() }
     }
 
+    // 上次无匹配不能掩盖这次超时/网络错误：重试开始即撤下旧标记。
+    if (persisted?.state === 'no-result') this.remove(trackId)
     const generation = this.generation
     const run = (async (): Promise<void> => {
-      const result = await this.deps.identify(track)
+      // 两路同时发起；它们内部仍遵守 AcoustID 与 MusicBrainz 各自的限流。
+      const [fingerprint, text] = await Promise.allSettled([
+        queryChannel(this.deps, track, 'fingerprint', this.audit),
+        queryChannel(this.deps, track, 'text', this.audit)
+      ])
+      const result = mergeAutomaticResults(trackId, fingerprint, text, this.audit)
       // 落地前重查：开关在请求期间切换（含 OFF→ON）则不落地；曲目被手工识别/
       // 删除则清理旧记录。暂时性错误由 catch 交给调用方，不写任何持久状态。
       if (generation !== this.generation) return
@@ -286,12 +448,10 @@ export class AutoIdentificationService {
     return updated ? { state: this.state(), track: toTrack(updated) } : { state: this.state() }
   }
 
-  // ---- 评分审计（结构化日志，不落库、不含路径/文件名） ----
+  // ---- 评分审计（结构化日志 + 有界审计表，不含路径/文件名） ----
 
   private logAudit(trackId: string, decision: ScoreDecision, scores: CandidateScore[]): void {
-    console.log(`[Auto identification] ${JSON.stringify({
-      trackId, decision: decision.action, reason: decision.reason, scores
-    })}`)
+    this.audit(trackId, 'score', { decision: decision.action, reason: decision.reason, scores })
   }
 
   // ---- 内部 ----
@@ -336,7 +496,7 @@ export class AutoIdentificationService {
   /**
    * 识别结果落地：按综合置信度决策（identification-scoring.ts）并记审计：
    * 高置信完整候选 → 自动写入；低置信/incomplete/多候选未显著领先/版本不一致 →
-   * 待确认；incomplete 0 候选 → 不落地可重试；零候选 → no-result 永久无匹配。
+   * 待确认；incomplete 0 候选 → 不落地可重试；双通道零候选 → no-result，可在重播时复查。
    */
   private absorbResult(track: TrackDetail, result: TrackIdentificationResult): void {
     const trackId = track.id
@@ -347,7 +507,7 @@ export class AutoIdentificationService {
     if (decision.action === 'no-result') {
       // 已有待确认结果时，空结果覆盖会丢数据；保持原记录。
       if (this.rowOf(trackId)?.state !== 'active') {
-        this.upsert(trackId, 'no-result', null, NO_MATCH_SENTINEL_AT)
+        this.upsert(trackId, 'no-result', null, null)
       }
       return
     }

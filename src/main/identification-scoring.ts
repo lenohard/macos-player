@@ -219,6 +219,77 @@ function durationScore(localSec: number | null, candidateSec: number | null): nu
   return 0
 }
 
+/** 两路候选是否为同一曲目：仅用于跨来源合并，不改变本地置信度计分。 */
+export interface CandidateSimilarityOptions {
+  minTitleScore?: number
+  minArtistScore?: number
+  minCombinedScore?: number
+  maxDurationDifferenceSec?: number
+}
+
+export interface CandidateSimilarity {
+  match: boolean
+  exactId: boolean
+  titleScore: number
+  artistScore: number | null
+  combinedScore: number
+  durationDifferenceSec: number | null
+  versionConflict: boolean
+}
+
+/** 编辑相似度补充分词 F1：中文通常没有空格，轻微拼写差异也不应直接判成零分。 */
+function editSimilarity(a: string, b: string): number {
+  const left = normalizeName(a).replace(/\s/g, '').slice(0, 256)
+  const right = normalizeName(b).replace(/\s/g, '').slice(0, 256)
+  if (left === right) return 100
+  if (!left || !right) return 0
+  let previous = Array.from({ length: right.length + 1 }, (_, index) => index)
+  for (let i = 1; i <= left.length; i++) {
+    const current = [i]
+    for (let j = 1; j <= right.length; j++) {
+      current[j] = Math.min(
+        current[j - 1] + 1,
+        previous[j] + 1,
+        previous[j - 1] + (left[i - 1] === right[j - 1] ? 0 : 1)
+      )
+    }
+    previous = current
+  }
+  return Math.round((100 * (1 - previous[right.length] / Math.max(left.length, right.length))) * 100) / 100
+}
+
+function candidateNameSimilarity(a: string | null, b: string | null): number | null {
+  const tokenScore = nameMatchScore(a, b)
+  if (tokenScore === null) return null
+  return Math.max(tokenScore, editSimilarity(a!, b!))
+}
+
+/**
+ * 可解释的跨来源相似判定：NFKC/大小写/标点规整后，题名与艺术家取
+ * 「分词 F1、归一化编辑相似度」的较高者，按 70%/30% 合并；另有
+ * 题名 85、艺术家 80、综合 90、时长差 10 秒的默认下限。
+ * 相同 MusicBrainz recording id 直接视为同一录音；否则版本标记必须一致。
+ * 缺艺术家时不会仅凭题名猜测，缺时长时不否决但仍有名称三重门槛。
+ */
+export function compareCandidates(
+  a: MusicBrainzCandidate, b: MusicBrainzCandidate, options: CandidateSimilarityOptions = {}
+): CandidateSimilarity {
+  const titleScore = candidateNameSimilarity(a.title, b.title) ?? 0
+  const sameArtistId = Boolean(a.artistId && b.artistId && a.artistId.toLowerCase() === b.artistId.toLowerCase())
+  const artistScore = sameArtistId ? 100 : candidateNameSimilarity(a.artist, b.artist)
+  const combinedScore = artistScore === null ? 0 : Math.round((titleScore * 0.7 + artistScore * 0.3) * 100) / 100
+  const durationDifferenceSec = a.durationSec !== null && b.durationSec !== null
+    ? Math.abs(a.durationSec - b.durationSec) : null
+  const versionConflict = !sameMarkers(versionMarkers(a.title), versionMarkers(b.title))
+  const exactId = a.id.toLowerCase() === b.id.toLowerCase()
+  const match = exactId || (!versionConflict && artistScore !== null &&
+    titleScore >= (options.minTitleScore ?? 85) &&
+    artistScore >= (options.minArtistScore ?? 80) &&
+    combinedScore >= (options.minCombinedScore ?? 90) &&
+    (durationDifferenceSec === null || durationDifferenceSec <= (options.maxDurationDifferenceSec ?? 10)))
+  return { match, exactId, titleScore, artistScore, combinedScore, durationDifferenceSec, versionConflict }
+}
+
 // ---------- 综合评分 ----------
 
 function identityOf(candidate: { title: string; artist: string | null }): string {

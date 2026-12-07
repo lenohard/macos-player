@@ -32,7 +32,7 @@ if (!app.requestSingleInstanceLock()) {
     const ai = new AiService()
     const trackDurations = new TrackDurationService(library)
     const autoIdentification = new AutoIdentificationService(library, {
-      identify: track => identifyTrack(track, 'fingerprint'),
+      identify: (track, method) => identifyTrack(track, method),
       dataDir: getDataDir()
     })
 

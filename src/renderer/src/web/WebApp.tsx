@@ -956,7 +956,7 @@ export default function WebApp() {
           <button type="button" className="primary-button" onClick={() => setAutoIdentificationDialog(null)}>完成</button>
         }>
           <div className="web-auto-review" data-testid="auto-identification-no-match-dialog">
-            <p className="web-auto-review-intro">这些曲目已查过音频指纹，但没有找到匹配。以后播放时不会再自动查询，仍可以在曲目详情中手动识别。</p>
+            <p className="web-auto-review-intro">这些曲目的声纹与文字检索都没有找到匹配。之后重新播放会再次查询，也可以在曲目详情中手动识别。</p>
             {autoIdentification.error && <ActionNotice title="未能更新识别记录" message={autoIdentification.error}
               action={{ label: '重试', run: () => void autoIdentification.refresh() }} />}
             {!noMatchTracks?.length ? <p role="status">当前没有未匹配的曲目。</p> : (

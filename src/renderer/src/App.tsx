@@ -1141,13 +1141,15 @@ export default function App() {
   // 只有 audio 的实际 playing 事件会更新 playingTrack；服务端负责开关、去重及防覆盖。
   useEffect(() => {
     if (!autoIdentifyEnabled || !playingTrack || playingTrack.identified || currentTrackDetail?.identified) return
+    setAutoIdentifyError(null)
     let active = true
     void window.api.desktopAutoIdentifyPlaying(playingTrack.id).then(mutation => {
       if (!active) return
       if (mutation.track) mergeLibraryTrack(mutation.track)
       setAutoIdentifyUncertainId(mutation.state.pending.some(item => item.trackId === playingTrack.id) ? playingTrack.id : null)
-    }).catch(() => {
-      // 后台识别失败不影响播放；重播其他曲目后再回来可重试。
+    }).catch(error => {
+      // 后台识别失败不影响播放，但保留超时/网络原因；重播其他曲目后再回来可重试。
+      if (active) setAutoIdentifyError(error instanceof Error ? error.message : '本次后台识别未完成，请稍后重试。')
     })
     return () => { active = false }
   }, [autoIdentifyEnabled, playingTrack, currentTrackDetail?.identified, mergeLibraryTrack])

@@ -8,15 +8,20 @@ import type { CandidateWithProvenance } from './identification-scoring'
 // MB 要求匿名请求带「应用名/版本 (联系方式)」UA；改版本时同步更新。
 const USER_AGENT = 'corner/0.0.27 (macos-player; https://github.com/lenohard/macos-player)'
 const SEARCH_URL = 'https://musicbrainz.org/ws/2/recording/'
-const REQUEST_TIMEOUT_MS = 15_000
+function timeoutSetting(name: string, fallback: number): number {
+  const value = Number(process.env[name])
+  return Number.isFinite(value) && value >= 1_000 && value <= 300_000 ? value : fallback
+}
+// 真实样本文字检索 P95≈8.0s、max=10.1s；默认 30s 留约 3 倍余量。
+const REQUEST_TIMEOUT_MS = timeoutSetting('CORNER_MB_IDLE_TIMEOUT_MS', 30_000)
 // socket idle 超时之外的总绝对 deadline，防异常服务器长时间流式拖着
-const REQUEST_DEADLINE_MS = 20_000
+const REQUEST_DEADLINE_MS = timeoutSetting('CORNER_MB_DEADLINE_TIMEOUT_MS', 45_000)
 // 响应体上限（搜索结果 JSON 正常远小于此）
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 // 匿名接口限速 ≤1 req/s，全局串行排队并保证间隔
 const MIN_REQUEST_INTERVAL_MS = 1_100
-// 排队等待上限：并发查找多时不让单个请求无限排队（HTTP 本身另有超时）
-const QUEUE_WAIT_TIMEOUT_MS = 20_000
+// 双通道共享限速队列，最多 7 个 MB 请求；排队超时是错误，不是无匹配。
+const QUEUE_WAIT_TIMEOUT_MS = timeoutSetting('CORNER_MB_QUEUE_TIMEOUT_MS', 90_000)
 // MB 服务端瞬时繁忙会返回 503（curl 也会轮流命中），按官方建议稍候重试；次数封顶
 const BUSY_RETRIES = 2
 const BUSY_RETRY_DELAY_MS = 1_500

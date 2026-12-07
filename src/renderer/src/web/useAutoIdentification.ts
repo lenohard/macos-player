@@ -169,8 +169,8 @@ export default function useAutoIdentification(
       return
     }
     if (!stateRef.current.enabled || track.identified) return
-    if (stateRef.current.pending.some(item => item.trackId === track.id) ||
-        stateRef.current.noMatch?.some(item => item.trackId === track.id)) {
+    // pending 需要保留原候选；no-match 允许在之后重新播放时复查双通道。
+    if (stateRef.current.pending.some(item => item.trackId === track.id)) {
       attemptedTrackIdRef.current = track.id
       return
     }
@@ -199,7 +199,7 @@ export default function useAutoIdentification(
         rateLimitedUntilRef.current = { trackId: track.id, time: Date.now() + RATE_LIMIT_RETRY_MS }
         setPlaybackMessage('识别服务暂时繁忙，请稍后暂停再播放以重试。')
       } else {
-        setPlaybackMessage('本次后台识别未完成，切换到其他曲目后可再播放本曲重试。')
+        setPlaybackMessage(requestMessage(problem, '本次后台识别未完成，切换到其他曲目后可再播放本曲重试。'))
       }
     }).finally(() => {
       mutationsInFlightRef.current -= 1

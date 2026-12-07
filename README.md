@@ -62,7 +62,7 @@ npm run dist:web  # 打包独立后台应用到 dist/web（macOS，不上传）
 
 ## 曲目识别
 
-Corner Web 的「设置」页可以开启「自动音频识别」（默认关闭），也可以选择歌曲介绍和歌词检索使用的默认模型。未识别曲目实际开始播放后，后台才会用 AcoustID 音频指纹和 MusicBrainz 查找录音。系统综合指纹、文件名、已有标签与时长等线索，可信时自动更新曲库；无法确定时保留原信息，在「音乐库 → 未能确定」查看候选，无需选择。查询成功但没有候选的曲目会标为「未匹配」，以后播放时跳过自动查询，仍可手动识别。临时错误不会标成未匹配。开关与识别记录保存在 Web 服务端；关闭开关不会清空列表，识别也不会改写原音频文件。
+Corner Web 的「设置」页可以开启「自动音频识别」（默认关闭），也可以选择歌曲介绍和歌词检索使用的默认模型。未识别曲目实际开始播放后，后台才会同时用 AcoustID 音频指纹和 MusicBrainz 文字检索查找录音。只有一边有候选时采用该来源；两边一致时采用一致结果；不一致时声纹优先，并在日志中保留分歧。系统综合候选分数、文件名、已有标签与时长等线索，可信时自动更新曲库；无法确定时保留原信息，在「音乐库 → 未能确定」查看候选与来源，无需选择。两路均查询成功但没有候选的曲目会标为「未匹配」，之后重新播放会再查询，仍可手动识别。超时与网络错误会显示原因并允许重试；部分结果也不会标成未匹配。开关与识别记录保存在 Web 服务端；关闭开关不会清空列表，识别也不会改写原音频文件。
 
 桌面版在「设置 → 歌曲识别」中另有独立的「播放时自动识别」开关（默认关闭），自动识别开关和查询记录不与 Corner Web 混用。底部播放器显示曲库已保存的歌名、歌手与封面，并提供手动识别按钮；自动识别综合候选信息，可信时直接保存，无法确定时保留原信息并提示。只有实际开始播放才触发自动查询，切歌或关闭开关不会把旧曲目的结果写到另一首曲目。
 
@@ -71,6 +71,8 @@ Corner Web 的「设置」页可以开启「自动音频识别」（默认关闭
 - 运行识别的主机需有 `ffprobe`（用于读标签）及 [Chromaprint 的 `fpcalc`](https://github.com/acoustid/chromaprint/releases)（用于算指纹；macOS 可 `brew install ffmpeg chromaprint`）。如启动环境找不到 `fpcalc`，为对应进程设置 `CORNER_FPCALC_PATH` 为可执行文件的绝对路径。
 - 向 [AcoustID 注册应用](https://acoustid.org/new-application)获取 Application API Key，在「歌曲识别」中填写并保存，即时生效；同一用户的桌面和 Corner Web 共用配置。macOS 配置保存在 `~/Library/Application Support/corner/acoustid-client-key`（文件归当前用户所有，权限 `600`）；文件优先于 `CORNER_ACOUSTID_CLIENT_KEY` 环境变量。不要把 key 放进仓库或 CLI 参数里。AcoustID 只收到音频指纹、时长与应用 key，不收到原音频或文件路径；Corner 再向 MusicBrainz 查询匹配录音的元数据。
 - 没有配置指纹依赖时仍可手动做文字搜索。网页和桌面各自维护曲库，不会访问对方曲库。
+- 自动识别默认超时：AcoustID 30 秒，MusicBrainz 空闲 30 秒 / 单请求总计 45 秒 / 限速队列 90 秒。可分别用 `CORNER_ACOUSTID_TIMEOUT_MS`、`CORNER_MB_IDLE_TIMEOUT_MS`、`CORNER_MB_DEADLINE_TIMEOUT_MS`、`CORNER_MB_QUEUE_TIMEOUT_MS` 调整（毫秒，允许 1000–300000）。本地 `fpcalc` 提取仍限 45 秒，网盘读取仍限 120 秒。
+- 双通道一致性使用 NFKC/大小写/标点规范化后的分词 F1 与编辑相似度；题名和艺术家按 70%/30% 合并，默认下限分别为 85、80、综合 90，时长差最多 10 秒，版本标记必须一致。可用 `CORNER_IDENTIFICATION_TITLE_MIN`、`CORNER_IDENTIFICATION_ARTIST_MIN`、`CORNER_IDENTIFICATION_COMBINED_MIN`、`CORNER_IDENTIFICATION_DURATION_TOLERANCE_SEC` 调整。相同 MusicBrainz recording ID 直接一致；该比较不改变自动落库的综合置信度门槛。
 
 ### Corner 命令行（CLI）
 

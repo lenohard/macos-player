@@ -79,15 +79,20 @@ function makeService(library, opts = {}) {
   const dir = opts.dataDir ?? mkdtempSync(join(tmpdir(), 'auto-id-test-'))
   const clock = { now: 1_000_000 }
   const calls = []
+  const methods = []
   let respond = () => result([candidate()])
   const service = new AutoIdentificationService(library, {
-    identify: async track => { calls.push(track.id); return respond(track) },
+    identify: async (track, method) => {
+      methods.push(method)
+      if (method === 'fingerprint') calls.push(track.id) // 一次自动识别 = 两个通道
+      return respond(track, method)
+    },
       dataDir: dir,
       allowCloudTracks: opts.allowCloudTracks,
       now: () => clock.now
   })
   return {
-    service, dir, clock, calls,
+    service, dir, clock, calls, methods,
     respond: fn => { respond = fn },
     cleanup: () => { service.close(); rmSync(dir, { recursive: true, force: true }) }
   }
@@ -168,7 +173,7 @@ test('多候选保留完整结果，绝不自动猜', async () => {
   } finally { harness.cleanup() }
 })
 
-test('零结果 = 永久无匹配：同会话/跨时间/重启后都不再自动重查', async () => {
+test('双通道零结果标记无匹配；后续播放及重启后可重查', async () => {
   const library = makeLibrary([makeRow({ title: 'unmatched', artist: 'Someone' })])
   const dataDir = mkdtempSync(join(tmpdir(), 'auto-id-test-'))
   const harness = makeService(library, { dataDir })
@@ -180,23 +185,24 @@ test('零结果 = 永久无匹配：同会话/跨时间/重启后都不再自动
     // noMatch 返回现有曲目的题名/艺术家，形状只有这三个字段
     assert.deepEqual(harness.service.state().noMatch,
       [{ trackId: TRACK_ID, title: 'unmatched', artist: 'Someone' }])
-    // 同会话重播：不重查
+    // 同会话重播：重新查两路，纠正旧版仅声纹留下的无匹配记录
     await harness.service.identifyPlaying(TRACK_ID)
-    assert.equal(harness.calls.length, 1)
-    // 时间推进到远超旧版冷却（20 小时）：仍不重查
+    assert.equal(harness.calls.length, 2)
+    assert.deepEqual(harness.methods.slice(-2), ['fingerprint', 'text'])
+    // 时间推进后仍可重查；无匹配只是上次结果，不是永久缓存
     harness.clock.now += 100 * 24 * 60 * 60 * 1000
     await harness.service.identifyPlaying(TRACK_ID)
-    assert.equal(harness.calls.length, 1)
-    // 重启（新实例同 dataDir）后：仍不重查，noMatch 持久化
+    assert.equal(harness.calls.length, 3)
+    // 重启（新实例同 dataDir）后仍可重查
     harness.service.close()
     const calls = []
     const reborn = new AutoIdentificationService(library, {
-      identify: async track => { calls.push(track.id); return result([]) },
+      identify: async (track, method) => { calls.push(method); return result([]) },
       dataDir,
       now: () => harness.clock.now
     })
     await reborn.identifyPlaying(TRACK_ID)
-    assert.equal(calls.length, 0)
+    assert.equal(calls.length, 2)
     assert.deepEqual(reborn.state().noMatch,
       [{ trackId: TRACK_ID, title: 'unmatched', artist: 'Someone' }])
     reborn.close()
@@ -205,7 +211,7 @@ test('零结果 = 永久无匹配：同会话/跨时间/重启后都不再自动
   }
 })
 
-test('旧版冷却已过期或为 NULL 的 no-result 行：新版本仍永久跳过', async () => {
+test('历史 no-result 行重新播放时会重查，不受旧冷却值影响', async () => {
   const LEGACY_EXPIRED = TRACK_ID
   const LEGACY_NULL = '66666666-6666-4666-8666-666666666666'
   const library = makeLibrary([
@@ -227,14 +233,15 @@ test('旧版冷却已过期或为 NULL 的 no-result 行：新版本仍永久跳
   db.close()
   const calls = []
   const reborn = new AutoIdentificationService(library, {
-    identify: async track => { calls.push(track.id); return result([]) },
+    identify: async (track, method) => { calls.push(method); return result([]) },
     dataDir,
     now: () => harness.clock.now
   })
   try {
+    reborn.setEnabled(true)
     await reborn.identifyPlaying(LEGACY_EXPIRED)
     await reborn.identifyPlaying(LEGACY_NULL)
-    assert.equal(calls.length, 0) // 不看 next_attempt_at，一律跳过
+    assert.equal(calls.length, 4) // 每首重新并发查询声纹与文字
     assert.deepEqual(reborn.state().noMatch.map(item => item.trackId).sort(),
       [LEGACY_EXPIRED, LEGACY_NULL].sort())
   } finally {
@@ -372,12 +379,13 @@ test('并发第二个请求 429', async () => {
   const harness = makeService(makeLibrary([makeRow()]))
   try {
     harness.service.setEnabled(true)
-    let release
-    harness.respond(() => new Promise(resolve => { release = resolve }))
+    const releases = []
+    harness.respond(() => new Promise(resolve => { releases.push(resolve) }))
     const first = harness.service.identifyPlaying(TRACK_ID)
     await assert.rejects(harness.service.identifyPlaying(TRACK_ID),
       error => error instanceof AutoIdentificationError && error.status === 429)
-    release(result([candidate()]))
+    assert.equal(releases.length, 2)
+    releases.forEach(release => release(result([candidate()])))
     const mutation = await first
     assert.equal(mutation.track.identified, true)
   } finally { harness.cleanup() }
@@ -387,12 +395,12 @@ test('识别期间关闭开关：结果不落地；重新开启后也不落地�
   const harness = makeService(makeLibrary([makeRow()]))
   try {
     harness.service.setEnabled(true)
-    let release
-    harness.respond(() => new Promise(resolve => { release = resolve }))
+    const releases = []
+    harness.respond(() => new Promise(resolve => { releases.push(resolve) }))
     const inFlight = harness.service.identifyPlaying(TRACK_ID)
     harness.service.setEnabled(false) // 请求期间关闭
     harness.service.setEnabled(true) // OFF→ON：代数已变，旧结果不应落地
-    release(result([candidate()]))
+    releases.forEach(release => release(result([candidate()])))
     const mutation = await inFlight
     assert.equal(mutation.track, undefined)
     assert.equal(harness.service.state().enabled, true)
@@ -409,11 +417,10 @@ test('识别期间曲目被删除：清理记录不写入', async () => {
   const harness = makeService(library)
   try {
     harness.service.setEnabled(true)
-    let release
-    harness.respond(track => new Promise(resolve => {
+    harness.respond(track => {
       library.tracks.delete(track.id) // 识别完成前曲目被删除
-      resolve(result([candidate()]))
-    }))
+      return result([candidate()])
+    })
     const mutation = await harness.service.identifyPlaying(TRACK_ID)
     assert.equal(mutation.track, undefined)
     assert.equal(mutation.state.pending.length, 0)
@@ -501,6 +508,93 @@ test('resolve 对不存在曲目幂等成功', async () => {
     const mutation = harness.service.resolve(TRACK_ID, null)
     assert.equal(mutation.state.pending.length, 0)
     assert.equal(mutation.track, undefined)
+  } finally { harness.cleanup() }
+})
+
+test('双通道一致：采用声纹候选并记录两个来源', async () => {
+  const harness = makeService(makeLibrary([makeRow()]))
+  try {
+    harness.service.setEnabled(true)
+    harness.respond((track, method) => result([candidate({ score: 90,
+      title: method === 'fingerprint' ? 'Song' : 'song!', durationSec: method === 'fingerprint' ? 200 : 199 })], { matchedBy: method }))
+    const mutation = await harness.service.identifyPlaying(TRACK_ID)
+    assert.deepEqual(harness.methods, ['fingerprint', 'text']) // 两路均实际发起
+    const saved = mutation.state.pending[0].result
+    assert.deepEqual(saved.sources, ['fingerprint', 'text'])
+    assert.equal(saved.candidates[0].title, 'Song')
+    assert.match(saved.notice, /结果一致/)
+  } finally { harness.cleanup() }
+})
+
+test('声纹无候选但文字命中：采用文字备选并标明来源', async () => {
+  const harness = makeService(makeLibrary([makeRow()]))
+  try {
+    harness.service.setEnabled(true)
+    harness.respond((track, method) => method === 'fingerprint' ? result([])
+      : result([candidate({ score: 90 })], { matchedBy: 'text' }))
+    const mutation = await harness.service.identifyPlaying(TRACK_ID)
+    const saved = mutation.state.pending[0].result
+    assert.equal(saved.matchedBy, 'text')
+    assert.deepEqual(saved.sources, ['text'])
+    assert.equal(saved.candidates.length, 1)
+    assert.match(saved.notice, /仅MusicBrainz 文字检索找到候选/)
+    assert.equal(mutation.state.noMatch.length, 0)
+  } finally { harness.cleanup() }
+})
+
+test('两路冲突：声纹优先，保留提示并记录双方候选与相似度', async () => {
+  const harness = makeService(makeLibrary([makeRow()]))
+  const otherId = '44444444-4444-4444-8444-444444444444'
+  const logs = []
+  const originalLog = console.log
+  try {
+    harness.service.setEnabled(true)
+    harness.respond((track, method) => result([method === 'fingerprint'
+      ? candidate({ score: 90, title: 'Alone', artist: 'Alan Walker' })
+      : candidate({ id: otherId, score: 100, title: 'Alone', artist: 'aphextwinsucks' })], { matchedBy: method }))
+    console.log = line => logs.push(String(line))
+    const mutation = await harness.service.identifyPlaying(TRACK_ID)
+    const saved = mutation.state.pending[0].result
+    assert.deepEqual(saved.sources, ['fingerprint'])
+    assert.equal(saved.candidates[0].artist, 'Alan Walker')
+    assert.match(saved.notice, /不一致.*声纹优先/)
+    assert.match(saved.notice, /aphextwinsucks/)
+    assert.equal(logs.some(line => line.includes('[Auto identification]') && line.includes('"event":"merge"') && line.includes('"outcome":"conflict"') && line.includes(otherId)), true)
+    const auditDb = new DatabaseSync(join(harness.dir, 'auto-identification.sqlite'))
+    const persisted = auditDb.prepare("SELECT payload_json FROM auto_identification_events WHERE event = 'merge'").get()
+    auditDb.close()
+    assert.match(persisted.payload_json, /"outcome":"conflict"/)
+    assert.match(persisted.payload_json, new RegExp(otherId))
+  } finally {
+    console.log = originalLog
+    harness.cleanup()
+  }
+})
+
+test('超时与无匹配严格区分；另一边命中时仍可采用并明确提示超时', async () => {
+  const harness = makeService(makeLibrary([makeRow()]))
+  try {
+    harness.service.setEnabled(true)
+    const db = new DatabaseSync(join(harness.dir, 'auto-identification.sqlite'))
+    db.prepare("INSERT INTO auto_identification_persist (track_id, state, updated_at) VALUES (?, 'no-result', 1)").run(TRACK_ID)
+    db.close()
+    assert.equal(harness.service.state().noMatch.length, 1) // 旧版单手纹查询留下的标记
+    harness.respond((track, method) => {
+      if (method === 'fingerprint') throw Object.assign(new Error('AcoustID 查询超时'), { status: 504, kind: 'timeout' })
+      return result([], { matchedBy: 'text' })
+    })
+    await assert.rejects(harness.service.identifyPlaying(TRACK_ID), error =>
+      error.status === 504 && /声纹超时/.test(error.message) && /暂不能判定为无匹配/.test(error.message))
+    assert.equal(harness.service.state().noMatch.length, 0)
+    // 同一曲目可直接重试；文字有候选时，声纹超时不阻塞备选结果
+    harness.respond((track, method) => {
+      if (method === 'fingerprint') throw Object.assign(new Error('AcoustID 查询超时'), { status: 504, kind: 'timeout' })
+      return result([candidate({ score: 90 })], { matchedBy: 'text' })
+    })
+    const mutation = await harness.service.identifyPlaying(TRACK_ID)
+    assert.deepEqual(mutation.state.pending[0].result.sources, ['text'])
+    assert.match(mutation.state.pending[0].result.notice, /声纹超时.*已采用MusicBrainz 文字检索候选/)
+    assert.equal(mutation.state.noMatch.length, 0)
   } finally { harness.cleanup() }
 })
 

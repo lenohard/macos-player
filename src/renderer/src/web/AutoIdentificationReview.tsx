@@ -23,7 +23,9 @@ function PendingIdentification({ item, resolving, onResolve }: {
         </button>
       </header>
       <p className="web-auto-method">
-        未能确定 · {item.result.matchedBy === 'text' ? '文字搜索' : '音频指纹'} · 本地时长 {formatDuration(item.result.localDurationSec)}
+        未能确定 · {item.result.sources?.length
+          ? item.result.sources.map(source => source === 'text' ? '文字搜索' : '音频指纹').join(' + ')
+          : item.result.matchedBy === 'text' ? '文字搜索' : '音频指纹'} · 本地时长 {formatDuration(item.result.localDurationSec)}
       </p>
       {item.result.notice && <p className="web-auto-result-notice">{item.result.notice}</p>}
       {item.result.incomplete && !item.result.notice && (

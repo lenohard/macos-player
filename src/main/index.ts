@@ -105,7 +105,7 @@ let desktopAutoIdentification: AutoIdentificationService | null = null
 function getDesktopAutoIdentification(): AutoIdentificationService {
   if (!desktopAutoIdentification) {
     desktopAutoIdentification = new AutoIdentificationService(getLibrary(), {
-      identify: track => identifyTrack(track, 'fingerprint', { baidu: baiduService, webdav: webdavService }),
+      identify: (track, method) => identifyTrack(track, method, { baidu: baiduService, webdav: webdavService }),
       dataDir: process.env.CORNER_DATA_DIR!,
       allowCloudTracks: true
     })

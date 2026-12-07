@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 
 // 综合置信度评分纯函数单测：不触网、不读盘。运行：
 // node --experimental-transform-types --test src/main/identification-scoring.test.mjs
-const { decideAutoApply, scoreCandidates } = await import('./identification-scoring.ts')
+const { compareCandidates, decideAutoApply, scoreCandidates } = await import('./identification-scoring.ts')
 
 const CANDIDATE_ID = '22222222-2222-4222-8222-222222222222'
 const OTHER_ID = '44444444-4444-4444-8444-444444444444'
@@ -145,6 +145,34 @@ test('incomplete：绝不写入——有候选进待确认，无候选可重试�
   assert.equal(decide(scored, true).reason, 'incomplete')
   assert.equal(decide([], true).action, 'deferred')
   assert.equal(decide([], false).action, 'no-result')
+})
+
+test('跨来源相同 recording id 直接一致，即使两边的文案或时长字段不同', () => {
+  const comparison = compareCandidates(candidate(), candidate({ title: 'Other', artist: 'Nobody', durationSec: 900 }))
+  assert.equal(comparison.match, true)
+  assert.equal(comparison.exactId, true)
+})
+
+test('跨来源相似度：规范化 + 编辑距离可接受轻微拼写/标点差异', () => {
+  const a = candidate({ title: "You Don't Miss Your Water ('Til the Well Runs Dry)", artist: 'Craig David', durationSec: 321 })
+  const b = candidate({ id: OTHER_ID, title: 'You Don’t Miss Your Water (’Til The Well Runs Dry)', artist: 'craig david', durationSec: 320 })
+  const comparison = compareCandidates(a, b)
+  assert.equal(comparison.match, true)
+  assert.equal(comparison.exactId, false)
+  assert.equal(comparison.durationDifferenceSec, 1)
+  const typo = compareCandidates(candidate({ title: 'The Great Escape' }), candidate({ id: OTHER_ID, title: 'The Great Escpe' }))
+  assert.equal(typo.match, true)
+  assert.equal(compareCandidates(candidate({ title: 'The Great Escape' }), candidate({ id: OTHER_ID, title: 'The Great Escpe' }), { minTitleScore: 100 }).match, false)
+})
+
+test('跨来源误判守卫：同名不同歌手、版本冲突、超时长差均不视为一致', () => {
+  assert.equal(compareCandidates(candidate({ title: 'Alone', artist: 'Alan Walker' }),
+    candidate({ id: OTHER_ID, title: 'Alone', artist: 'aphextwinsucks' })).match, false)
+  assert.equal(compareCandidates(candidate({ title: 'Song (Live)' }),
+    candidate({ id: OTHER_ID, title: 'Song' })).versionConflict, true)
+  assert.equal(compareCandidates(candidate(), candidate({ id: OTHER_ID, durationSec: 215 })).match, false)
+  assert.equal(compareCandidates(candidate(), candidate({ id: OTHER_ID, durationSec: 215 }), { maxDurationDifferenceSec: 20 }).match, true)
+  assert.equal(compareCandidates(candidate({ artist: null }), candidate({ id: OTHER_ID, artist: null })).match, false)
 })
 
 test('缺题名或艺术家不写入', () => {
