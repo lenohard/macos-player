@@ -23,6 +23,24 @@ function statusLabel(snapshot: UpdateSnapshot): string {
   }
 }
 
+/** GitHub 的更新说明是 HTML；保留基本段落/列表排版，但始终按纯文本渲染。 */
+function displayReleaseNotes(notes: string): string {
+  if (!/<(?:h[1-6]|ul|ol|li|p|br|pre|blockquote)\b/i.test(notes)) return notes
+  const doc = new DOMParser().parseFromString(notes, 'text/html')
+  doc.querySelectorAll('script,style').forEach(node => node.remove())
+  doc.querySelectorAll('br').forEach(node => node.replaceWith('\n'))
+  doc.querySelectorAll('li').forEach(node => {
+    node.prepend('• ')
+    node.append('\n')
+  })
+  doc.querySelectorAll('h1,h2,h3,h4,h5,h6,p,pre,blockquote,ul,ol')
+    .forEach(node => node.append('\n'))
+  return (doc.body.textContent ?? '')
+    .replace(/[^\S\n]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
 interface AboutPanelProps {
   snapshot: UpdateSnapshot
   busy: boolean
@@ -114,7 +132,7 @@ export default function AboutPanel({
           </div>
         )}
         {snapshot.info?.releaseNotes && (
-          <pre className="about-release-notes">{snapshot.info.releaseNotes}</pre>
+          <pre className="about-release-notes">{displayReleaseNotes(snapshot.info.releaseNotes)}</pre>
         )}
         <div className="about-actions">
           <button className="quiet-button" onClick={onCheck} disabled={busy || !snapshot.enabled}>
