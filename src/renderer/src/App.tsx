@@ -2228,7 +2228,8 @@ export default function App() {
         onTrackPlaying={setPlayingTrack}
         identification={{ detail: currentTrackDetail, onApplied: mergeLibraryTrack,
           uncertain: autoIdentifyUncertainId === currentTrack?.id }}
-        autoIdentifyFeedback={autoIdentifyFeedback?.trackId === currentTrack?.id ? autoIdentifyFeedback.text : undefined}
+        autoIdentifyFeedback={currentTrack && autoIdentifyFeedback?.trackId === currentTrack.id
+          ? autoIdentifyFeedback.text : undefined}
         isFavorite={currentTrack !== undefined && favoriteTracks.some(track => track.id === currentTrack.id)}
         onToggleFavorite={() => void toggleCurrentFavorite()}
         onOpenDetail={() => {
