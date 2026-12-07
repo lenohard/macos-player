@@ -201,6 +201,7 @@ export default function App() {
   const [autoIdentifyEnabled, setAutoIdentifyEnabled] = useState<boolean | null>(null)
   const [autoIdentifyBusy, setAutoIdentifyBusy] = useState(false)
   const [autoIdentifyError, setAutoIdentifyError] = useState<string | null>(null)
+  const [autoIdentifyFeedback, setAutoIdentifyFeedback] = useState<{ trackId: string; text: string } | null>(null)
   const [webdavConfigForm, setWebdavConfigForm] = useState({ url: '', username: '', password: '' })
   const [webdavImportName, setWebdavImportName] = useState('')
   const queueRowRef = useRef<HTMLButtonElement | null>(null)
@@ -1142,16 +1143,26 @@ export default function App() {
   useEffect(() => {
     if (!autoIdentifyEnabled || !playingTrack || playingTrack.identified || currentTrackDetail?.identified) return
     setAutoIdentifyError(null)
+    setAutoIdentifyFeedback({ trackId: playingTrack.id, text: '正在自动识别…' })
     let active = true
     void window.api.desktopAutoIdentifyPlaying(playingTrack.id).then(mutation => {
       if (!active) return
       if (mutation.track) mergeLibraryTrack(mutation.track)
-      setAutoIdentifyUncertainId(mutation.state.pending.some(item => item.trackId === playingTrack.id) ? playingTrack.id : null)
+      const pending = mutation.state.pending.some(item => item.trackId === playingTrack.id)
+      const noMatch = mutation.state.noMatch.some(item => item.trackId === playingTrack.id)
+      setAutoIdentifyUncertainId(pending ? playingTrack.id : null)
+      setAutoIdentifyFeedback({ trackId: playingTrack.id,
+        text: mutation.track ? '自动识别成功' : pending ? '自动识别待确认' : noMatch ? '自动识别无匹配' : '自动识别未完成，可重试' })
     }).catch(error => {
       // 后台识别失败不影响播放，但保留超时/网络原因；重播其他曲目后再回来可重试。
-      if (active) setAutoIdentifyError(error instanceof Error ? error.message : '本次后台识别未完成，请稍后重试。')
+      if (!active) return
+      setAutoIdentifyError(error instanceof Error ? error.message : '本次后台识别未完成，请稍后重试。')
+      setAutoIdentifyFeedback({ trackId: playingTrack.id, text: '自动识别失败，详见设置' })
     })
-    return () => { active = false }
+    return () => {
+      active = false
+      setAutoIdentifyFeedback(current => current?.trackId === playingTrack.id && current.text === '正在自动识别…' ? null : current)
+    }
   }, [autoIdentifyEnabled, playingTrack, currentTrackDetail?.identified, mergeLibraryTrack])
 
   // Report playback state so main can record play history.
@@ -2217,6 +2228,7 @@ export default function App() {
         onTrackPlaying={setPlayingTrack}
         identification={{ detail: currentTrackDetail, onApplied: mergeLibraryTrack,
           uncertain: autoIdentifyUncertainId === currentTrack?.id }}
+        autoIdentifyFeedback={autoIdentifyFeedback?.trackId === currentTrack?.id ? autoIdentifyFeedback.text : undefined}
         isFavorite={currentTrack !== undefined && favoriteTracks.some(track => track.id === currentTrack.id)}
         onToggleFavorite={() => void toggleCurrentFavorite()}
         onOpenDetail={() => {

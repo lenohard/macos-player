@@ -34,7 +34,7 @@ export default function useAutoIdentification(
   const [toggleBusy, setToggleBusy] = useState(false)
   const [resolving, setResolving] = useState<AutoIdentificationResolution | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [playbackMessage, setPlaybackMessage] = useState<string | null>(null)
+  const [playbackMessage, setPlaybackMessage] = useState<{ trackId: string; text: string } | null>(null)
   const mountedRef = useRef(true)
   const stateRef = useRef(state)
   const onTrackUpdatedRef = useRef(onTrackUpdated)
@@ -172,11 +172,13 @@ export default function useAutoIdentification(
     // pending 需要保留原候选；no-match 允许在之后重新播放时复查双通道。
     if (stateRef.current.pending.some(item => item.trackId === track.id)) {
       attemptedTrackIdRef.current = track.id
+      setPlaybackMessage({ trackId: track.id, text: '自动识别待确认' })
       return
     }
     if (autoTrackIdRef.current === track.id) return
     if (autoTrackIdRef.current !== null) {
       deferredTrackRef.current = track
+      setPlaybackMessage({ trackId: track.id, text: '等待自动识别…' })
       return
     }
     const retry = rateLimitedUntilRef.current
@@ -185,21 +187,27 @@ export default function useAutoIdentification(
 
     attemptedTrackIdRef.current = track.id
     rateLimitedUntilRef.current = null
-    setPlaybackMessage(null)
+    setPlaybackMessage({ trackId: track.id, text: '正在自动识别…' })
     const controller = new AbortController()
     autoControllerRef.current = controller
     autoTrackIdRef.current = track.id
     mutationsInFlightRef.current += 1
     const sequence = ++requestSequenceRef.current
     void api.autoIdentifyPlaying(track.id, controller.signal).then(mutation => {
+      if (!mountedRef.current || sequence < appliedSequenceRef.current) return
       applyMutation(mutation, sequence)
+      const pending = mutation.state.pending.some(item => item.trackId === track.id)
+      const noMatch = mutation.state.noMatch.some(item => item.trackId === track.id)
+      setPlaybackMessage({ trackId: track.id,
+        text: mutation.track ? '自动识别成功' : pending ? '自动识别待确认' : noMatch ? '自动识别无匹配' : '自动识别未完成，可重试' })
     }).catch(problem => {
       if (!mountedRef.current || isAbort(problem) || sequence < appliedSequenceRef.current) return
       if (isRateLimited(problem)) {
         rateLimitedUntilRef.current = { trackId: track.id, time: Date.now() + RATE_LIMIT_RETRY_MS }
-        setPlaybackMessage('识别服务暂时繁忙，请稍后暂停再播放以重试。')
+        setPlaybackMessage({ trackId: track.id, text: '自动识别繁忙，请稍后暂停再播放以重试。' })
       } else {
-        setPlaybackMessage(requestMessage(problem, '本次后台识别未完成，切换到其他曲目后可再播放本曲重试。'))
+        setPlaybackMessage({ trackId: track.id,
+          text: `自动识别失败：${requestMessage(problem, '本次后台识别未完成，切换到其他曲目后可再播放本曲重试。')}` })
       }
     }).finally(() => {
       mutationsInFlightRef.current -= 1

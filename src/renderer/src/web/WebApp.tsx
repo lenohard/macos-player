@@ -850,6 +850,8 @@ export default function WebApp() {
         playlists={playlists}
         onPlayingChange={setIsPlaying}
         onTrackPlaying={autoIdentification.identifyPlaying}
+        autoIdentifyFeedback={autoIdentification.playbackMessage?.trackId === currentTrack?.id
+          ? autoIdentification.playbackMessage?.text : undefined}
         onTrackDuration={(track, durationSec) => {
           if (track.durationSec != null && track.durationSec > 0) return
           const fillDuration = (item: Track): Track => item.id === track.id && !(item.durationSec != null && item.durationSec > 0)

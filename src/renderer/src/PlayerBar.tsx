@@ -37,6 +37,8 @@ interface PlayerBarProps {
   isFavorite: boolean
   onToggleFavorite(): void
   onOpenDetail(): void
+  /** 当前曲目的自动识别即时反馈；桌面与网页共用。 */
+  autoIdentifyFeedback?: string
   /** 仅桌面端传入；网页播放器保留原展示和识别入口。 */
   identification?: {
     detail: TrackDetail | null
@@ -87,6 +89,7 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
   isFavorite,
   onToggleFavorite,
   onOpenDetail,
+  autoIdentifyFeedback,
   identification
 }: PlayerBarProps, ref) {
   const audioRef = useRef<HTMLAudioElement>(null)
@@ -101,6 +104,8 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
   const currentTrackId = currentTrack?.id
   const identifyDetail = identification && identification.detail?.id === currentTrackId ? identification.detail : null
   const displayTrack = identifyDetail ?? currentTrack
+  const identificationFeedback = autoIdentifyFeedback ??
+    (identification?.uncertain && !displayTrack?.identified ? '自动识别未能确定' : null)
 
   useEffect(() => {
     setIdentifyOpen(false)
@@ -313,7 +318,9 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
           ) : <div className="cover-placeholder" aria-hidden="true">♪</div>}
           <div className="now-playing-text">
             <strong>{displayTrack?.title ?? '未在播放'}</strong>
-            <span>{playbackError ?? displayTrack?.artist ?? (currentTrack ? '云盘音乐' : '选择音乐开始播放')}{identification?.uncertain && !displayTrack?.identified ? ' · 自动识别未能确定' : ''}</span>
+            <span>{playbackError ?? displayTrack?.artist ?? (currentTrack ? '云盘音乐' : '选择音乐开始播放')}
+              {identificationFeedback && <span role="status" aria-live="polite"> · {identificationFeedback}</span>}
+            </span>
           </div>
         </div>
       </div>

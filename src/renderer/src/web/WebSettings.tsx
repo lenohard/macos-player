@@ -123,7 +123,7 @@ export default function WebSettings({ api, auto }: {
         {auto.error && <ActionNotice title="自动识别状态未能更新" message={auto.error}
           action={{ label: '重试', run: () => void auto.refresh() }} onDismiss={auto.clearError} />}
         {auto.playbackMessage && <p className="web-auto-playback-message" role="status"
-          data-testid="auto-identification-playback-message">{auto.playbackMessage}</p>}
+          data-testid="auto-identification-playback-message">{auto.playbackMessage.text}</p>}
       </section>
 
       <section className="web-settings-section" aria-labelledby="web-model-setting-title">
