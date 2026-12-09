@@ -108,6 +108,7 @@ const api: IPCApi = {
   updateCheck: (): Promise<UpdateSnapshot> => ipcRenderer.invoke(IPC_CHANNELS.updateCheck),
   updateDownload: (): Promise<UpdateSnapshot> => ipcRenderer.invoke(IPC_CHANNELS.updateDownload),
   updateInstall: (): Promise<boolean> => ipcRenderer.invoke(IPC_CHANNELS.updateInstall),
+  updateOpenReleases: (): Promise<void> => ipcRenderer.invoke(IPC_CHANNELS.updateOpenReleases),
   cliInstall: (): Promise<string> => ipcRenderer.invoke(IPC_CHANNELS.cliInstall),
   libraryExport: (): Promise<string | null> => ipcRenderer.invoke(IPC_CHANNELS.libraryExport),
   libraryImport: (): Promise<LibraryImportResult | null> => ipcRenderer.invoke(IPC_CHANNELS.libraryImport),

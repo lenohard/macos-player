@@ -15,7 +15,9 @@ function statusLabel(snapshot: UpdateSnapshot): string {
     case 'downloading':
       return `正在下载… ${Math.round(snapshot.progress ?? 0)}%`
     case 'downloaded':
-      return `已下载 ${snapshot.info?.version ?? ''}，可重启安装`
+      return snapshot.relaunchOnInstall === false
+        ? `已下载 ${snapshot.info?.version ?? ''}；安装退出后，请从应用菜单重新打开`
+        : `已下载 ${snapshot.info?.version ?? ''}，可重启安装`
     case 'error':
       return '更新不可用'
     default:
@@ -49,6 +51,30 @@ interface AboutPanelProps {
   onInstall(): void
 }
 
+type UpdateCopyAction = 'logPath' | 'manualInstallCommand'
+
+async function writeClipboard(value: string): Promise<void> {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(value)
+      return
+    } catch {
+      // 受限上下文里 Clipboard API 可能存在但拒绝写入，继续使用兼容方案。
+    }
+  }
+  const textarea = document.createElement('textarea')
+  textarea.value = value
+  textarea.style.position = 'fixed'
+  textarea.style.opacity = '0'
+  document.body.appendChild(textarea)
+  try {
+    textarea.select()
+    if (!document.execCommand('copy')) throw new Error('复制失败')
+  } finally {
+    textarea.remove()
+  }
+}
+
 export default function AboutPanel({
   snapshot,
   busy,
@@ -62,6 +88,37 @@ export default function AboutPanel({
   const [cliNotice, setCliNotice] = useState<
     { tone: 'error' | 'success'; title: string; message?: string } | null
   >(null)
+  const [updateCopyState, setUpdateCopyState] = useState<
+    { action: UpdateCopyAction; value: string; status: 'success' | 'error' } | null
+  >(null)
+  const [releasePageState, setReleasePageState] = useState<'idle' | 'opening' | 'error'>('idle')
+  const logPath = snapshot.status === 'error' ? snapshot.logPath : undefined
+  const manualInstallCommand = snapshot.status === 'error' ? snapshot.manualInstallCommand : undefined
+
+  async function copyUpdateValue(action: UpdateCopyAction, value: string): Promise<void> {
+    try {
+      await writeClipboard(value)
+      setUpdateCopyState({ action, value, status: 'success' })
+    } catch {
+      setUpdateCopyState({ action, value, status: 'error' })
+    }
+  }
+
+  function updateCopyLabel(action: UpdateCopyAction, value: string, label: string): string {
+    if (updateCopyState?.action !== action || updateCopyState.value !== value) return label
+    return updateCopyState.status === 'success' ? '已复制' : '复制失败，重试'
+  }
+
+  async function openReleasePage(): Promise<void> {
+    if (releasePageState === 'opening') return
+    setReleasePageState('opening')
+    try {
+      await window.api.updateOpenReleases()
+      setReleasePageState('idle')
+    } catch {
+      setReleasePageState('error')
+    }
+  }
 
   async function installCli(): Promise<void> {
     setCliBusy(true)
@@ -122,10 +179,31 @@ export default function AboutPanel({
       </section>
 
       <div className="about-update">
-        {snapshot.status === 'error' ? (
-          dismissedUpdate !== snapshot && <ActionNotice title="暂时无法更新" message={snapshot.error ?? '请稍后重试。'}
-            onDismiss={() => setDismissedUpdate(snapshot)} />
-        ) : <p className="about-status" role="status">{statusLabel(snapshot)}</p>}
+        {snapshot.status === 'error' && (
+          <>
+            {dismissedUpdate !== snapshot && <ActionNotice title="暂时无法更新" message={snapshot.error ?? '请稍后重试。'}
+              onDismiss={() => setDismissedUpdate(snapshot)} />}
+            {logPath && (
+              <button
+                type="button"
+                className="about-cli-path"
+                title={logPath}
+                aria-label="复制更新日志路径"
+                style={{ alignItems: 'flex-start', flexWrap: 'wrap', width: '100%', textAlign: 'left', cursor: 'copy' }}
+                onClick={() => {
+                  if (!window.getSelection()?.toString()) void copyUpdateValue('logPath', logPath)
+                }}
+              >
+                <span style={{ flex: '0 0 auto' }}>日志路径</span>
+                <code style={{ flex: '1 1 220px', minWidth: 0, overflowWrap: 'anywhere' }}>{logPath}</code>
+                <span aria-live="polite" style={{ flex: '0 0 auto' }}>
+                  {updateCopyLabel('logPath', logPath, '复制')}
+                </span>
+              </button>
+            )}
+          </>
+        )}
+        {snapshot.status !== 'error' && <p className="about-status" role="status">{statusLabel(snapshot)}</p>}
         {snapshot.status === 'downloading' && snapshot.progress != null && (
           <div className="about-progress" aria-hidden="true">
             <div className="about-progress-fill" style={{ width: `${Math.min(100, snapshot.progress)}%` }} />
@@ -143,9 +221,30 @@ export default function AboutPanel({
               下载更新
             </button>
           )}
+          {manualInstallCommand && (
+            <button
+              type="button"
+              className="quiet-button"
+              title={`请先退出 Corner，再在终端运行：${manualInstallCommand}`}
+              onClick={() => void copyUpdateValue('manualInstallCommand', manualInstallCommand)}
+            >
+              {updateCopyLabel('manualInstallCommand', manualInstallCommand, '复制手动安装命令')}
+            </button>
+          )}
+          {snapshot.status === 'error' && (
+            <button
+              type="button"
+              className="quiet-button"
+              disabled={releasePageState === 'opening'}
+              title={releasePageState === 'error' ? '打开失败，点击重试' : '在默认浏览器中打开发布页面'}
+              onClick={() => void openReleasePage()}
+            >
+              {releasePageState === 'opening' ? '正在打开…' : releasePageState === 'error' ? '重试打开下载页' : '打开下载页面'}
+            </button>
+          )}
           {snapshot.status === 'downloaded' && (
             <button className="primary-button" onClick={onInstall} disabled={busy}>
-              重启并安装
+              {snapshot.relaunchOnInstall === false ? '安装并退出' : '重启并安装'}
             </button>
           )}
         </div>

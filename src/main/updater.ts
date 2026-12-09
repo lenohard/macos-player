@@ -1,10 +1,78 @@
 import { app } from 'electron'
 import electronUpdater from 'electron-updater'
 import type { UpdateInfo } from 'electron-updater'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { compare } from 'compare-versions'
 import type { UpdateSnapshot } from '../shared/ipc'
 
-const { autoUpdater } = electronUpdater
+class DebInstallError extends Error {
+  constructor(
+    message: string,
+    readonly logPath: string | undefined,
+    readonly manualInstallCommand: string,
+    readonly pkexecCannotElevate: boolean
+  ) {
+    super(message)
+  }
+}
+
+export class CornerDebUpdater extends electronUpdater.DebUpdater {
+  protected override doInstall(): boolean {
+    // Use the verified download's raw path, not the shell-escaped getter in LinuxUpdater.
+    const installer = this.downloadedUpdateHelper?.file
+    if (!installer) {
+      this.dispatchError(new Error('No downloaded .deb to install'))
+      return false
+    }
+
+    const dpkg = '/usr/bin/dpkg'
+    const installArgs = [dpkg, '-i', installer]
+    // A desktop process has no controlling terminal; only use the graphical polkit agent.
+    const command = this.isRunningAsRoot() ? installArgs : ['/usr/bin/pkexec', '--disable-internal-agent', ...installArgs]
+    const [executable, ...args] = command
+    const result = spawnSync(executable, args, { encoding: 'utf8' })
+    let logPath: string | undefined
+    try {
+      const directory = app.getPath('userData')
+      mkdirSync(directory, { recursive: true })
+      const file = join(directory, 'update-install.log')
+      writeFileSync(file, `${JSON.stringify({
+        time: new Date().toISOString(),
+        command,
+        exitCode: result.status,
+        signal: result.signal,
+        stdout: result.stdout ?? '',
+        stderr: result.stderr ?? '',
+        spawnError: result.error?.message
+      }, null, 2)}\n`, { mode: 0o600 })
+      logPath = file
+    } catch (error) {
+      console.warn('Could not write updater install log:', error)
+    }
+
+    if (result.error || result.status !== 0) {
+      const name = executable === dpkg ? 'dpkg' : 'pkexec'
+      const reason = result.error ? `failed to start or capture output: ${result.error.message}`
+        : result.signal ? `was terminated by ${result.signal}`
+        : `exited with code ${result.status}`
+      const quotedInstaller = `'${installer.replace(/'/g, "'\\''")}'`
+      this.dispatchError(new DebInstallError(
+        `Command ${name} ${reason}`, logPath, `sudo apt install ${quotedInstaller}`,
+        name === 'pkexec' && result.status === 127 && /pkexec must be setuid root/.test(result.stderr ?? '')
+      ))
+      return false
+    }
+
+    // Electron's Linux relaunch helper sets no_new_privs, which breaks pkexec in the relaunched app.
+    // Let BaseUpdater quit and have the user reopen Corner from their desktop session.
+    return true
+  }
+}
+
+const upstreamUpdater = electronUpdater.autoUpdater
+const autoUpdater = upstreamUpdater instanceof electronUpdater.DebUpdater ? new CornerDebUpdater() : upstreamUpdater
 
 function formatReleaseNotes(notes: UpdateInfo['releaseNotes']): string {
   if (!notes) return ''
@@ -70,7 +138,13 @@ export function formatUpdateError(error: unknown): string {
   const missingUpdateConfig = mentionsUpdateConfig && /\bENOENT\b|no such file/i.test(searchable)
   let action = '自动更新失败，请稍后重试。'
 
-  if (missingUpdateConfig) {
+  if (error instanceof DebInstallError && error.pkexecCannotElevate) {
+    action = '当前进程无法提权。请完全退出 Corner，从应用菜单重新打开后再试，或手动安装下载好的 .deb。'
+  } else if (/^Command pkexec exited with code 126$/.test(message)) {
+    action = '已取消管理员授权，未安装更新。可重新检查更新，或手动安装下载好的 .deb。'
+  } else if (/^Command pkexec exited with code 127$/.test(message)) {
+    action = '未能获得管理员授权或启动安装程序。请查看安装日志，或手动安装下载好的 .deb。'
+  } else if (missingUpdateConfig) {
     action = '缺少自动更新配置。请使用 macOS dmg 或 zip 目标重新打包；仅 dir 目标不会生成 app-update.yml。'
   } else if (/\b(?:401|403)\b|unauthorized|forbidden/i.test(searchable)) {
     action = '更新服务器拒绝访问（401/403）。请检查仓库访问权限，或稍后重试。'
@@ -99,22 +173,28 @@ export class AppUpdater {
     status: 'idle',
     error: null,
     progress: null,
-    info: null
+    info: null,
+    relaunchOnInstall: !(autoUpdater instanceof CornerDebUpdater)
   }
 
   private busy = false
 
   constructor(private readonly publish: (snapshot: UpdateSnapshot) => void) {
     autoUpdater.autoDownload = false
-    autoUpdater.autoInstallOnAppQuit = true
+    // A normal quit must stay prompt-free so the user can close Corner for manual installation.
+    autoUpdater.autoInstallOnAppQuit = !(autoUpdater instanceof CornerDebUpdater)
 
     autoUpdater.on('error', error => {
       this.busy = false
-      this.patch({ status: 'error', error: formatUpdateError(error), progress: null })
+      this.patch({
+        status: 'error', error: formatUpdateError(error), progress: null,
+        logPath: error instanceof DebInstallError ? error.logPath : undefined,
+        manualInstallCommand: error instanceof DebInstallError ? error.manualInstallCommand : undefined
+      })
     })
 
     autoUpdater.on('checking-for-update', () => {
-      this.patch({ status: 'checking', error: null, progress: null })
+      this.patch({ status: 'checking', error: null, progress: null, logPath: undefined, manualInstallCommand: undefined })
     })
 
     autoUpdater.on('update-not-available', () => {

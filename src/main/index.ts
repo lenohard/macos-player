@@ -5,6 +5,7 @@ import {
   ipcMain,
   Menu,
   protocol,
+  shell,
   type OpenDialogOptions
 } from 'electron'
 import { readFileSync, writeFileSync } from 'fs'
@@ -444,6 +445,8 @@ ipcMain.handle(IPC_CHANNELS.updateGetStatus, () => appUpdater.getSnapshot())
 ipcMain.handle(IPC_CHANNELS.updateCheck, () => appUpdater.checkForUpdates())
 ipcMain.handle(IPC_CHANNELS.updateDownload, () => appUpdater.downloadUpdate())
 ipcMain.handle(IPC_CHANNELS.updateInstall, () => appUpdater.quitAndInstall())
+ipcMain.handle(IPC_CHANNELS.updateOpenReleases, () =>
+  shell.openExternal('https://github.com/lenohard/macos-player/releases/latest'))
 ipcMain.handle(IPC_CHANNELS.cliInstall, () => installDesktopCli())
 ipcMain.handle(IPC_CHANNELS.playbackRemoteReady, event => {
   if (event.sender === mainWindow?.webContents) desktopPlayback.markReady(event.sender)

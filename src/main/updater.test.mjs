@@ -1,16 +1,33 @@
-import test from 'node:test'
+import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { registerHooks } from 'node:module'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 // 运行：node --experimental-transform-types --test src/main/updater.test.mjs
-const app = { getVersion: () => '1.2.3', isPackaged: true }
+const tempRoot = mkdtempSync(join(tmpdir(), 'corner-updater-test-'))
+let userDataDir = tempRoot
+const relaunchCalls = []
+const spawnStub = { calls: [], result: { status: 0, stdout: '', stderr: '' } }
+
+const app = {
+  getVersion: () => '1.2.3',
+  isPackaged: true,
+  getPath: name => {
+    if (name !== 'userData') throw new Error(`未预期的 app.getPath(${name})`)
+    return userDataDir
+  }
+}
 const autoUpdater = new EventEmitter()
 autoUpdater.checkForUpdates = async () => null
 autoUpdater.downloadUpdate = async () => []
 autoUpdater.quitAndInstall = () => {}
 globalThis[Symbol.for('corner.test.app')] = app
 globalThis[Symbol.for('corner.test.autoUpdater')] = autoUpdater
+globalThis[Symbol.for('corner.test.relaunchCalls')] = relaunchCalls
+globalThis[Symbol.for('corner.test.childProcess')] = spawnStub
 
 registerHooks({
   resolve(specifier, _context, nextResolve) {
@@ -19,14 +36,50 @@ registerHooks({
       return { url: `data:text/javascript,${encodeURIComponent(stub)}`, shortCircuit: true }
     }
     if (specifier === 'electron-updater') {
-      const stub = 'const autoUpdater = globalThis[Symbol.for("corner.test.autoUpdater")]; export default { autoUpdater }'
+      // DebUpdater 只提供测试所需的最小契约：EventEmitter + isRunningAsRoot + dispatchError。
+      const stub = [
+        'import { EventEmitter } from "node:events"',
+        'const autoUpdater = globalThis[Symbol.for("corner.test.autoUpdater")]',
+        'const relaunchCalls = globalThis[Symbol.for("corner.test.relaunchCalls")]',
+        'class DebUpdater extends EventEmitter {',
+        '  constructor(..._args) {',
+        '    super()',
+        '    this.app = { relaunch: (...args) => relaunchCalls.push(args) }',
+        '    this.downloadedUpdateHelper = null',
+        '    this._logger = { info() {}, warn() {}, error() {}, debug() {} }',
+        '  }',
+        '  isRunningAsRoot() { return false }',
+        '  dispatchError(error) { this.emit("error", error) }',
+        '}',
+        'export { DebUpdater }',
+        'export default { autoUpdater, DebUpdater }'
+      ].join('\n')
+      return { url: `data:text/javascript,${encodeURIComponent(stub)}`, shortCircuit: true }
+    }
+    if (specifier === 'node:child_process' || specifier === 'child_process') {
+      // 绝不启动真实 pkexec/dpkg/apt：spawnSync 被记录，其它入口直接报错。
+      const stub = [
+        'const state = globalThis[Symbol.for("corner.test.childProcess")]',
+        'const blocked = name => { throw new Error(`更新测试不应调用 child_process.${name}`) }',
+        'export function spawnSync(command, args, options) {',
+        '  state.calls.push({ command, args, options })',
+        '  return { ...state.result }',
+        '}',
+        'export function execFileSync() { blocked("execFileSync") }',
+        'export function execFile() { blocked("execFile") }',
+        'export function spawn() { blocked("spawn") }',
+        'export function exec() { blocked("exec") }',
+        'export default { spawnSync, execFileSync, execFile, spawn, exec }'
+      ].join('\n')
       return { url: `data:text/javascript,${encodeURIComponent(stub)}`, shortCircuit: true }
     }
     return nextResolve(specifier)
   }
 })
 
-const { AppUpdater, formatUpdateError } = await import('./updater.ts')
+after(() => rmSync(tempRoot, { recursive: true, force: true }))
+
+const { AppUpdater, CornerDebUpdater, formatUpdateError } = await import('./updater.ts')
 
 test('缺少 app-update.yml 时说明可用的 macOS 打包目标', () => {
   const error = new Error("ENOENT: no such file or directory, open '/tmp/corner.app/Contents/Resources/app-update.yml'")
@@ -122,4 +175,102 @@ test('已是最新版本仍是不含错误的 not-available，较新版本仍可
   assert.equal(updater.getSnapshot().status, 'available')
   assert.equal(updater.getSnapshot().info.version, '1.3.0')
   assert.ok(published.length >= 3)
+})
+
+const debPath = join(tempRoot, 'corner_0.0.34_amd64.deb')
+const expectedArgv = ['/usr/bin/pkexec', '--disable-internal-agent', '/usr/bin/dpkg', '-i', debPath]
+const installOptions = { isSilent: false, isForceRunAfter: true, isAdminRightsRequired: false }
+
+function startDebInstall() {
+  userDataDir = mkdtempSync(join(tempRoot, 'userdata-'))
+  spawnStub.calls.length = 0
+  spawnStub.result = { status: 0, stdout: '', stderr: '' }
+  relaunchCalls.length = 0
+  const updater = new CornerDebUpdater()
+  updater.downloadedUpdateHelper = { file: debPath }
+  const errors = []
+  updater.on('error', error => errors.push(error))
+  return { updater, errors }
+}
+
+function readInstallLog(logPath) {
+  return JSON.parse(readFileSync(logPath, 'utf8'))
+}
+
+function assertSinglePkexecCall() {
+  assert.equal(spawnStub.calls.length, 1, '只应执行一条 pkexec 命令')
+  const [call] = spawnStub.calls
+  assert.equal(call.command, '/usr/bin/pkexec')
+  assert.deepEqual(call.args, expectedArgv.slice(1))
+  assert.equal(call.options?.shell, undefined)
+}
+
+function runDebInstall({ status, stdout = '', stderr = '' }) {
+  const { updater, errors } = startDebInstall()
+  spawnStub.result = { status, stdout, stderr }
+
+  assert.equal(updater.doInstall(installOptions), false)
+  assertSinglePkexecCall()
+  assert.equal(relaunchCalls.length, 0, '失败时不得重启应用')
+  assert.equal(errors.length, 1)
+
+  const error = errors[0]
+  assert.ok(error instanceof Error)
+  assert.equal(error.message, `Command pkexec exited with code ${status}`)
+  assert.equal(typeof error.pkexecCannotElevate, 'boolean')
+  assert.equal(typeof error.logPath, 'string')
+  assert.ok(error.logPath.startsWith(userDataDir), `日志应写入 userData：${error.logPath}`)
+  assert.equal(typeof error.manualInstallCommand, 'string')
+  assert.match(error.manualInstallCommand, /\b(?:dpkg|apt(?:-get)?)\b/)
+  assert.ok(error.manualInstallCommand.includes(debPath))
+
+  const log = readInstallLog(error.logPath)
+  assert.deepEqual(log.command, expectedArgv)
+  assert.equal(log.stdout, stdout)
+  assert.equal(log.stderr, stderr)
+  assert.equal(log.exitCode, status)
+  return error
+}
+
+test('pkexec 126（用户取消授权）只执行一次，错误与诊断日志可追溯', () => {
+  const error = runDebInstall({
+    status: 126,
+    stdout: 'dpkg: 正在处理 corner (0.0.34) ...\n',
+    stderr: 'Error executing command as another user: Request dismissed\n'
+  })
+
+  assert.equal(error.pkexecCannotElevate, false)
+  assert.match(formatUpdateError(error), /取消/)
+})
+
+test('pkexec 127 且 setuid 缺失时提示当前进程无法提权', () => {
+  const error = runDebInstall({ status: 127, stderr: 'pkexec must be setuid root\n' })
+
+  assert.equal(error.pkexecCannotElevate, true)
+  const message = formatUpdateError(error)
+  assert.match(message, /当前进程无法提权/)
+  assert.match(message, /手动安装/)
+  assert.ok(message.includes('Command pkexec exited with code 127'))
+})
+
+test('普通 pkexec 127 不被误判为 setuid 诊断', () => {
+  const error = runDebInstall({
+    status: 127,
+    stderr: 'Error executing command as another user: Not authorized\n'
+  })
+
+  assert.equal(error.pkexecCannotElevate, false)
+  const message = formatUpdateError(error)
+  assert.match(message, /未能获得管理员授权/)
+  assert.doesNotMatch(message, /当前进程无法提权/)
+})
+
+test('Deb 安装成功后不自动重启应用', () => {
+  const { updater, errors } = startDebInstall()
+  spawnStub.result = { status: 0, stdout: '正在设置 corner (0.0.34) ...\n', stderr: '' }
+
+  assert.equal(updater.doInstall(installOptions), true)
+  assertSinglePkexecCall()
+  assert.equal(errors.length, 0)
+  assert.equal(relaunchCalls.length, 0, '安装成功后由用户手动重新打开应用')
 })

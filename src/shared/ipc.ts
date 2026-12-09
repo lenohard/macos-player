@@ -41,6 +41,7 @@ export const IPC_CHANNELS = {
   updateCheck: 'update:check',
   updateDownload: 'update:download',
   updateInstall: 'update:install',
+  updateOpenReleases: 'update:openReleases',
   cliInstall: 'cli:install',
   libraryExport: 'library:export',
   libraryImport: 'library:import',
@@ -377,6 +378,9 @@ export interface UpdateSnapshot {
   error: string | null
   progress: number | null
   info: UpdateReleaseInfo | null
+  logPath?: string
+  manualInstallCommand?: string
+  relaunchOnInstall?: boolean
 }
 
 export interface TrackContextMenuRequest {
@@ -518,6 +522,7 @@ export interface IPCApi {
   updateCheck(): Promise<UpdateSnapshot>
   updateDownload(): Promise<UpdateSnapshot>
   updateInstall(): Promise<boolean>
+  updateOpenReleases(): Promise<void>
   /** 安装桌面 `corner` 命令行到用户目录，返回安装路径。 */
   cliInstall(): Promise<string>
   libraryExport(): Promise<string | null>
