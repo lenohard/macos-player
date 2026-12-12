@@ -1,5 +1,4 @@
-import { createReadStream } from 'node:fs'
-import { stat } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { extname, join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -19,21 +18,26 @@ export async function serveWebAsset(pathname: string, req: IncomingMessage, res:
     res.writeHead(404).end()
     return
   }
-  const file = join(renderer, asset)
-  const info = await stat(file).catch(() => null)
-  if (!info?.isFile()) {
-    res.writeHead(404).end()
+  // Electron's ASAR open/createReadStream caches paths to extracted temp files.
+  // macOS can purge them while the service is running; readFile reads the archive directly.
+  let bytes: Buffer
+  try {
+    bytes = await readFile(join(renderer, asset))
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    const missing = code === 'ENOENT' || code === 'ENOTDIR' || code === 'EISDIR'
+    if (!missing || asset === 'web.html') console.error('[Corner Web] asset read failed:', asset, error)
+    res.writeHead(missing ? 404 : 500, { 'Cache-Control': 'no-store' }).end()
     return
   }
   res.writeHead(200, {
     'Content-Type': STATIC_TYPES[extname(asset)],
-    'Content-Length': info.size,
+    'Content-Length': bytes.length,
     'Cache-Control': asset.startsWith('assets/') ? 'private, max-age=31536000, immutable' : 'no-cache',
     'Content-Security-Policy': `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: ${COVER_IMAGE_CSP}; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`,
     'X-Content-Type-Options': 'nosniff'
   })
-  if (req.method === 'HEAD') res.end()
-  else await pipeline(createReadStream(file), res)
+  res.end(req.method === 'HEAD' ? undefined : bytes)
 }
 
 export async function serveWebAudio(
