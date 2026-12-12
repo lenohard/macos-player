@@ -187,7 +187,10 @@ button.web-connection {
 
 .web-heading-actions {
   display: flex;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
   gap: 7px;
 }
 
@@ -850,7 +853,6 @@ button.web-connection {
 
 @media (max-width: 560px) {
   .web-page-heading:has(.web-heading-actions) { flex-wrap: wrap; }
-  .web-heading-actions { flex-wrap: wrap; }
 }
 
 @media (max-width: 350px) {
