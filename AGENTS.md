@@ -180,6 +180,7 @@ Detailed checklist and decisions: `local/task/progress.md` (may be gitignored by
 
 - 日常修复默认只改代码和做针对性验证，需要时用开发版验收。等用户明确确认发版后，再集中升版本、打包、走发布 CI、公证和发 Release。
 - **本地验收版默认直接安装并启动**（2026-12-05 用户明确）：用户要求打本地开发版验收时，构建成功后无需再次询问，安装为独立应用 `~/Applications/Corner UI Test.app` 并用 `open -n` 启动；绝不覆盖或替换 `/Applications/Corner.app`，也不要关闭正在运行的正式版。已有同名验收版时可更新该测试应用，但不要动正式版。
+- **备份只留一份**（2026-12-19 用户要求）：本机磁盘空间紧张，减少不必要的备份；确实需要备份时**只保留最新一份**，旧的先删再备份，不要累积历史快照（如 `~/opt/corner-web` 下部署产生的 `rollback-*` 目录和 `.corner-web-backup-*.app`，每个约 280MB）。
 
 - **不必照搬** [deepchat](~/projects/deepchat) 的 channel、releaseAssembly、updater-metadata-consumer；corner 用 **最小链路**：`electron-builder` + `electron-updater` + GitHub Releases。
 - **可对齐 deepchat 的主进程模式**：`autoDownload = false`、`autoInstallOnAppQuit = true`、`compare-versions` 过滤 `<=` 当前版、`quitAndInstall(false, true)`、releaseNotes/releaseDate 格式化。
