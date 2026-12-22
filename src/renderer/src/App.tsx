@@ -502,6 +502,17 @@ export default function App() {
       case 'playSingle':
         playTemporary(command.track)
         break
+      case 'appendQueue':
+        // 只往队尾追加，不动当前曲目、播放进度和播放状态。
+        if (command.tracks.length > 0) {
+          setTracks(queue => [...queue, ...command.tracks])
+          // 随机播放时把新曲目接在播放顺序末尾，不重新洗牌、不打乱接下来的曲目。
+          setPlayOrder(previous => {
+            if (!shuffle || previous.length !== tracks.length) return previous
+            return [...previous, ...command.tracks.map((_, index) => tracks.length + index)]
+          })
+        }
+        break
       case 'next':
         playNext()
         break

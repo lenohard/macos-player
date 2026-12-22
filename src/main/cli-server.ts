@@ -17,6 +17,8 @@ import { AutoIdentificationError, AutoIdentificationService } from './auto-ident
 import { SHARED_IDENTIFICATION_ROUTE, type SharedIdentification, type SharedIdentificationWeb } from './shared-identification'
 
 const RANDOM_PLAY_MAX = 500
+/** /queue/append 单次最多追加的随机曲目数量 */
+const RANDOM_APPEND_MAX = 10
 
 interface CliServerContext extends DownloadTrackDeps {
   songInfo: SongInfoService
@@ -619,7 +621,7 @@ async function handleRequest(
       return jsonReply(res, 200, { tracks })
     }
 
-    if (method === 'POST' && ['/play', '/toggle-play', '/next', '/prev', '/shuffle', '/repeat', '/volume', '/seek'].includes(path)) {
+    if (method === 'POST' && ['/play', '/queue/append', '/toggle-play', '/next', '/prev', '/shuffle', '/repeat', '/volume', '/seek'].includes(path)) {
       if (!desktop) return jsonReply(res, 409, { error: '网页端播放由当前浏览器控制。' })
       const reply = async (command: RemoteCommand, details = {}): Promise<void> => {
         if (!await desktop.sendCommand(command)) {
@@ -634,6 +636,16 @@ async function handleRequest(
       if (action) return await reply({ action })
 
       const body = await readJsonBody(req) as Record<string, unknown> | null
+      if (path === '/queue/append') {
+        const count = body?.random
+        if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > RANDOM_APPEND_MAX) {
+          return jsonReply(res, 400, { error: `无效的随机曲目数量（1-${RANDOM_APPEND_MAX}）。` })
+        }
+        const { tracks } = randomLibrarySample(ctx.library, 'all', count)
+        if (!tracks.length) return jsonReply(res, 404, { error: 'No tracks found' })
+        // 只追加到队列末尾，不改变当前曲目与播放状态（由渲染进程执行）。
+        return await reply({ action: 'appendQueue', tracks }, { appended: tracks.length })
+      }
       if (path === '/volume') {
         if (typeof body?.volume !== 'number' || !Number.isFinite(body.volume)) {
           return jsonReply(res, 400, { error: 'Provide volume (0..1)' })

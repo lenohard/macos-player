@@ -291,6 +291,9 @@ function formatHuman(data) {
   if (data.trackCount !== undefined && data.ok) {
     return `▶ Playing (${data.trackCount} tracks)`
   }
+  if (data.appended !== undefined && data.ok) {
+    return `Appended ${data.appended} tracks to the queue`
+  }
 
   // status with playback info
   if (data.ok !== undefined && data.running) {
@@ -339,6 +342,7 @@ const WEB_UNSUPPORTED = new Map([
   ['volume', '播放控制由浏览器播放页负责'],
   ['seek', '播放控制由浏览器播放页负责'],
   ['play', '播放控制由浏览器播放页负责'],
+  ['queue', '播放控制由浏览器播放页负责'],
   ['events', '网页版不提供播放事件流'],
   ['library', '网页版的音乐库更新（/libraries/update）暂未开放']
 ])
@@ -395,6 +399,7 @@ Desktop only (rejected when --web is given):
   corner play --track-id <id>             play a single track
   corner play --query <query>             search & play first match
   corner play --random [count]            play random tracks (default 20)
+  corner queue append --random <count>    append random tracks to the queue (count: 1-10)
   corner events                           stream playback events (SSE)
   corner libraries                        list imported cloud libraries
   corner library update <rootPath>        rescan one imported library
@@ -530,6 +535,19 @@ async function main() {
           console.error('Usage: corner play --playlist-id <id> | --track-id <id> | --query <query> | --random [count]')
           process.exit(1)
         }
+        break
+      }
+      case 'queue': {
+        const [sub, ...subArgs] = flags
+        const randomIdx = subArgs.indexOf('--random')
+        const rawCount = randomIdx >= 0 ? subArgs[randomIdx + 1] : undefined
+        const count = rawCount === undefined || rawCount === '' ? NaN : Number(rawCount)
+        if (sub !== 'append' || !Number.isInteger(count) || count < 1 || count > 10) {
+          console.error('Usage: corner queue append --random <count>   (count: 1-10)')
+          process.exit(1)
+        }
+        const data = await request('/queue/append', 'POST', { random: count })
+        print(data, useJson)
         break
       }
       case 'toggle': {

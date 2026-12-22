@@ -80,6 +80,7 @@ export const UPDATE_STATUS_CHANNEL = 'update:status'
 export type RemoteCommand = (
   | { action: 'play'; tracks: Track[] }
   | { action: 'playSingle'; track: Track }
+  | { action: 'appendQueue'; tracks: Track[] }
   | { action: 'next' }
   | { action: 'prev' }
   | { action: 'togglePlay' }

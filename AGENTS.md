@@ -112,6 +112,7 @@ Endpoints (all JSON):
 | DELETE | `/playlists/:id/tracks/:trackId` | remove track |
 | GET | `/search?q=&limit=` | search tracks |
 | POST | `/play` | `{playlistId\|trackId\|query\|random}` |
+| POST | `/queue/append` | desktop-only: append `{random:1..10}` tracks to the end of the current queue without interrupting playback → `{ok, appended}` |
 | POST | `/toggle-play` `/next` `/prev` `/shuffle` `/repeat` | transport |
 | POST | `/volume` | `{volume:0..1}` |
 | POST | `/seek` | `{positionSec}` absolute or `{offsetSec}` relative |
