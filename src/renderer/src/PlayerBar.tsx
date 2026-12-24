@@ -14,7 +14,12 @@ export interface PlayerBarHandle {
   seek(positionSec: number): void
 }
 
+export type PlayerIcon = 'shuffle' | 'repeat' | 'repeat-1' | 'skip-back' | 'play' | 'pause' | 'skip-forward' | 'heart' | 'plus'
+
 interface PlayerBarProps {
+  renderIcon?: (name: PlayerIcon) => React.ReactNode
+  coverFallbackClassName?: string
+  artistFallback?: string
   tracks: Track[]
   currentIndex: number
   currentTrack?: Track
@@ -90,6 +95,9 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
   onToggleFavorite,
   onOpenDetail,
   autoIdentifyFeedback,
+  renderIcon,
+  coverFallbackClassName,
+  artistFallback = '云盘音乐',
   identification
 }: PlayerBarProps, ref) {
   const audioRef = useRef<HTMLAudioElement>(null)
@@ -313,12 +321,11 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
             }
           }}
         >
-          {identification ? (
-            <CoverImage src={displayTrack?.coverUrl} className="cover-placeholder player-cover" alt="" />
-          ) : <div className="cover-placeholder" aria-hidden="true">♪</div>}
+          <CoverImage src={displayTrack?.coverUrl} className="cover-placeholder player-cover"
+            fallbackClassName={coverFallbackClassName} alt="" />
           <div className="now-playing-text">
             <strong>{displayTrack?.title ?? '未在播放'}</strong>
-            <span>{playbackError ?? displayTrack?.artist ?? (currentTrack ? '云盘音乐' : '选择音乐开始播放')}
+            <span>{playbackError ?? displayTrack?.artist ?? (currentTrack ? artistFallback : '选择音乐开始播放')}
               {identificationFeedback && <span role="status" aria-live="polite"> · {identificationFeedback}</span>}
             </span>
           </div>
@@ -334,7 +341,7 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
             aria-label="随机播放"
             title="随机播放"
           >
-            ⤮
+            {renderIcon?.('shuffle') ?? '⤮'}
           </button>
           <button
             className={`icon-button ${repeatMode !== 'off' ? 'active-toggle' : ''}`}
@@ -343,7 +350,7 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
             aria-label="循环模式"
             title={repeatMode === 'off' ? '不循环' : repeatMode === 'all' ? '列表循环' : '单曲循环'}
           >
-            {repeatMode === 'one' ? '1' : '↻'}
+            {renderIcon?.(repeatMode === 'one' ? 'repeat-1' : 'repeat') ?? (repeatMode === 'one' ? '1' : '↻')}
           </button>
           <button
             className="icon-button"
@@ -352,7 +359,7 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
             aria-label="上一首"
             title="上一首"
           >
-            ‹
+            {renderIcon?.('skip-back') ?? '‹'}
           </button>
           <button
             className="play-button"
@@ -361,7 +368,7 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
             aria-label={isPlaying ? '暂停' : '播放'}
             title={isPlaying ? '暂停' : '播放'}
           >
-            {isPlaying ? 'Ⅱ' : '▶'}
+            {renderIcon?.(isPlaying ? 'pause' : 'play') ?? (isPlaying ? 'Ⅱ' : '▶')}
           </button>
           <button
             className="icon-button"
@@ -370,7 +377,7 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
             aria-label="下一首"
             title="下一首"
           >
-            ›
+            {renderIcon?.('skip-forward') ?? '›'}
           </button>
           <button
             className={`icon-button favorite-button ${isFavorite ? 'active-toggle' : ''}`}
@@ -379,7 +386,7 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
             aria-label={isFavorite ? '取消收藏' : '收藏'}
             title={isFavorite ? '取消收藏' : '收藏'}
           >
-            {isFavorite ? '♥' : '♡'}
+            {renderIcon?.('heart') ?? (isFavorite ? '♥' : '♡')}
           </button>
           <div className="add-to-playlist">
             <button
@@ -389,7 +396,7 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
               title="添加到歌单"
               onClick={() => setShowPlaylistMenu(open => !open)}
             >
-              ＋
+              {renderIcon?.('plus') ?? '＋'}
             </button>
             {showPlaylistMenu && currentTrack && (
               <div className="playlist-menu" role="menu">
