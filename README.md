@@ -82,9 +82,13 @@ Corner Web 的「设置」页可以开启「自动音频识别」（默认关闭
 
 ```bash
 corner search '泡沫' --json                       # 桌面曲库（含已导入的网盘）
-corner library update '<已导入的网盘根目录>' --json  # 桌面网盘同步
+corner libraries --json                            # 查看已导入的网盘目录和上次同步状态
+corner library update --all --json                 # Agent 顺序更新全部已导入的桌面网盘目录
+corner library update '<已导入的网盘根目录>' --json  # 只更新一个目录
 corner --web playlists --json                      # 网页曲库
 ```
+
+`corner library update --all --json` 等待每个目录更新完成，返回 `ok` 和逐目录 `results`，包含来源、路径及扫描、新增、更新和移除数量。单个目录失败会继续处理其余目录，最终退出码为 1。不同网盘的同名根目录会跳过并报错，避免更新错误的网盘。没有已导入目录时返回空列表。此命令仅更新桌面曲库索引，不下载音频。
 
 Agent 创建与编辑歌单（封面、描述可选；网页曲库全程加 `--web`，与 Corner Web 同一份数据）：
 

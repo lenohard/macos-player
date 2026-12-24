@@ -174,6 +174,27 @@ async function request(path, method = 'GET', body = null) {
   return data
 }
 
+async function updateAllLibraries() {
+  const { libraries } = await request('/libraries')
+  const results = []
+  // 已安装的桌面版按路径选库。两个网盘同名时不能让它重复更新第一个库。
+  const paths = libraries.map(({ rootPath }) => rootPath.replace(/\/+$/, '') || '/')
+  for (const [index, { sourceId, rootPath }] of libraries.entries()) {
+    const path = paths[index]
+    if (paths.indexOf(path) !== paths.lastIndexOf(path)) {
+      results.push({ sourceId, rootPath, ok: false, error: '多个网盘使用此路径，请在桌面版分别更新。' })
+      continue
+    }
+    try {
+      const changes = await request('/libraries/update', 'POST', { rootPath })
+      results.push({ sourceId, ...changes, ok: true })
+    } catch (error) {
+      results.push({ sourceId, rootPath, ok: false, error: error.message })
+    }
+  }
+  return { ok: results.every(result => result.ok), results }
+}
+
 function isJsonFlag(arg) {
   return arg === '--json' || arg === '-j'
 }
@@ -299,6 +320,13 @@ function formatHuman(data) {
   // single playlist summary (create/rename result)
   if (data.name !== undefined && data.trackCount !== undefined && data.id !== undefined) {
     return `${data.name} (${data.trackCount} tracks, id: ${data.id})`
+  }
+
+  if (Array.isArray(data.results)) {
+    if (data.results.length === 0) return '没有已导入的网盘音乐库。'
+    return data.results.map(r => `[${r.sourceId}] ${r.rootPath} ` + (r.ok
+      ? `扫描 ${r.scanned} · 新增 ${r.added} · 更新 ${r.updated} · 移除 ${r.removed}`
+      : `失败：${r.error}`)).join('\n')
   }
 
   // source list
@@ -444,6 +472,7 @@ Desktop only (rejected when --web is given):
   corner events                           stream playback events (SSE)
   corner libraries                        list imported cloud libraries
   corner library update <rootPath>        rescan one imported library
+  corner library update --all [--json]    rescan all imported cloud libraries in order
 
 Each target has its own discovery files, so commands never switch library silently
 (CORNER_ENDPOINT_DIR, used for isolated testing, overrides the directory itself for both):
@@ -524,9 +553,14 @@ async function main() {
         const [sub, ...subArgs] = flags
         switch (sub) {
           case 'update': {
-            if (subArgs.length === 0) {
-              console.error('Usage: corner library update <rootPath>')
-              process.exit(1)
+            if (subArgs.length === 1 && subArgs[0] === '--all') {
+              const summary = await updateAllLibraries()
+              print(summary, useJson)
+              if (!summary.ok) process.exitCode = 1
+              break
+            }
+            if (!subArgs.length || subArgs.some(arg => arg.startsWith('--'))) {
+              throw new Error('Usage: corner library update <rootPath> | --all [--json]')
             }
             const data = await request('/libraries/update', 'POST', { rootPath: subArgs.join(' ') })
             print(data, useJson)

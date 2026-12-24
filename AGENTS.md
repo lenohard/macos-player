@@ -93,6 +93,8 @@ When adding features: extend **shared types first**, then main handler, preload,
 
 ## CLI REST API
 
+桌面网盘更新可由 Agent 调用 `corner library update --all --json`。只更新指定目录时先用 `corner libraries --json` 查已导入路径，再执行 `corner library update "<rootPath>" --json`。检查退出码和逐库 `results`，遇到部分失败只重试失败的目录。同名跨网盘路径需在桌面版按来源分别更新。不要加 `--web`。
+
 `src/main/cli-server.ts` runs separately in the desktop app and Corner Web. `corner` defaults to the desktop library and can start the app; `corner --web` selects the independently running Web library. Desktop discovery files (`cli-port`, `cli-token`) are in `userData/desktop-cli/`; Web keeps its files under `~/Library/Application Support/corner/`. Both listeners bind to `127.0.0.1`, require a token except for `/health`, and report `mode: 'desktop' | 'web'` on `/health` and `/status`. The CLI verifies the mode and never falls back. Share Hub uses only the Web discovery directory and proxies an explicit allowlist.
 
 Endpoints (all JSON):

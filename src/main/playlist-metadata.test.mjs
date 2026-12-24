@@ -129,12 +129,12 @@ async function waitForFile(path, timeoutMs = 5000) {
 }
 
 /** 启动真实 cli-server；mode 由是否传 desktop ctx 决定（与 src/main/web-service.ts 一致）。 */
-async function startServer({ endpointDir, dataDir, mode }) {
+async function startServer({ endpointDir, dataDir, mode, resyncLibrary = async () => { throw new Error('unused') } }) {
   const db = openDb(dataDir)
   const library = new LibraryService(db)
   const ctx = { library, endpointDir, songInfo: {} }
   if (mode === 'desktop') {
-    ctx.desktop = { sendCommand: async () => true, resyncLibrary: async () => { throw new Error('unused') }, onLibraryChanged: () => {} }
+    ctx.desktop = { sendCommand: async () => true, resyncLibrary, onLibraryChanged: () => {} }
   }
   const stopFn = startCliServer(ctx)
   const port = Number(await waitForFile(join(endpointDir, 'cli-port')))
@@ -193,6 +193,43 @@ function jsonCli(res, label) {
   assert.ok(res.json, `${label} --json 应输出可解析 JSON: ${res.stdout}`)
   return res.json
 }
+
+test('桌面 CLI 顺序更新网盘目录，汇报部分失败并跳过歧义路径', async t => {
+  const home = tempRoot()
+  const opts = { home, endpointDir: join(home, 'desktop-cli'), dataDir: join(home, 'library') }
+  mkdirSync(opts.dataDir)
+  const calls = []
+  const server = await startServer({ ...opts, mode: 'desktop', async resyncLibrary(rootPath) {
+    calls.push(rootPath)
+    if (rootPath === '/失败') throw new Error('同步失败')
+    return { rootPath, playlistId: 'demo', scanned: 5, added: 2, updated: 1, removed: 0 }
+  } })
+  t.after(() => { server.stop(); rmSync(home, { recursive: true, force: true }) })
+  const all = ['library', 'update', '--all', '--json']
+  assert.deepEqual(jsonCli(await runCli(all, opts), '空库'), { ok: true, results: [] })
+  const add = (source, path) => server.library.upsertLibraryRoot(source, path, server.library.createPlaylist(path).id)
+  add('baidu', '/我的 音乐')
+  add('quark', '/WebDAV')
+  const { ok, results } = jsonCli(await runCli(all, opts), '多网盘')
+  assert.equal(ok, true)
+  assert.deepEqual(calls.splice(0), ['/我的 音乐', '/WebDAV'])
+  assert.deepEqual(results.map(r => [r.sourceId, r.scanned, r.added, r.updated, r.removed]),
+    [['baidu', 5, 2, 1, 0], ['quark', 5, 2, 1, 0]])
+  add('baidu', '/失败')
+  add('quark', '/我的 音乐')
+  const partial = await runCli(all, opts)
+  assert.equal(partial.status, 1)
+  const summary = JSON.parse(partial.stdout)
+  assert.equal(summary.ok, false)
+  assert.equal(summary.results.filter(r => !r.ok).length, 3)
+  assert.deepEqual(calls.splice(0), ['/失败', '/WebDAV'])
+  for (const args of [['--web', ...all], [...all, '/WebDAV'], ['library', 'update', '--al']]) {
+    assert.equal((await runCli(args, opts)).status, 1)
+  }
+  assert.deepEqual(calls, [])
+  jsonCli(await runCli(['library', 'update', '/WebDAV', '--json'], opts), '单库')
+  assert.deepEqual(calls, ['/WebDAV'])
+})
 
 function rawDb(dataDir) {
   return new DatabaseSync(join(dataDir, 'library.sqlite'))
