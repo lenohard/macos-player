@@ -46,9 +46,9 @@ function metadata(path, overrides = {}) {
     intro: 'Introduction', lyrics: 'Lyrics', lyricsBilingual: [], source: 'local', model: 'test', found: true, ...overrides }
 }
 
-test('V7 AI identification, manual overrides and identified pagination', async t => {
+test('AI identification, manual overrides and identified pagination on current schema', async t => {
   const { db, library, track } = fixture(t)
-  assert.equal(db.prepare('SELECT version FROM schema_meta').get().version, 7)
+  assert.equal(db.prepare('SELECT version FROM schema_meta').get().version, 8)
   track('one', '/music/one.mp3')
   track('two', '/music/two.mp3')
   library.applyAiIdentification('one', { title: 'Recognized', artist: 'AI artist', album: 'AI album', coverUrl: cover })
@@ -111,13 +111,15 @@ test('invalid edits fail without changing the track; unsupported AI cover is ign
   assert.deepEqual(library.getTrackDetail('one'), before)
 })
 
-test('populated V6 migrates only matching successful track-bound tasks', t => {
+test('populated V6 migrates through V8 with only matching successful track-bound tasks', t => {
   const base = mkdtempSync(join(tmpdir(), 'corner-song-meta-v6-'))
   process.env.CORNER_DATA_DIR = join(base, 'data')
   let db = openLibraryDatabase()
   t.after(() => { db.close(); rmSync(base, { recursive: true, force: true }) })
-  // Reconstruct V6 using the normal schema, removing exactly the V7 additions.
+  // Reconstruct V6 using the normal schema, removing both V7 and V8 additions.
   db.exec(`
+    ALTER TABLE playlists DROP COLUMN cover_url;
+    ALTER TABLE playlists DROP COLUMN description;
     ALTER TABLE tracks DROP COLUMN ai_identified_at;
     ALTER TABLE tracks DROP COLUMN manual_song_fields;
     ALTER TABLE tracks DROP COLUMN manual_lyrics;
@@ -142,7 +144,10 @@ test('populated V6 migrates only matching successful track-bound tasks', t => {
   db.close()
   db = openLibraryDatabase()
   const library = new LibraryService(db)
-  assert.equal(db.prepare('SELECT version FROM schema_meta').get().version, 7)
+  assert.equal(db.prepare('SELECT version FROM schema_meta').get().version, 8)
+  const playlistColumns = db.prepare('PRAGMA table_info(playlists)').all().map(column => column.name)
+  assert.ok(playlistColumns.includes('cover_url'))
+  assert.ok(playlistColumns.includes('description'))
   assert.equal(library.getTrackDetail('matched').identifiedAt, 20)
   assert.equal(library.getTrackDetail('matched').identificationSource, 'ai')
   assert.equal(library.getTrackDetail('matched').mbRecordingId, null)

@@ -4,7 +4,8 @@ import ActionNotice, { problemHint } from '../ActionNotice'
 import AiSearchCenter from '../AiSearchCenter'
 import AiTrackPicker from '../AiTrackPicker'
 import AppDialog from '../AppDialog'
-import PlayerBar, { type PlayerBarHandle } from '../PlayerBar'
+import CoverImage from '../CoverImage'
+import PlayerBar, { type PlayerBarHandle, type PlayerIcon } from '../PlayerBar'
 import TrackDetail from '../TrackDetail'
 import useSongInfoTasks from '../useSongInfoTasks'
 import { createCornerWebApi, type WebPlaylistSummary } from './api'
@@ -53,6 +54,13 @@ function orderedIndexes(length: number, currentIndex: number, shuffled: boolean)
   return currentIndex >= 0 ? [currentIndex, ...rest] : rest
 }
 
+// Keep the same sleeve when a track moves between the library and queue.
+function sleeveClass(id: string): string {
+  let hash = 0
+  for (const char of id) hash = Math.imul(31, hash) + char.charCodeAt(0)
+  return `web-sleeve sleeve-${(hash >>> 0) % 6}`
+}
+
 function TrackList({ tracks, currentTrack, isPlaying, noMatchIds, onPlay, onDetail, queueRows }: {
   tracks: Track[]
   currentTrack?: Track
@@ -72,17 +80,21 @@ function TrackList({ tracks, currentTrack, isPlaying, noMatchIds, onPlay, onDeta
             <button type="button" className="web-track-play" onClick={() => onPlay(index)}
               aria-label={`播放 ${track.title}`}
               aria-describedby={!track.identified && noMatchIds.has(track.id) ? `no-match-${track.id}-${index}` : undefined}>
-              <span className="web-track-symbol" aria-hidden="true">{active && isPlaying ? '▶' : index + 1}</span>
+              <span className="web-track-symbol" aria-hidden="true">{index + 1}</span>
+              <span className="web-artwork">
+                <CoverImage src={track.coverUrl} className="web-cover" fallbackClassName={sleeveClass(track.id)} loading="lazy" />
+                {active && isPlaying && <WebIcon name="play" />}
+              </span>
               <span className="web-track-copy">
-                <strong>{track.title}</strong>
-                <span>{track.artist || '未知艺术家'}</span>
+                <strong title={track.title}>{track.title}</strong>
+                {track.artist && <span title={track.artist}>{track.artist}</span>}
               </span>
               {track.identified ? <span className="track-flag" title="已通过 MusicBrainz 或 AI 识别">已识别</span>
                 : noMatchIds.has(track.id) && <span className="track-flag web-track-no-match" id={`no-match-${track.id}-${index}`} title="自动识别未找到匹配">未匹配</span>}
               <time>{formatDuration(track.durationSec)}</time>
             </button>
             <button type="button" className="web-track-detail" onClick={() => onDetail(track)}
-              aria-label={`查看 ${track.title} 详情`}>详情</button>
+              aria-label={`查看 ${track.title} 详情`} title="查看详情"><WebIcon name="info" /></button>
           </li>
         )
       })}
@@ -92,14 +104,14 @@ function TrackList({ tracks, currentTrack, isPlaying, noMatchIds, onPlay, onDeta
 
 const NAV_ITEMS = [
   { tab: 'library', label: '音乐库', icon: 'music-note' },
-  { tab: 'queue', label: '播放列表', icon: null },
+  { tab: 'queue', label: '播放列表', icon: 'list-video' },
   { tab: 'playlists', label: '歌单', icon: 'list-music' },
   { tab: 'ai', label: 'AI', icon: 'sparkles' },
   { tab: 'settings', label: '设置', icon: 'settings' }
-] as const satisfies readonly { tab: Tab; label: string; icon: string | null }[]
+] as const satisfies readonly { tab: Tab; label: string; icon: string }[]
 
 function WebIcon({ name, className = '' }: {
-  name: NonNullable<typeof NAV_ITEMS[number]['icon']> | 'search' | 'refresh-cw'
+  name: typeof NAV_ITEMS[number]['icon'] | 'search' | 'refresh-cw' | 'info' | PlayerIcon
   className?: string
 }) {
   return <span className={`web-icon web-icon-${name} ${className}`} aria-hidden="true" />
@@ -586,11 +598,42 @@ export default function WebApp() {
 
   function renderLibrary() {
     return (
-      <section className="web-page" aria-labelledby="web-library-title">
+      <section className="web-page web-library" aria-labelledby="web-library-title">
         <div className="web-page-heading">
-          <div><p className="web-eyebrow">YOUR MUSIC</p><h1 id="web-library-title">音乐库</h1>
-            <p>{libraryTotal} 首曲目{loadedQuery && ` · “${loadedQuery}”的搜索结果`}</p></div>
+          <div><h1 id="web-library-title">音乐库</h1></div>
           <div className="web-heading-actions">
+            <button type="button" className="quiet-button" disabled={libraryLoading && !loadedQuery}
+              onClick={() => { setRandomError(null); setRandomResult(null); setShowRandomPicker(true) }}>
+              <WebIcon name="shuffle" />随机播放
+            </button>
+            <button type="button" className="primary-button" disabled={libraryTracks.length === 0}
+              title="播放已加载的曲目" onClick={() => startQueue(libraryTracks, 0)}>
+              <WebIcon name="play" />播放{libraryTracks.length > 0 && ` ${libraryTracks.length} 首`}
+            </button>
+          </div>
+        </div>
+        <div className="web-library-tools">
+          <label className="web-search">
+            <WebIcon name="search" />
+            <span className="web-sr-only">搜索音乐库</span>
+            <input type="search" value={query} placeholder="搜索歌名或艺术家" onChange={event => setQuery(event.target.value)} />
+            {query && <button type="button" aria-label="清除搜索" onClick={() => setQuery('')}>×</button>}
+          </label>
+          <div className="filter-chips" role="group" aria-label="识别状态筛选">
+            {([['all', '全部'], ['identified', '已识别'], ['unidentified', '未识别']] as const).map(([value, label]) => (
+              <button key={value} type="button" aria-pressed={identifiedFilter === value}
+                onClick={() => {
+                  identifiedFilterRef.current = value
+                  setIdentifiedFilter(value)
+                  setLibraryReload(current => current + 1)
+                }}>{label}</button>
+            ))}
+          </div>
+        </div>
+        <div className="web-list-status">
+          <span role="status">{libraryLoading ? (query.trim() !== loadedQuery ? '正在搜索…' : '正在载入…')
+            : !libraryError && `已加载 ${libraryTracks.length} / ${libraryTotal.toLocaleString()} 首`}</span>
+          <div className="web-library-management" role="group" aria-label="音乐库管理">
             <button type="button" className="quiet-button web-auto-review-button"
               data-testid="auto-identification-review"
               aria-label={`未能确定（${autoIdentification.state.pending.length}）`}
@@ -609,38 +652,17 @@ export default function WebApp() {
               }}>
               未匹配 <span>{noMatchTracks?.length ?? 0}</span>
             </button>
-            <button type="button" className="quiet-button" disabled={libraryLoading || rescanning}
-              onClick={() => void rescanLibrary()}>{rescanning ? '扫描中…' : '更新音乐库'}</button>
-            <button type="button" className="quiet-button" disabled={libraryLoading && !loadedQuery}
-              onClick={() => { setRandomError(null); setRandomResult(null); setShowRandomPicker(true) }}>随机播放</button>
-            <button type="button" className="primary-button" disabled={libraryTracks.length === 0}
-              onClick={() => startQueue(libraryTracks, 0)}>播放已加载</button>
+            <button type="button" className="quiet-button web-rescan" disabled={libraryLoading || rescanning}
+              aria-label={rescanning ? '扫描中' : '更新音乐库'} title="更新音乐库" onClick={() => void rescanLibrary()}>
+              <WebIcon name="refresh-cw" className={rescanning ? 'is-spinning' : ''} />
+              <span>{rescanning ? '扫描中…' : '更新音乐库'}</span>
+            </button>
           </div>
         </div>
-        <div className="filter-chips" role="group" aria-label="识别状态筛选">
-          {([['all', '全部'], ['identified', '已识别'], ['unidentified', '未识别']] as const).map(([value, label]) => (
-            <button key={value} type="button" aria-pressed={identifiedFilter === value}
-              onClick={() => {
-                identifiedFilterRef.current = value
-                setIdentifiedFilter(value)
-                setLibraryReload(current => current + 1)
-              }}>{label}</button>
-          ))}
-        </div>
-        <label className="web-search">
-          <WebIcon name="search" />
-          <span className="web-sr-only">搜索音乐库</span>
-          <input type="search" value={query} placeholder="搜索歌名或艺术家" onChange={event => setQuery(event.target.value)} />
-          {query && <button type="button" aria-label="清除搜索" onClick={() => setQuery('')}>×</button>}
-        </label>
         {libraryError && <ActionNotice title="暂时无法读取音乐库" message="Corner Web 服务可能未运行，或网络连接中断。"
           action={{ label: '重试', run: retryConnection }} />}
         {libraryTracks.length > 0 ? (
           <>
-            <div className="web-list-status" role="status">
-              <span>{libraryLoading && query.trim() !== loadedQuery ? '正在搜索…' : `已加载 ${libraryTracks.length} / ${libraryTotal} 首`}</span>
-              <span>点按曲目即可播放</span>
-            </div>
             <TrackList tracks={libraryTracks} currentTrack={currentTrack} isPlaying={isPlaying} noMatchIds={noMatchIds}
               onPlay={index => startQueue(libraryTracks, index)} onDetail={setDetailTrack} />
             {libraryTracks.length < libraryTotal && (
@@ -653,8 +675,8 @@ export default function WebApp() {
         ) : libraryLoading ? (
           <div className="web-empty" role="status"><span className="web-spinner" />正在读取音乐库…</div>
         ) : !libraryError ? (
-          <div className="web-empty"><span aria-hidden="true">♪</span><h2>{query ? '没有匹配的曲目' : '音乐库还是空的'}</h2>
-            <p>{query ? '试试更短的关键词。' : '请检查服务器音乐目录是否挂载并完成扫描。'}</p></div>
+          <div className="web-empty"><span aria-hidden="true">♪</span><h2>{query || identifiedFilter !== 'all' ? '没有匹配的曲目' : '音乐库还是空的'}</h2>
+            <p>{query || identifiedFilter !== 'all' ? '试试其他关键词或筛选条件。' : '请检查服务器音乐目录是否挂载并完成扫描。'}</p></div>
         ) : null}
       </section>
     )
@@ -832,9 +854,9 @@ export default function WebApp() {
   }
 
   return (
-    <div className="web-shell" data-testid="web-shell">
+    <div className="web-shell" data-testid="web-shell" data-has-track={!!currentTrack}>
       <header className="web-header">
-        <div className="web-brand"><img src="./corner-logo.png" alt="" /><strong>Corner Web</strong><span>音乐，随身听</span></div>
+        <div className="web-brand"><img src="./corner-logo.png" alt="" /><strong>Corner <span>Web</span></strong></div>
         {connection === 'offline' ? (
           <button type="button" className="web-connection is-offline" data-testid="connection" onClick={retryConnection}>
             <span />离线 · 重试
@@ -850,7 +872,7 @@ export default function WebApp() {
         {NAV_ITEMS.map(({ tab, label, icon }) => (
           <button type="button" key={tab} data-testid={`nav-${tab}`} aria-current={activeTab === tab && !detailTrack ? 'page' : undefined}
             className={activeTab === tab ? 'is-active' : ''} onClick={() => { setActiveTab(tab); setDetailTrack(null) }}>
-            {icon ? <WebIcon name={icon} /> : <span className="web-nav-queue-symbol" aria-hidden="true">▶</span>}
+            <WebIcon name={icon} />
             <span>{label}</span>
           </button>
         ))}
@@ -891,6 +913,9 @@ export default function WebApp() {
 
       <PlayerBar
         ref={playerRef}
+        renderIcon={name => <WebIcon name={name} />}
+        coverFallbackClassName={currentTrack && sleeveClass(currentTrack.id)}
+        artistFallback="Corner Web"
         tracks={queue}
         currentIndex={currentIndex}
         currentTrack={currentTrack}

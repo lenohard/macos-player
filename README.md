@@ -97,6 +97,8 @@ corner --web playlists --json                      # 列表含 coverUrl / descri
 
 封面只接受受信任站点的 HTTPS 地址（coverartarchive.org、archive.org、*.mzstatic.com、upload.wikimedia.org），名称最多 200 字、描述最多 2000 字；`--clear-cover` / `--clear-description` 清除对应字段。等价 REST：`POST /playlists`、`PATCH /playlists/:id`（`Authorization: Bearer <cli-token>`，端口与 token 见 `~/Library/Application Support/corner/` 下的 `cli-port`、`cli-token`）。
 
+歌单元数据升级会将曲库迁移至 schema v8（仅新增列，保留原歌单与曲目关联）。首次启动新版本前，请用 SQLite 在线备份 API 生成一致快照，只保留最新一份；不要裸复制运行中的数据库和 WAL/SHM。旧版 schema-v7 应用会拒绝 v8 曲库，不能只回滚应用包；恢复升级前快照会丢失升级后的写入。Share Hub 还需允许 `GET/PATCH /playlists/:id`，无需开放 `PUT` 或其它接口。
+
 两边均可管理各自的歌单、收藏和检索任务。播放控制和网盘同步仅支持桌面；网页版在浏览器内播放，本地曲库在后台自动扫描。开发版中可用 CLI 预览和保存识别候选；两条命令的目标曲库必须相同（网页两条都加 `--web`）：
 
 ```bash
