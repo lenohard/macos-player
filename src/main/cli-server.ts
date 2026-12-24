@@ -7,7 +7,7 @@ import { LocalTrackFileError } from './local-track-file'
 import type { LocalLibraryScanResult } from './local-library-scan'
 import { FingerprintError, acoustidKeySet, acoustidKeyStatus } from './acoustid'
 import { identifyMethod, identifyTrack } from './track-identification'
-import type { BaiduImportResult, PlaybackState, RemoteCommand, Track, TrackEditInput, TrackIdentification } from '../shared/ipc'
+import type { BaiduImportResult, PlaybackState, PlaylistMetadataInput, PlaylistUpdateInput, RemoteCommand, Track, TrackEditInput, TrackIdentification } from '../shared/ipc'
 import type { SongInfoService } from './song-info'
 import { downloadTrack, type DownloadTrackDeps } from './download'
 import { audioContentType, streamLocalAudio } from './track-stream'
@@ -206,6 +206,14 @@ function parseIdentification(value: unknown): TrackIdentification | null {
     title: text('title'),
     artist: text('artist')
   }
+}
+
+/** 只取请求体里显式出现的元数据字段；省略的字段交给服务层保持不变。 */
+function playlistMetadataFrom(body: Record<string, unknown> | null): PlaylistMetadataInput {
+  const metadata: PlaylistMetadataInput = {}
+  if (body && 'coverUrl' in body) metadata.coverUrl = body.coverUrl as string | null
+  if (body && 'description' in body) metadata.description = body.description as string | null
+  return metadata
 }
 
 async function handleRequest(
@@ -545,8 +553,12 @@ async function handleRequest(
       const body = (await readJsonBody(req)) as Record<string, unknown> | null
       const name = typeof body?.name === 'string' ? body.name.trim() : ''
       if (!name) return jsonReply(res, 400, { error: '请输入歌单名称。' })
-      const created = ctx.library.createPlaylist(name)
-      return jsonReply(res, 201, created)
+      try {
+        const created = ctx.library.createPlaylist(name, playlistMetadataFrom(body))
+        return jsonReply(res, 201, created)
+      } catch (error) {
+        return jsonReply(res, 400, { error: error instanceof Error ? error.message : '创建歌单失败' })
+      }
     }
 
     // Playlist sub-resources: /playlists/:id, /playlists/:id/tracks[/:trackId]
@@ -562,12 +574,16 @@ async function handleRequest(
 
       if (method === 'PATCH' || method === 'PUT') {
         const body = (await readJsonBody(req)) as Record<string, unknown> | null
-        const name = typeof body?.name === 'string' ? body.name : ''
+        if (!ctx.library.listPlaylists().some(playlist => playlist.id === id)) {
+          return jsonReply(res, 404, { error: 'Playlist not found' })
+        }
+        const input: PlaylistUpdateInput = playlistMetadataFrom(body)
+        if (body && 'name' in body) input.name = body.name as string
         try {
-          const renamed = ctx.library.renamePlaylist(id, name)
-          return jsonReply(res, 200, renamed)
+          const updated = ctx.library.updatePlaylist(id, input)
+          return jsonReply(res, 200, updated)
         } catch (error) {
-          return jsonReply(res, 404, { error: error instanceof Error ? error.message : 'Playlist not found' })
+          return jsonReply(res, 400, { error: error instanceof Error ? error.message : '更新歌单失败' })
         }
       }
 

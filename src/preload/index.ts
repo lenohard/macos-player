@@ -26,7 +26,9 @@ import {
   type LibrarySource,
   type PlaybackQueueState,
   type PlaybackState,
+  type PlaylistMetadataInput,
   type PlaylistSummary,
+  type PlaylistUpdateInput,
   type SyncProgress,
   type Track,
   type TrackContextMenuAction,
@@ -89,8 +91,10 @@ const api: IPCApi = {
     return () => ipcRenderer.removeListener(LIBRARY_CHANGED_CHANNEL, handler)
   },
   playlistList: (): Promise<PlaylistSummary[]> => ipcRenderer.invoke(IPC_CHANNELS.playlistList),
-  playlistCreate: (name: string): Promise<PlaylistSummary> =>
-    ipcRenderer.invoke(IPC_CHANNELS.playlistCreate, name),
+  playlistCreate: (name: string, metadata?: PlaylistMetadataInput): Promise<PlaylistSummary> =>
+    ipcRenderer.invoke(IPC_CHANNELS.playlistCreate, name, metadata),
+  playlistUpdate: (id: string, input: PlaylistUpdateInput): Promise<PlaylistSummary> =>
+    ipcRenderer.invoke(IPC_CHANNELS.playlistUpdate, id, input),
   playlistRename: (id: string, name: string): Promise<PlaylistSummary> =>
     ipcRenderer.invoke(IPC_CHANNELS.playlistRename, id, name),
   playlistDelete: (id: string): Promise<void> => ipcRenderer.invoke(IPC_CHANNELS.playlistDelete, id),

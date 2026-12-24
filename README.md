@@ -86,6 +86,17 @@ corner library update '<已导入的网盘根目录>' --json  # 桌面网盘同�
 corner --web playlists --json                      # 网页曲库
 ```
 
+Agent 创建与编辑歌单（封面、描述可选；网页曲库全程加 `--web`，与 Corner Web 同一份数据）：
+
+```bash
+corner --web playlist create '冬日暖歌' --cover-url 'https://coverartarchive.org/release/<MBID>/front-500.jpg' --description '适合下雪天' --json
+corner --web playlist edit '<歌单 ID>' --name '冬日暖歌 2026' --description '更新后的描述' --json
+corner --web playlist edit '<歌单 ID>' --clear-cover --clear-description --json
+corner --web playlists --json                      # 列表含 coverUrl / description
+```
+
+封面只接受受信任站点的 HTTPS 地址（coverartarchive.org、archive.org、*.mzstatic.com、upload.wikimedia.org），名称最多 200 字、描述最多 2000 字；`--clear-cover` / `--clear-description` 清除对应字段。等价 REST：`POST /playlists`、`PATCH /playlists/:id`（`Authorization: Bearer <cli-token>`，端口与 token 见 `~/Library/Application Support/corner/` 下的 `cli-port`、`cli-token`）。
+
 两边均可管理各自的歌单、收藏和检索任务。播放控制和网盘同步仅支持桌面；网页版在浏览器内播放，本地曲库在后台自动扫描。开发版中可用 CLI 预览和保存识别候选；两条命令的目标曲库必须相同（网页两条都加 `--web`）：
 
 ```bash

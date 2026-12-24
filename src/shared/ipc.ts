@@ -29,6 +29,7 @@ export const IPC_CHANNELS = {
   webdavListRoots: 'webdav:listRoots',
   playlistList: 'playlist:list',
   playlistCreate: 'playlist:create',
+  playlistUpdate: 'playlist:update',
   playlistRename: 'playlist:rename',
   playlistDelete: 'playlist:delete',
   playlistListTracks: 'playlist:listTracks',
@@ -281,7 +282,7 @@ export interface LibraryExportData {
   app: 'corner'
   version: 1
   exportedAt: number
-  playlists: Array<{ name: string; tracks: ExportedTrackRef[] }>
+  playlists: Array<{ name: string; tracks: ExportedTrackRef[]; coverUrl?: string | null; description?: string | null }>
   favorites: ExportedTrackRef[]
 }
 
@@ -299,6 +300,20 @@ export interface PlaylistSummary {
   name: string
   trackCount: number
   updatedAt: number
+  /** 来自受信任封面站点的 HTTPS 地址；未设置为 null。 */
+  coverUrl?: string | null
+  /** 歌单描述；未设置为 null。 */
+  description?: string | null
+}
+
+/** 创建/更新歌单时附带的元数据：省略 = 不改动，null/空串 = 清除。 */
+export interface PlaylistMetadataInput {
+  coverUrl?: string | null
+  description?: string | null
+}
+
+export interface PlaylistUpdateInput extends PlaylistMetadataInput {
+  name?: string
 }
 
 export interface LibraryRootInfo {
@@ -506,7 +521,9 @@ export interface IPCApi {
   onSyncProgress(listener: (progress: SyncProgress) => void): () => void
   onLibraryChanged(listener: () => void): () => void
   playlistList(): Promise<PlaylistSummary[]>
-  playlistCreate(name: string): Promise<PlaylistSummary>
+  playlistCreate(name: string, metadata?: PlaylistMetadataInput): Promise<PlaylistSummary>
+  /** 部分更新：省略的字段保持不变，null/空串清除封面或描述。 */
+  playlistUpdate(id: string, input: PlaylistUpdateInput): Promise<PlaylistSummary>
   playlistRename(id: string, name: string): Promise<PlaylistSummary>
   playlistDelete(id: string): Promise<void>
   playlistListTracks(playlistId: string): Promise<Track[]>

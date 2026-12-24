@@ -24,6 +24,8 @@ import {
   type LibrarySource,
   type PlaybackQueueState,
   type PlaybackState,
+  type PlaylistMetadataInput,
+  type PlaylistUpdateInput,
   type SyncProgress,
   type Track,
   type TrackContextMenuAction,
@@ -349,7 +351,12 @@ ipcMain.handle(IPC_CHANNELS.baiduListRoots, () =>
 )
 
 ipcMain.handle(IPC_CHANNELS.playlistList, () => getLibrary().listPlaylists())
-ipcMain.handle(IPC_CHANNELS.playlistCreate, (_event, name: string) => getLibrary().createPlaylist(name))
+ipcMain.handle(IPC_CHANNELS.playlistCreate, (_event, name: string, metadata?: PlaylistMetadataInput) =>
+  getLibrary().createPlaylist(name, metadata)
+)
+ipcMain.handle(IPC_CHANNELS.playlistUpdate, (_event, id: string, input: PlaylistUpdateInput) =>
+  getLibrary().updatePlaylist(id, input)
+)
 ipcMain.handle(IPC_CHANNELS.playlistRename, (_event, id: string, name: string) =>
   getLibrary().renamePlaylist(id, name)
 )

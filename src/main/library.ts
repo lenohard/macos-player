@@ -15,7 +15,9 @@ import type {
   LibraryExportData,
   LibraryImportResult,
   PlaybackQueueState,
+  PlaylistMetadataInput,
   PlaylistSummary,
+  PlaylistUpdateInput,
   RepeatMode,
   SongInfoTask,
   SongInfoTaskStatus,
@@ -108,6 +110,38 @@ const MANUAL_ARTIST = 2
 const MANUAL_ALBUM = 4
 const MANUAL_COVER = 8
 const MAX_MANUAL_LYRICS = 16_000
+const MAX_PLAYLIST_NAME = 200
+const MAX_PLAYLIST_DESCRIPTION = 2000
+
+function normalizePlaylistName(value: unknown): string {
+  const trimmed = typeof value === 'string' ? value.trim() : ''
+  if (!trimmed) throw new Error('歌单名称不能为空。')
+  if (trimmed.length > MAX_PLAYLIST_NAME) {
+    throw new Error(`歌单名称不能超过 ${MAX_PLAYLIST_NAME} 个字符。`)
+  }
+  return trimmed
+}
+
+/** 封面只接受受信任站点的 HTTPS 地址；null/空串清除，非法值直接拒绝（不静默写入）。 */
+function normalizePlaylistCover(value: unknown): string | null {
+  if (value === undefined || value === null) return null
+  if (typeof value !== 'string') throw new Error('封面地址格式无效。')
+  if (!value.trim()) return null
+  const trusted = trustedCoverUrl(value)
+  if (!trusted) throw new Error('封面地址不受信任，仅支持受信任站点的 HTTPS 地址。')
+  return trusted
+}
+
+function normalizePlaylistDescription(value: unknown): string | null {
+  if (value === undefined || value === null) return null
+  if (typeof value !== 'string') throw new Error('歌单描述格式无效。')
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  if (trimmed.length > MAX_PLAYLIST_DESCRIPTION) {
+    throw new Error(`歌单描述不能超过 ${MAX_PLAYLIST_DESCRIPTION} 个字符。`)
+  }
+  return trimmed
+}
 
 export interface SongLyricsLine {
   original: string
@@ -939,42 +973,68 @@ export class LibraryService {
 
   listPlaylists(): PlaylistSummary[] {
     const rows = this.db.prepare(`
-      SELECT p.id, p.name, p.updated_at AS updatedAt,
+      SELECT p.id, p.name, p.cover_url AS coverUrl, p.description AS description, p.updated_at AS updatedAt,
              (SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlist_id = p.id) AS trackCount
       FROM playlists p
       ORDER BY p.updated_at DESC
-    `).all() as Array<{ id: string; name: string; updatedAt: number; trackCount: number }>
+    `).all() as Array<{
+      id: string; name: string; coverUrl: string | null; description: string | null
+      updatedAt: number; trackCount: number
+    }>
 
     return rows.map(row => ({
       id: row.id,
       name: row.name,
       trackCount: row.trackCount,
-      updatedAt: row.updatedAt
+      updatedAt: row.updatedAt,
+      coverUrl: row.coverUrl ?? null,
+      description: row.description ?? null
     }))
   }
 
-  createPlaylist(name: string): PlaylistSummary {
-    const trimmed = name.trim()
-    if (!trimmed) throw new Error('歌单名称不能为空。')
+  createPlaylist(name: string, metadata: PlaylistMetadataInput = {}): PlaylistSummary {
+    const trimmed = normalizePlaylistName(name)
+    const coverUrl = normalizePlaylistCover(metadata.coverUrl)
+    const description = normalizePlaylistDescription(metadata.description)
     const now = Date.now()
     const id = randomUUID()
     this.db.prepare(`
-      INSERT INTO playlists (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)
-    `).run(id, trimmed, now, now)
-    return { id, name: trimmed, trackCount: 0, updatedAt: now }
+      INSERT INTO playlists (id, name, cover_url, description, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(id, trimmed, coverUrl, description, now, now)
+    return { id, name: trimmed, trackCount: 0, updatedAt: now, coverUrl, description }
   }
 
-  renamePlaylist(id: string, name: string): PlaylistSummary {
-    const trimmed = name.trim()
-    if (!trimmed) throw new Error('歌单名称不能为空。')
-    const now = Date.now()
-    const result = this.db.prepare(`
-      UPDATE playlists SET name = ?, updated_at = ? WHERE id = ?
-    `).run(trimmed, now, id)
+  /** 部分更新：省略的字段保持不变，null/空串清除封面或描述；整体校验后一次写入。 */
+  updatePlaylist(id: string, input: PlaylistUpdateInput): PlaylistSummary {
+    const assignments: string[] = []
+    const values: Array<string | number | null> = []
+    if (input.name !== undefined) {
+      assignments.push('name = ?')
+      values.push(normalizePlaylistName(input.name))
+    }
+    if (input.coverUrl !== undefined) {
+      assignments.push('cover_url = ?')
+      values.push(normalizePlaylistCover(input.coverUrl))
+    }
+    if (input.description !== undefined) {
+      assignments.push('description = ?')
+      values.push(normalizePlaylistDescription(input.description))
+    }
+    if (assignments.length === 0) throw new Error('没有可更新的歌单字段。')
+    assignments.push('updated_at = ?')
+    values.push(Date.now(), id)
+    const result = this.db.prepare(
+      `UPDATE playlists SET ${assignments.join(', ')} WHERE id = ?`
+    ).run(...values)
     if (Number(result.changes) === 0) throw new Error('歌单不存在。')
     const summary = this.listPlaylists().find(playlist => playlist.id === id)
     if (!summary) throw new Error('歌单不存在。')
     return summary
+  }
+
+  renamePlaylist(id: string, name: string): PlaylistSummary {
+    return this.updatePlaylist(id, { name })
   }
 
   deletePlaylist(id: string): void {
@@ -1125,6 +1185,8 @@ export class LibraryService {
       .filter(playlist => !linkedIds.has(playlist.id))
       .map(playlist => ({
         name: playlist.name,
+        coverUrl: playlist.coverUrl ?? null,
+        description: playlist.description ?? null,
         tracks: (playlistTracks.all(playlist.id) as Array<Record<string, unknown>>).map(toRef)
       }))
     const favorites = (this.db.prepare(`
@@ -1166,9 +1228,16 @@ export class LibraryService {
         const existing = this.db.prepare(
           'SELECT id FROM playlists WHERE name = ? LIMIT 1'
         ).get(name) as { id: string } | undefined
+        // 备份里带了封面/描述才写回，旧备份不带这两个字段时不动现有歌单。
+        const metadata: PlaylistMetadataInput = {}
+        if (playlist.coverUrl !== undefined) metadata.coverUrl = playlist.coverUrl
+        if (playlist.description !== undefined) metadata.description = playlist.description
         const playlistId = existing
           ? (result.playlistsMatched += 1, existing.id)
-          : (result.playlistsCreated += 1, this.createPlaylist(name).id)
+          : (result.playlistsCreated += 1, this.createPlaylist(name, metadata).id)
+        if (existing && Object.keys(metadata).length > 0) {
+          this.updatePlaylist(playlistId, metadata)
+        }
         for (const ref of playlist.tracks) {
           const trackId = findTrackId(ref)
           if (!trackId) {

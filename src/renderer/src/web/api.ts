@@ -4,7 +4,9 @@ import type {
   AutoIdentificationState,
   IPCApi,
   LocalLibraryScanSummary,
+  PlaylistMetadataInput,
   PlaylistSummary,
+  PlaylistUpdateInput,
   SongInfoMeta,
   SongInfoTask,
   Track,
@@ -42,7 +44,8 @@ export type CornerWebApi = Pick<IPCApi,
   | 'trackApplyIdentification'
 > & {
   playlistList(): Promise<WebPlaylistSummary[]>
-  playlistCreate(name: string): Promise<WebPlaylistSummary>
+  playlistCreate(name: string, metadata?: PlaylistMetadataInput): Promise<WebPlaylistSummary>
+  playlistUpdate(id: string, input: PlaylistUpdateInput): Promise<WebPlaylistSummary>
   listRandomTracks(count: number): Promise<TracksPage>
   trackDelete(id: string): Promise<{ ok: true }>
   trackIdentify(id: string, method?: TrackIdentificationMethod): Promise<TrackIdentificationResult>
@@ -185,8 +188,15 @@ export function createCornerWebApi(onConnection: ConnectionListener): CornerWebA
       return request<WebPlaylistSummary[]>('./api/playlists')
     },
 
-    async playlistCreate(name) {
-      return request<WebPlaylistSummary>('./api/playlists', mutation('POST', { name }))
+    async playlistCreate(name, metadata) {
+      return request<WebPlaylistSummary>('./api/playlists', mutation('POST', { name, ...metadata }))
+    },
+
+    async playlistUpdate(id, input) {
+      return request<WebPlaylistSummary>(
+        `./api/playlists/${encodeURIComponent(id)}`,
+        mutation('PATCH', input)
+      )
     },
 
     async listRandomTracks(count) {

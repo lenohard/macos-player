@@ -169,9 +169,14 @@ export default function App() {
   const [baiduDirectoryError, setBaiduDirectoryError] = useState<(Problem & { path: string }) | null>(null)
   const [webdavDirectoryError, setWebdavDirectoryError] = useState<(Problem & { path: string }) | null>(null)
   const [playlistToDelete, setPlaylistToDelete] = useState<Pick<PlaylistSummary, 'id' | 'name'> | null>(null)
-  const [renameDraft, setRenameDraft] = useState<{ id: string; original: string; name: string } | null>(null)
-  const [renaming, setRenaming] = useState(false)
-  const [renameFailed, setRenameFailed] = useState(false)
+  const [playlistDraft, setPlaylistDraft] = useState<{
+    id: string | null
+    name: string
+    coverUrl: string
+    description: string
+    busy: boolean
+    error: Problem | null
+  } | null>(null)
   const [showTrackPicker, setShowTrackPicker] = useState(false)
   const [aiRunningView, setAiRunningView] = useState(0)
   const { tasks: aiTasks, loading: aiLoading, loadError: aiLoadError, refresh: refreshAiTasks } = useSongInfoTasks()
@@ -187,7 +192,6 @@ export default function App() {
   const [showSyncResult, setShowSyncResult] = useState(false)
   const [allTracksTotal, setAllTracksTotal] = useState(0)
   const [playlists, setPlaylists] = useState<PlaylistSummary[]>([])
-  const [newPlaylistName, setNewPlaylistName] = useState('')
   const [importPlaylistName, setImportPlaylistName] = useState('')
   const [baiduPanel, setBaiduPanel] = useState<CloudPanel>('browse')
   const [webdavStatus, setWebdavStatus] = useState<WebDAVStatus | null>(null)
@@ -1069,16 +1073,32 @@ export default function App() {
     }
   }
 
-  async function createPlaylist(): Promise<void> {
-    const name = newPlaylistName.trim()
-    if (!name) return
+  async function savePlaylistDraft(): Promise<void> {
+    const draft = playlistDraft
+    const name = draft?.name.trim()
+    if (!draft || !name || draft.busy) return
+    setPlaylistDraft({ ...draft, busy: true, error: null })
+    const metadata = {
+      coverUrl: draft.coverUrl.trim() || null,
+      description: draft.description.trim() || null
+    }
     try {
-      const created = await window.api.playlistCreate(name)
-      setNewPlaylistName('')
+      const saved = draft.id
+        ? await window.api.playlistUpdate(draft.id, { name, ...metadata })
+        : await window.api.playlistCreate(name, metadata)
+      setPlaylistDraft(null)
       await refreshPlaylists()
-      setMainView({ kind: 'playlist', playlistId: created.id })
+      if (!draft.id) setMainView({ kind: 'playlist', playlistId: saved.id })
     } catch (reason) {
-      setError(messageFrom(reason, '创建歌单失败'))
+      // 去掉 Electron 的 "Error invoking remote method '…':" 前缀，直接显示服务端的校验原因。
+      const detail = reason instanceof Error
+        ? reason.message.replace(/^Error invoking remote method '[^']*': (?:Error: )?/, '')
+        : ''
+      setPlaylistDraft({
+        ...draft,
+        busy: false,
+        error: { title: '未能保存歌单', message: detail || problemHint(reason) }
+      })
     }
   }
 
@@ -1090,22 +1110,6 @@ export default function App() {
       await refreshPlaylists()
     } catch (reason) {
       setError(messageFrom(reason, '添加到歌单失败'))
-    }
-  }
-
-  async function renamePlaylist(): Promise<void> {
-    const name = renameDraft?.name.trim()
-    if (!renameDraft || !name || renaming || name === renameDraft.original) return
-    setRenaming(true)
-    setRenameFailed(false)
-    try {
-      const playlist = await window.api.playlistRename(renameDraft.id, name)
-      setPlaylists(previous => previous.map(item => item.id === playlist.id ? playlist : item))
-      setRenameDraft(null)
-    } catch {
-      setRenameFailed(true)
-    } finally {
-      setRenaming(false)
     }
   }
 
@@ -1244,17 +1248,10 @@ export default function App() {
 
         <p className="sidebar-label">歌单</p>
         <div className="playlist-create-row">
-          <input
-            type="text"
-            placeholder="新建歌单"
-            value={newPlaylistName}
-            onChange={event => setNewPlaylistName(event.target.value)}
-            onKeyDown={event => {
-              if (event.key === 'Enter') void createPlaylist()
-            }}
-          />
-          <button className="quiet-button" onClick={() => void createPlaylist()} disabled={!newPlaylistName.trim()}>
-            ＋
+          <button className="quiet-button" onClick={() => setPlaylistDraft({
+            id: null, name: '', coverUrl: '', description: '', busy: false, error: null
+          })}>
+            ＋ 新建歌单
           </button>
         </div>
         <nav className="playlist-nav playlist-list" aria-label="歌单">
@@ -1495,6 +1492,16 @@ export default function App() {
 
           {isPlaylistView && (
             <div className="library-panel playlist-panel">
+              {(activePlaylist?.coverUrl || activePlaylist?.description) && (
+                <div className="playlist-meta">
+                  {activePlaylist?.coverUrl && (
+                    <img className="playlist-meta-cover" src={activePlaylist.coverUrl} alt="" />
+                  )}
+                  {activePlaylist?.description && (
+                    <p className="playlist-meta-description">{activePlaylist.description}</p>
+                  )}
+                </div>
+              )}
               <div className="panel-header-row playlist-panel-header">
                 <p className="panel-title">
                   {playlistTracks.length} 首
@@ -1519,10 +1526,16 @@ export default function App() {
                   </button>
                   <button type="button" className="quiet-button" disabled={!activePlaylist} onClick={() => {
                     if (activePlaylist) {
-                      setRenameFailed(false)
-                      setRenameDraft({ id: activePlaylist.id, original: activePlaylist.name, name: activePlaylist.name })
+                      setPlaylistDraft({
+                        id: activePlaylist.id,
+                        name: activePlaylist.name,
+                        coverUrl: activePlaylist.coverUrl ?? '',
+                        description: activePlaylist.description ?? '',
+                        busy: false,
+                        error: null
+                      })
                     }
-                  }}>重命名</button>
+                  }}>编辑歌单</button>
                   <button
                     className="quiet-button danger"
                     disabled={!activePlaylist}
@@ -2181,22 +2194,33 @@ export default function App() {
           refreshAiTasks()
         }} />
       )}
-      {renameDraft && (
-        <AppDialog title="重命名歌单" compact onClose={() => { if (!renaming) setRenameDraft(null) }} footer={
+      {playlistDraft && (
+        <AppDialog title={playlistDraft.id ? '编辑歌单' : '新建歌单'} onClose={() => { if (!playlistDraft.busy) setPlaylistDraft(null) }} footer={
           <>
-            <button type="button" className="quiet-button" disabled={renaming} onClick={() => setRenameDraft(null)}>取消</button>
-            <button type="submit" form="rename-playlist-form" className="primary-button"
-              disabled={renaming || !renameDraft.name.trim() || renameDraft.name.trim() === renameDraft.original}>
-              {renaming ? '保存中…' : '保存名称'}
+            <button type="button" className="quiet-button" disabled={playlistDraft.busy} onClick={() => setPlaylistDraft(null)}>取消</button>
+            <button type="submit" form="playlist-metadata-form" className="primary-button"
+              disabled={playlistDraft.busy || !playlistDraft.name.trim()}>
+              {playlistDraft.busy ? '保存中…' : '保存'}
             </button>
           </>
         }>
-          <form id="rename-playlist-form" className="ai-field" onSubmit={event => { event.preventDefault(); void renamePlaylist() }}>
-            <label className="ai-field-label" htmlFor="rename-playlist-name">歌单名称</label>
-            <input id="rename-playlist-name" className="app-text-input" value={renameDraft.name} autoFocus
-              onFocus={event => event.currentTarget.select()} disabled={renaming}
-              onChange={event => { setRenameFailed(false); setRenameDraft({ ...renameDraft, name: event.target.value }) }} />
-            {renameFailed && <ActionNotice title="未能修改歌单名称" message="请稍后重试。" onDismiss={() => setRenameFailed(false)} />}
+          <form id="playlist-metadata-form" className="ai-field" onSubmit={event => { event.preventDefault(); void savePlaylistDraft() }}>
+            <label className="ai-field-label" htmlFor="playlist-name">歌单名称</label>
+            <input id="playlist-name" className="app-text-input" value={playlistDraft.name} autoFocus maxLength={200}
+              disabled={playlistDraft.busy}
+              onChange={event => setPlaylistDraft({ ...playlistDraft, name: event.target.value })} />
+            <label className="ai-field-label" htmlFor="playlist-cover">封面地址</label>
+            <input id="playlist-cover" className="app-text-input" value={playlistDraft.coverUrl} maxLength={2000}
+              placeholder="受信任站点的 HTTPS 图片地址，留空清除" disabled={playlistDraft.busy}
+              onChange={event => setPlaylistDraft({ ...playlistDraft, coverUrl: event.target.value })} />
+            <label className="ai-field-label" htmlFor="playlist-description">歌单描述</label>
+            <textarea id="playlist-description" className="app-text-input playlist-description-input" rows={5} maxLength={2000}
+              value={playlistDraft.description} disabled={playlistDraft.busy}
+              onChange={event => setPlaylistDraft({ ...playlistDraft, description: event.target.value })} />
+            {playlistDraft.error && (
+              <ActionNotice title={playlistDraft.error.title} message={playlistDraft.error.message}
+                onDismiss={() => setPlaylistDraft({ ...playlistDraft, error: null })} />
+            )}
           </form>
         </AppDialog>
       )}

@@ -129,7 +129,14 @@ export default function WebApp() {
   const identifiedFilterRef = useRef<'all' | 'identified' | 'unidentified'>('all')
 
   const [playlists, setPlaylists] = useState<WebPlaylistSummary[]>([])
-  const [playlistDraft, setPlaylistDraft] = useState<{ name: string; busy: boolean; error?: string } | null>(null)
+  const [playlistDraft, setPlaylistDraft] = useState<{
+    id: string | null
+    name: string
+    coverUrl: string
+    description: string
+    busy: boolean
+    error?: string
+  } | null>(null)
   const [favoriteIds, setFavoriteIds] = useState<ReadonlySet<string>>(new Set())
   const [metadataLoading, setMetadataLoading] = useState(true)
   const [metadataError, setMetadataError] = useState(false)
@@ -653,16 +660,32 @@ export default function WebApp() {
     )
   }
 
-  async function createPlaylist(): Promise<void> {
-    if (!playlistDraft?.name.trim() || playlistDraft.busy) return
-    setPlaylistDraft({ ...playlistDraft, busy: true, error: undefined })
+  async function savePlaylistDraft(): Promise<void> {
+    const draft = playlistDraft
+    const name = draft?.name.trim()
+    if (!draft || !name || draft.busy) return
+    setPlaylistDraft({ ...draft, busy: true, error: undefined })
+    const metadata = {
+      coverUrl: draft.coverUrl.trim() || null,
+      description: draft.description.trim() || null
+    }
     try {
-      const created = await api.playlistCreate(playlistDraft.name.trim())
-      setPlaylists(items => items.some(item => item.id === created.id) ? items : [...items, created])
+      const saved = draft.id
+        ? await api.playlistUpdate(draft.id, { name, ...metadata })
+        : await api.playlistCreate(name, metadata)
+      setPlaylists(items => draft.id
+        ? items.map(item => item.id === saved.id ? saved : item)
+        : items.some(item => item.id === saved.id) ? items : [...items, saved])
       setPlaylistDraft(null)
-      setSelection({ id: created.id, name: created.name })
-    } catch {
-      setPlaylistDraft({ ...playlistDraft, busy: false, error: '创建失败，请稍后再试。' })
+      if (!draft.id) setSelection({ id: saved.id, name: saved.name })
+      else setSelection(current => current && current.id === saved.id ? { ...current, name: saved.name } : current)
+    } catch (reason) {
+      // 服务端已返回具体校验原因（封面白名单、描述超长等），直接显示出来。
+      setPlaylistDraft({
+        ...draft,
+        busy: false,
+        error: reason instanceof Error && reason.message ? reason.message : '保存失败，请稍后再试。'
+      })
     }
   }
 
@@ -707,15 +730,37 @@ export default function WebApp() {
     if (selection) {
       const visibleTracks = selectionLoadedId === selection.id ? selectionTracks : []
       const renderedTracks = visibleTracks.slice(0, selectionVisibleCount)
+      const activePlaylist = playlists.find(item => item.id === selection.id)
       return (
         <section className="web-page" aria-labelledby="web-playlist-title">
           <button type="button" className="web-back" onClick={() => setSelection(null)}>‹ 全部歌单</button>
           <div className="web-page-heading">
             <div><p className="web-eyebrow">PLAYLIST</p><h1 id="web-playlist-title">{selection.name}</h1>
               <p>{visibleTracks.length} 首曲目</p></div>
-            <button type="button" className="primary-button" disabled={visibleTracks.length === 0}
-              onClick={() => startQueue(visibleTracks, 0)}>播放全部</button>
+            <div className="web-heading-actions">
+              {activePlaylist && !activePlaylist.builtin && (
+                <button type="button" className="quiet-button" onClick={() => setPlaylistDraft({
+                  id: activePlaylist.id,
+                  name: activePlaylist.name,
+                  coverUrl: activePlaylist.coverUrl ?? '',
+                  description: activePlaylist.description ?? '',
+                  busy: false
+                })}>编辑歌单</button>
+              )}
+              <button type="button" className="primary-button" disabled={visibleTracks.length === 0}
+                onClick={() => startQueue(visibleTracks, 0)}>播放全部</button>
+            </div>
           </div>
+          {(activePlaylist?.coverUrl || activePlaylist?.description) && (
+            <div className="web-playlist-meta">
+              {activePlaylist?.coverUrl && (
+                <img className="web-playlist-meta-cover" src={activePlaylist.coverUrl} alt="" />
+              )}
+              {activePlaylist?.description && (
+                <p className="web-playlist-meta-description">{activePlaylist.description}</p>
+              )}
+            </div>
+          )}
           {selectionError && <ActionNotice title="暂时无法读取歌单" action={{ label: '重试', run: () => setSelectionReload(value => value + 1) }} />}
           {visibleTracks.length > 0 ? (
             <>
@@ -741,7 +786,7 @@ export default function WebApp() {
         <div className="web-page-heading">
           <div><p className="web-eyebrow">COLLECTIONS</p><h1 id="web-playlists-title">歌单</h1><p>网页曲库中的歌单</p></div>
           <button type="button" className="primary-button"
-            onClick={() => setPlaylistDraft({ name: '', busy: false })}>新建歌单</button>
+            onClick={() => setPlaylistDraft({ id: null, name: '', coverUrl: '', description: '', busy: false })}>新建歌单</button>
         </div>
         {metadataError && <ActionNotice title="暂时无法更新歌单" action={{ label: '重试', run: () => void refreshMetadata() }} />}
         {playlists.length > 0 ? (
@@ -749,8 +794,14 @@ export default function WebApp() {
             {playlists.map(playlist => (
               <button type="button" className="web-playlist-card" key={playlist.id}
                 onClick={() => setSelection({ id: playlist.id, name: playlist.name })}>
-                <span className="web-playlist-icon" aria-hidden="true">{playlist.id === FAVORITES_ID ? '♥' : '♪'}</span>
-                <span><strong>{playlist.name}</strong><small>{playlist.trackCount} 首曲目</small></span>
+                {playlist.coverUrl
+                  ? <img className="web-playlist-cover" src={playlist.coverUrl} alt="" />
+                  : <span className="web-playlist-icon" aria-hidden="true">{playlist.id === FAVORITES_ID ? '♥' : '♪'}</span>}
+                <span><strong>{playlist.name}</strong><small>{playlist.trackCount} 首曲目</small>
+                  {playlist.description && (
+                    <small className="web-playlist-card-description">{playlist.description}</small>
+                  )}
+                </span>
                 <span aria-hidden="true">›</span>
               </button>
             ))}
@@ -884,19 +935,27 @@ export default function WebApp() {
         }} />
       )}
       {playlistDraft && (
-        <AppDialog title="新建歌单" compact onClose={() => { if (!playlistDraft.busy) setPlaylistDraft(null) }} footer={
+        <AppDialog title={playlistDraft.id ? '编辑歌单' : '新建歌单'} onClose={() => { if (!playlistDraft.busy) setPlaylistDraft(null) }} footer={
           <>
             <button type="button" className="quiet-button" disabled={playlistDraft.busy} onClick={() => setPlaylistDraft(null)}>取消</button>
-            <button type="submit" form="web-new-playlist" className="primary-button"
-              disabled={playlistDraft.busy || !playlistDraft.name.trim()}>{playlistDraft.busy ? '创建中…' : '创建'}</button>
+            <button type="submit" form="web-playlist-form" className="primary-button"
+              disabled={playlistDraft.busy || !playlistDraft.name.trim()}>{playlistDraft.busy ? '保存中…' : '保存'}</button>
           </>
         }>
-          <form id="web-new-playlist" className="web-track-form"
-            onSubmit={event => { event.preventDefault(); void createPlaylist() }}>
-            <label htmlFor="web-new-playlist-name">歌单名称</label>
-            <input id="web-new-playlist-name" className="app-text-input" value={playlistDraft.name}
+          <form id="web-playlist-form" className="web-track-form"
+            onSubmit={event => { event.preventDefault(); void savePlaylistDraft() }}>
+            <label htmlFor="web-playlist-name">歌单名称</label>
+            <input id="web-playlist-name" className="app-text-input" value={playlistDraft.name} maxLength={200}
               autoFocus disabled={playlistDraft.busy}
-              onChange={event => setPlaylistDraft({ name: event.target.value, busy: false })} />
+              onChange={event => setPlaylistDraft({ ...playlistDraft, name: event.target.value })} />
+            <label htmlFor="web-playlist-cover">封面地址</label>
+            <input id="web-playlist-cover" className="app-text-input" value={playlistDraft.coverUrl} maxLength={2000}
+              placeholder="受信任站点的 HTTPS 图片地址，留空清除" disabled={playlistDraft.busy}
+              onChange={event => setPlaylistDraft({ ...playlistDraft, coverUrl: event.target.value })} />
+            <label htmlFor="web-playlist-description">歌单描述</label>
+            <textarea id="web-playlist-description" className="app-text-input playlist-description-input" rows={5}
+              maxLength={2000} value={playlistDraft.description} disabled={playlistDraft.busy}
+              onChange={event => setPlaylistDraft({ ...playlistDraft, description: event.target.value })} />
             {playlistDraft.error && <ActionNotice title={playlistDraft.error} tone="error" />}
           </form>
         </AppDialog>

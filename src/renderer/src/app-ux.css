@@ -144,3 +144,26 @@
 .app-dialog .sync-result-sections { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .app-dialog .sync-result-list { max-height: none; overflow: visible; }
 .settings-section > .action-notice { margin-top: 12px; }
+
+/* 歌单元数据（封面 + 描述）：编辑弹窗的描述输入与歌单头部的展示 */
+.playlist-description-input { height: auto; min-height: 96px; padding: 8px 11px; font: inherit; line-height: 1.5; resize: vertical; }
+.playlist-meta { display: flex; gap: 12px; align-items: flex-start; margin-bottom: 10px; }
+.playlist-meta-cover {
+  flex: 0 0 auto;
+  width: 72px;
+  height: 72px;
+  object-fit: cover;
+  background: var(--content-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.playlist-meta-description {
+  margin: 0;
+  max-height: 96px;
+  overflow: auto;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

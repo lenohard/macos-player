@@ -879,3 +879,47 @@ button.web-connection {
     transition-duration: 1ms !important;
   }
 }
+
+/* 歌单元数据（封面 + 描述）：卡片缩略图、详情头部与编辑弹窗的描述输入 */
+.web-playlist-cover {
+  width: 44px;
+  height: 44px;
+  object-fit: cover;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.web-playlist-card-description {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.web-playlist-meta { display: flex; gap: 12px; align-items: flex-start; margin: 0 0 14px; }
+.web-playlist-meta-cover {
+  flex: 0 0 auto;
+  width: 72px;
+  height: 72px;
+  object-fit: cover;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.web-playlist-meta-description {
+  margin: 0;
+  max-height: 96px;
+  overflow: auto;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.web-shell .playlist-description-input {
+  height: auto;
+  min-height: 112px;
+  padding: 10px 12px;
+  font-size: 16px;
+  line-height: 1.5;
+  resize: vertical;
+}

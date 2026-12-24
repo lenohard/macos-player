@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { join } from 'path'
 import { getDataDir } from './data-path'
 
-const SCHEMA_VERSION = 7
+const SCHEMA_VERSION = 8
 
 const MIGRATION_V1 = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -175,6 +175,11 @@ FROM (
 WHERE tracks.id = previous.track_id AND tracks.path = previous.path AND tracks.source_id = previous.source;
 `
 
+const MIGRATION_V8 = `
+ALTER TABLE playlists ADD COLUMN cover_url TEXT;
+ALTER TABLE playlists ADD COLUMN description TEXT;
+`
+
 function migrate(db: DatabaseSync): void {
   const hasMeta = db.prepare(`
     SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'
@@ -215,6 +220,9 @@ function migrate(db: DatabaseSync): void {
     }
     if (currentVersion < 7) {
       db.exec(MIGRATION_V7)
+    }
+    if (currentVersion < 8) {
+      db.exec(MIGRATION_V8)
     }
     db.prepare('UPDATE schema_meta SET version = ?').run(SCHEMA_VERSION)
     db.exec('COMMIT')

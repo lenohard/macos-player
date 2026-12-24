@@ -178,6 +178,44 @@ function isJsonFlag(arg) {
   return arg === '--json' || arg === '-j'
 }
 
+/**
+ * 解析 playlist 子命令的元数据选项：--name / --cover-url / --description，
+ * 以及 --clear-cover / --clear-description（发送 null 清除）。其余参数按位置保留。
+ * 缺值、未知选项一律报错退出，避免 Agent 误操作写错字段。
+ */
+function parsePlaylistOptions(args) {
+  const positional = []
+  const options = {}
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]
+    if (arg === '--clear-cover') {
+      options.coverUrl = null
+      continue
+    }
+    if (arg === '--clear-description') {
+      options.description = null
+      continue
+    }
+    if (arg === '--name' || arg === '--cover-url' || arg === '--description') {
+      const value = args[index + 1]
+      // 后面跟着另一个选项说明漏了值；不能把它当值吞掉。
+      if (value === undefined || value.startsWith('--')) {
+        console.error(`Missing value for ${arg}`)
+        process.exit(1)
+      }
+      options[arg === '--cover-url' ? 'coverUrl' : arg.slice(2)] = value
+      index += 1
+      continue
+    }
+    if (arg.startsWith('--')) {
+      console.error(`Unknown option: ${arg}`)
+      process.exit(1)
+    }
+    positional.push(arg)
+  }
+  return { positional, options }
+}
+
 // Positional args (excludes --json/-j, keeps everything else incl. negative numbers)
 function positional(args) {
   return args.filter(a => !isJsonFlag(a))
@@ -358,7 +396,10 @@ Usage:
 Both targets (desktop by default; add --web for the Web library):
   corner status                           service status (playback only on desktop)
   corner playlists                        list playlists
-  corner playlist create <name>           create a playlist
+  corner playlist create <name> [--cover-url <url>] [--description <text>]
+                                          create a playlist (optional cover & description)
+  corner playlist edit <id> [--name <name>] [--cover-url <url>|--clear-cover] [--description <text>|--clear-description]
+                                          edit a playlist's name, cover, or description
   corner playlist rename <id> <name>      rename a playlist
   corner playlist delete <id>             delete a playlist
   corner playlist tracks <id>             list playlist tracks
@@ -827,11 +868,22 @@ async function main() {
         const [sub, ...subArgs] = flags
         switch (sub) {
           case 'create': {
-            if (subArgs.length === 0) {
-              console.error('Usage: corner playlist create <name>')
+            const { positional: nameParts, options } = parsePlaylistOptions(subArgs)
+            if (nameParts.length === 0) {
+              console.error('Usage: corner playlist create <name> [--cover-url <url>] [--description <text>]')
               process.exit(1)
             }
-            const data = await request('/playlists', 'POST', { name: subArgs.join(' ') })
+            const data = await request('/playlists', 'POST', { name: nameParts.join(' '), ...options })
+            print(data, useJson)
+            break
+          }
+          case 'edit': {
+            const { positional: idParts, options } = parsePlaylistOptions(subArgs)
+            if (idParts.length !== 1 || Object.keys(options).length === 0) {
+              console.error('Usage: corner playlist edit <id> [--name <name>] [--cover-url <url>|--clear-cover] [--description <text>|--clear-description]')
+              process.exit(1)
+            }
+            const data = await request(`/playlists/${encodeURIComponent(idParts[0])}`, 'PATCH', options)
             print(data, useJson)
             break
           }
@@ -881,7 +933,7 @@ async function main() {
             break
           }
           default:
-            console.error('Usage: corner playlist <create|rename|delete|tracks|add|remove> ...')
+            console.error('Usage: corner playlist <create|edit|rename|delete|tracks|add|remove> ...')
             process.exit(1)
         }
         break
