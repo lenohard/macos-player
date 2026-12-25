@@ -1,8 +1,8 @@
+import { useState } from 'react'
 import type { AutoIdentificationPending } from '@shared/ipc'
 import ActionNotice from '../ActionNotice'
 import AppDialog from '../AppDialog'
-import CoverImage from '../CoverImage'
-import { formatDuration } from '../IdentificationCandidates'
+import IdentificationCandidates, { formatDuration } from '../IdentificationCandidates'
 import type { AutoIdentificationResolution } from './useAutoIdentification'
 
 function PendingIdentification({ item, resolving, onResolve }: {
@@ -10,8 +10,12 @@ function PendingIdentification({ item, resolving, onResolve }: {
   resolving: AutoIdentificationResolution | null
   onResolve(trackId: string, recordingId: string | null): Promise<void>
 }) {
+  // 不预选：必须由用户显式选择并确认后才写库。
+  const [selectedId, setSelectedId] = useState<string | null>(null)
   const busy = resolving !== null
   const resolvingThis = resolving?.trackId === item.trackId
+  const saving = resolvingThis && resolving.recordingId !== null
+  const selected = item.result.candidates.find(candidate => candidate.id === selectedId) ?? null
   return (
     <section className="web-auto-pending" data-testid="auto-identification-pending" data-track-id={item.trackId}>
       <header className="web-auto-pending-heading">
@@ -34,27 +38,19 @@ function PendingIdentification({ item, resolving, onResolve }: {
       {item.result.candidates.length > 0 && (
         <details className="web-auto-candidates">
           <summary>查看候选（{item.result.candidates.length}）</summary>
-          <ol className="mb-identify-list" aria-label={`${item.title} 的识别候选（仅供参考）`}>
-            {item.result.candidates.map(candidate => (
-              <li key={candidate.id}>
-                <div className="mb-candidate-choice" style={{ cursor: 'default' }}>
-                  <CoverImage className="mb-candidate-cover" fallbackClassName="mb-candidate-cover-empty"
-                    src={candidate.coverUrl} loading="lazy" />
-                  <div className="mb-candidate-copy">
-                    <strong>{candidate.title || '未知曲名'}</strong>
-                    <span>{candidate.artist || '未知艺术家'}</span>
-                    <span className="mb-candidate-meta">
-                      {candidate.album || '未知专辑'} · {candidate.firstReleaseDate || '发行日期未知'}
-                    </span>
-                    <span className="mb-candidate-meta">
-                      候选 {formatDuration(candidate.durationSec)}
-                      {candidate.score > 0 && ` · 匹配分 ${candidate.score}`}
-                    </span>
-                  </div>
-                </div>
-              </li>
-            ))}
-          </ol>
+          <IdentificationCandidates result={item.result} selectedId={selectedId} onSelect={setSelectedId}
+            disabled={busy} label={`${item.title} 的识别候选`} />
+          <p className="ai-field-note">选择一个候选并确认后才会写入音乐库，不改动音频文件；不选择则保持原样。</p>
+          <div className="mb-identify-methods web-auto-confirm">
+            <button type="button" className="primary-button" data-testid="auto-identification-confirm"
+              data-track-id={item.trackId} disabled={busy || !selected}
+              onClick={() => { if (selected) void onResolve(item.trackId, selected.id) }}>
+              {saving ? '保存中…' : '确认使用所选结果'}
+            </button>
+            <button type="button" className="quiet-button" data-testid="auto-identification-cancel"
+              data-track-id={item.trackId} disabled={busy || !selected}
+              onClick={() => setSelectedId(null)}>取消选择</button>
+          </div>
         </details>
       )}
     </section>
@@ -79,7 +75,7 @@ export default function AutoIdentificationReview({ pending, resolving, error, on
       </>
     }>
       <div className="web-auto-review" data-testid="auto-identification-dialog">
-        <p className="web-auto-review-intro">这些曲目仍保留原有曲名和艺术家，不会自动覆盖。候选仅供参考，无需选择；可忽略无需保留的条目，或直接完成。</p>
+        <p className="web-auto-review-intro">这些曲目仍保留原有曲名和艺术家，不会自动覆盖。展开「查看候选」、选择一个候选并点「确认使用所选结果」后才会写入音乐库；不选择就保持原样。可忽略无需保留的条目，或直接完成。</p>
         {error && <ActionNotice title="自动识别操作未完成" message={error} onDismiss={onDismissError}
           action={{ label: '重试读取', run: () => void onRefresh() }} />}
         {pending.length === 0 ? (
