@@ -224,7 +224,7 @@ export default function useAutoIdentification(
   identifyPlayingRef.current = identifyPlaying
 
   const resolve = useCallback(async (trackId: string, recordingId: string | null) => {
-    if (resolving) return
+    if (resolving) return null
     setResolving({ trackId, recordingId })
     setError(null)
     mutationsInFlightRef.current += 1
@@ -232,10 +232,10 @@ export default function useAutoIdentification(
     try {
       const mutation = await api.resolveAutoIdentification(trackId, recordingId)
       applyMutation(mutation, sequence)
+      return null
     } catch (problem) {
-      if (mountedRef.current && sequence >= appliedSequenceRef.current) {
-        setError(requestMessage(problem, recordingId ? '未能保存所选识别结果。' : '未能忽略此曲目。'))
-      }
+      // 操作失败由对应曲目显示，不能被随后成功的状态刷新清除。
+      return requestMessage(problem, recordingId ? '未能保存所选识别结果。' : '未能忽略此曲目。')
     } finally {
       mutationsInFlightRef.current -= 1
       if (mountedRef.current) setResolving(null)
