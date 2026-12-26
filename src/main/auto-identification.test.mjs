@@ -47,7 +47,7 @@ function makeLibrary(rows) {
       return {
         id: row.id, title: row.title, artist: row.artist, path: row.path, size: row.size,
         durationSec: row.duration_sec, sourceId: row.source_id, playbackUrl: `app-media://${row.id}/audio`,
-        modifiedAt: 0, md5: null, remoteId: null, album: null, coverUrl: null,
+        modifiedAt: row.modified_at ?? 0, md5: null, remoteId: null, album: null, coverUrl: null,
         mbRecordingId: row.mb_recording_id, mbReleaseId: null, mbArtistId: null, mbScore: null,
         identifiedAt: null, identified: Boolean(row.mb_recording_id)
       }
@@ -429,6 +429,25 @@ test('识别期间关闭开关：结果不落地；重新开启后也不落地�
     assert.equal(fresh.track.identified, true)
   } finally { harness.cleanup() }
 })
+
+for (const field of ['size', 'modified_at']) {
+  test(`识别期间扫描修正 ${field}：丢弃旧结果，后续可重试`, async () => {
+    const row = makeRow({ size: 0 })
+    const harness = makeService(makeLibrary([row]))
+    try {
+      harness.service.setEnabled(true)
+      harness.respond(() => {
+        row[field] = 123
+        return result([candidate()])
+      })
+      const first = await harness.service.identifyPlaying(TRACK_ID)
+      assert.equal(first.track, undefined)
+      assert.equal(first.state.pending.length, 0)
+      const retry = await harness.service.identifyPlaying(TRACK_ID)
+      assert.equal(retry.track.identified, true)
+    } finally { harness.cleanup() }
+  })
+}
 
 test('识别期间曲目被删除：清理记录不写入', async () => {
   const library = makeLibrary([makeRow()])

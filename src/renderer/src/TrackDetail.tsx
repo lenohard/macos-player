@@ -26,6 +26,9 @@ interface TrackDetailProps {
   onRefreshTasks(): void
   onBack(): void
   onPlay(): void
+  playing?: boolean
+  coverFallbackClassName?: string
+  onReviewPending?(): void
   /** 曲库信息变更（识别写入、编辑、重扫）时通知外层，携带更新后的曲目供列表/队列即时合并。 */
   onLibraryChanged?(updated?: Track): void
 }
@@ -75,8 +78,11 @@ function plainLyrics(meta: SongInfoMeta | null): string {
 
 type CopyField = 'path' | 'remoteId'
 
-export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks, onBack, onPlay, onLibraryChanged, api = window.api }: TrackDetailProps) {
-  const [detail, setDetail] = useState<TrackDetailData | null>(null)
+export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks, onBack, onPlay,
+  playing, coverFallbackClassName, onReviewPending, onLibraryChanged, api = window.api }: TrackDetailProps) {
+  const [loadedDetail, setDetail] = useState<TrackDetailData | null>(null)
+  // 自动识别先返回摘要。完整资料到达前，不能再展示或编辑识别前的快照。
+  const detail = track.identified && !loadedDetail?.identified && !loadedDetail?.identifiedAt ? null : loadedDetail
   const [detailFailed, setDetailFailed] = useState(false)
   const [detailRequest, setDetailRequest] = useState(0)
   const [copiedField, setCopiedField] = useState<CopyField | null>(null)
@@ -110,7 +116,7 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
       setDetailFailed(!found)
     }, () => { if (active) setDetailFailed(true) })
     return () => { active = false }
-  }, [api, track.id, detailRequest, lastTaskKey])
+  }, [api, track.id, track.identified, track.title, track.artist, track.coverUrl, detailRequest, lastTaskKey])
 
   useEffect(() => {
     let active = true
@@ -131,7 +137,7 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
   const title = detail?.title || track.title
   const artist = detail ? detail.artist : track.artist
   const album = detail?.album ?? null
-  const coverUrl = detail?.coverUrl ?? null
+  const coverUrl = detail ? detail.coverUrl : track.coverUrl
   const manualLyrics = detail?.manualLyrics
   const hasManualOverride = manualLyrics != null
   const cachedLyrics = plainLyrics(songMeta)
@@ -251,13 +257,13 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
       </div>
 
       <div className="detail-hero">
-        <CoverImage className="detail-cover" src={coverUrl} alt={`${title} 专辑封面`} />
+        <CoverImage className="detail-cover" src={coverUrl} fallbackClassName={coverFallbackClassName} alt={`${title} 专辑封面`} />
         <div className="detail-info">
-          <h2>{title}</h2>
-          <p>{artist || '未知艺术家'}</p>
-          <p className="detail-album">{album || '未知专辑'}</p>
+          <h2 title={title}>{title}</h2>
+          <p title={artist || undefined}>{artist || '未知艺术家'}</p>
+          <p className="detail-album" title={album || undefined}>{album || '未知专辑'}</p>
           <div className="detail-actions">
-            <button className="primary-button" onClick={onPlay}>播放</button>
+            <button type="button" className="primary-button" onClick={onPlay}>{playing ? '暂停' : '播放'}</button>
             <button type="button" className="quiet-button" onClick={openEditor} disabled={!detail || readingMeta}>编辑</button>
             {api.trackDownload && (
               <button
@@ -288,6 +294,10 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
       {detailSection === 'file' && (detailFailed ? (
         <ActionNotice title="无法读取文件资料" action={{ label: '重试', run: () => { setDetailFailed(false); setDetailRequest(key => key + 1) } }} />
       ) : <dl className="detail-meta">
+        {!api.trackDownload && <div className="detail-meta-row">
+          <dt>完整曲名</dt>
+          <dd>{title}</dd>
+        </div>}
         <div className="detail-meta-row">
           <dt>时长</dt>
           <dd>{formatDuration(duration)}</dd>
@@ -296,7 +306,12 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
           <dt>来源</dt>
           <dd>{trackSourceLabel(track.sourceId)}</dd>
         </div>
-        <div className="detail-meta-row">
+        {track.sourceId === 'local' && !remoteId && !api.trackDownload ? <div className="detail-meta-row">
+          <dt>识别状态</dt>
+          <dd>{detail?.identified || track.identified ? '已识别' : onReviewPending ? (
+            <button type="button" className="quiet-button detail-copy-button" onClick={onReviewPending}>待确认 · 查看候选</button>
+          ) : '尚未识别'}</dd>
+        </div> : <div className="detail-meta-row">
           <dt>文件 ID</dt>
           <dd className="detail-value-with-action">
             <span className="detail-mono">{detail ? remoteId ?? '无（本地文件）' : '载入中…'}</span>
@@ -311,7 +326,7 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
               </button>
             )}
           </dd>
-        </div>
+        </div>}
         <div className="detail-meta-row">
           <dt>格式</dt>
           <dd>{path ? extensionOf(path) || '未知' : '未知'}</dd>
@@ -344,7 +359,7 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
 
       {detailSection === 'info' && (
         <section className="song-info" aria-label="AI 歌曲资料">
-          <MusicBrainzIdentify detail={detail} api={api} onApplied={updated => {
+          <MusicBrainzIdentify detail={detail} api={api} onReviewPending={onReviewPending} onApplied={updated => {
             setDetail(updated)
             setDetailRequest(key => key + 1)
             onLibraryChanged?.(updated)
@@ -384,7 +399,7 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
           ) : metaFailed ? (
             <ActionNotice title="未能读取已保存的结果" action={{ label: '重试', run: () => setMetaRequest(value => value + 1) }} />
           ) : !hasManualOverride ? (
-            <p className="song-info-empty">{readingMeta && !detailFailed ? '正在读取已保存的歌曲资料…' : '暂无已保存的歌曲资料。'}</p>
+            <p className="song-info-empty">{readingMeta && !detailFailed ? '正在读取已保存的歌曲资料…' : '暂无已保存的 AI 检索结果。'}</p>
           ) : null}
           {hasLyrics && (
             <div className="detail-lyrics-row">

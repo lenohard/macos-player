@@ -183,7 +183,7 @@ export default function WebApp() {
   const [trackMutationBusy, setTrackMutationBusy] = useState(false)
   const [trackMutationError, setTrackMutationError] = useState<string | null>(null)
   const [showRandomPicker, setShowRandomPicker] = useState(false)
-  const [autoIdentificationDialog, setAutoIdentificationDialog] = useState<'pending' | 'no-match' | null>(null)
+  const [autoIdentificationDialog, setAutoIdentificationDialog] = useState<'pending' | 'detail' | 'no-match' | null>(null)
   const [noMatchLimit, setNoMatchLimit] = useState(PAGE_SIZE)
   const [randomCount, setRandomCount] = useState('20')
   const [randomError, setRandomError] = useState<string | null>(null)
@@ -452,6 +452,26 @@ export default function WebApp() {
     setSelectionReload(value => value + 1)
   }, trackId => actualPlaybackRef.current.isPlaying && actualPlaybackRef.current.trackId === trackId)
 
+  const pending = autoIdentification.state.pending
+  const detailPending = detailTrack && !detailTrack.identified ? pending.find(item => item.trackId === detailTrack.id) : undefined
+  // 另一台设备也可能确认候选。只在待确认记录消失时补读正在查看或播放的曲目。
+  const previousPending = useRef(pending)
+  useEffect(() => {
+    const previous = previousPending.current
+    previousPending.current = pending
+    if (previous === pending) return
+    const visible = new Set([detailTrack, currentTrack].filter(track => track && !track.identified).map(track => track?.id))
+    for (const trackId of visible) {
+      if (!trackId || !previous.some(item => item.trackId === trackId) || pending.some(item => item.trackId === trackId)) continue
+      void api.trackGetDetail(trackId).then(updated => {
+        if (updated?.identified) mergeUpdatedTrack(updated)
+      }).catch(() => {})
+    }
+  }, [pending, detailTrack, currentTrack, api])
+  const playbackMessage = autoIdentification.playbackMessage
+  const currentFeedback = currentTrack && !currentTrack.identified && pending.some(item => item.trackId === currentTrack.id)
+    ? '自动识别待确认'
+    : playbackMessage && playbackMessage.trackId === currentTrack?.id ? playbackMessage.text : undefined
   const noMatchTracks = autoIdentification.state.noMatch
   const noMatchIds = useMemo(() => new Set(noMatchTracks?.map(track => track.trackId)), [noMatchTracks])
 
@@ -888,6 +908,9 @@ export default function WebApp() {
               </div>
             </header>
             <TrackDetail key={detailTrack.id} api={api} track={detailTrack} tasks={aiTasks}
+              playing={currentTrack?.id === detailTrack.id && isPlaying}
+              coverFallbackClassName={sleeveClass(detailTrack.id)}
+              onReviewPending={detailPending ? () => setAutoIdentificationDialog('detail') : undefined}
               onRefreshTasks={refreshAiTasks}
               onOpenTasks={history => {
                 setAiInitialTab(history ? 'history' : 'running')
@@ -896,7 +919,11 @@ export default function WebApp() {
                 setDetailTrack(null)
               }}
               onBack={() => setDetailTrack(null)} onPlay={() => {
-                const index = activeTab === 'queue' ? queue.findIndex(track => track.id === detailTrack.id) : -1
+                if (currentTrack?.id === detailTrack.id) {
+                  playerRef.current?.togglePlay()
+                  return
+                }
+                const index = queue.findIndex(track => track.id === detailTrack.id)
                 if (index >= 0) playQueueIndex(index)
                 else startQueue([detailTrack], 0)
               }}
@@ -915,7 +942,7 @@ export default function WebApp() {
         ref={playerRef}
         renderIcon={name => <WebIcon name={name} />}
         coverFallbackClassName={currentTrack && sleeveClass(currentTrack.id)}
-        artistFallback="Corner Web"
+        artistFallback="未知艺术家"
         tracks={queue}
         currentIndex={currentIndex}
         currentTrack={currentTrack}
@@ -926,8 +953,7 @@ export default function WebApp() {
         playlists={playlists}
         onPlayingChange={setIsPlaying}
         onTrackPlaying={autoIdentification.identifyPlaying}
-        autoIdentifyFeedback={autoIdentification.playbackMessage?.trackId === currentTrack?.id
-          ? autoIdentification.playbackMessage?.text : undefined}
+        autoIdentifyFeedback={currentFeedback}
         onTrackDuration={(track, durationSec) => {
           if (track.durationSec != null && track.durationSec > 0) return
           const fillDuration = (item: Track): Track => item.id === track.id && !(item.durationSec != null && item.durationSec > 0)
@@ -1031,9 +1057,31 @@ export default function WebApp() {
           </div>
         </AppDialog>
       )}
-      {autoIdentificationDialog === 'pending' && (
-        <AutoIdentificationReview pending={autoIdentification.state.pending} resolving={autoIdentification.resolving}
-          error={autoIdentification.error} onResolve={autoIdentification.resolve}
+      {trackDialog === 'delete' && detailTrack && (
+        <AppDialog title="删除曲目" compact onClose={closeTrackDialog} footer={
+          <>
+            <button type="button" className="quiet-button" disabled={trackMutationBusy} onClick={closeTrackDialog}>取消</button>
+            <button type="button" className="quiet-button danger" disabled={trackMutationBusy} onClick={() => void deleteTrack()}>
+              {trackMutationBusy ? '正在删除…' : '移至废纸篓'}
+            </button>
+          </>
+        }>
+          <div className="web-delete-confirm">
+            <p>将 <strong>{detailTrack.title}</strong> 从音乐库删除，并把 Mac mini 上的原音频文件移至废纸篓？</p>
+            {trackMutationError && <ActionNotice title="未能删除曲目" message={trackMutationError} />}
+          </div>
+        </AppDialog>
+      )}
+      {(autoIdentificationDialog === 'pending' || autoIdentificationDialog === 'detail') && (
+        <AutoIdentificationReview pending={autoIdentificationDialog === 'detail' ? (detailPending ? [detailPending] : []) : pending}
+          resolving={autoIdentification.resolving} error={autoIdentification.error}
+          onResolve={async (id, recordingId) => {
+            const error = await autoIdentification.resolve(id, recordingId)
+            if (!error && autoIdentificationDialog === 'detail') {
+              setAutoIdentificationDialog(current => current === 'detail' ? null : current)
+            }
+            return error
+          }}
           onClose={() => setAutoIdentificationDialog(null)} onRefresh={autoIdentification.refresh}
           onDismissError={autoIdentification.clearError} />
       )}

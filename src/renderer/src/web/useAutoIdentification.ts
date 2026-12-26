@@ -172,7 +172,8 @@ export default function useAutoIdentification(
     // pending 需要保留原候选；no-match 允许在之后重新播放时复查双通道。
     if (stateRef.current.pending.some(item => item.trackId === track.id)) {
       attemptedTrackIdRef.current = track.id
-      setPlaybackMessage({ trackId: track.id, text: '自动识别待确认' })
+      // 待确认由实时 pending 列表展示，确认或忽略后不保留旧消息。
+      setPlaybackMessage(null)
       return
     }
     if (autoTrackIdRef.current === track.id) return
@@ -198,8 +199,8 @@ export default function useAutoIdentification(
       applyMutation(mutation, sequence)
       const pending = mutation.state.pending.some(item => item.trackId === track.id)
       const noMatch = mutation.state.noMatch.some(item => item.trackId === track.id)
-      setPlaybackMessage({ trackId: track.id,
-        text: mutation.track ? '自动识别成功' : pending ? '自动识别待确认' : noMatch ? '自动识别无匹配' : '自动识别未完成，可重试' })
+      setPlaybackMessage(pending ? null : { trackId: track.id,
+        text: mutation.track ? '自动识别成功' : noMatch ? '自动识别无匹配' : '自动识别未完成，可重试' })
     }).catch(problem => {
       if (!mountedRef.current || isAbort(problem) || sequence < appliedSequenceRef.current) return
       if (isRateLimited(problem)) {

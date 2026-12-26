@@ -3,7 +3,7 @@ import { mkdirSync, renameSync, writeFileSync, unlinkSync } from 'fs'
 import { randomBytes, timingSafeEqual } from 'crypto'
 import { join } from 'path'
 import { rowToTrack, type LibraryService } from './library'
-import { LocalTrackFileError } from './local-track-file'
+import { LocalTrackFileError, validateLocalTrackFile } from './local-track-file'
 import type { LocalLibraryScanResult } from './local-library-scan'
 import { FingerprintError, acoustidKeySet, acoustidKeyStatus } from './acoustid'
 import { identifyMethod, identifyTrack } from './track-identification'
@@ -344,7 +344,14 @@ async function handleRequest(
         }
         return await serveWebAudio(req, res, request => streamLocalAudio(track.path, request), audioContentType(track.path))
       }
-      if (!trackMatch[2] && method === 'GET') return jsonReply(res, 200, track)
+      if (!trackMatch[2] && method === 'GET') {
+        if (!desktop) {
+          // Older rows can have a positive size but still carry the import time.
+          const file = await validateLocalTrackFile(track.path, false).catch(() => null)
+          if (file) return jsonReply(res, 200, { ...track, size: file.size, modifiedAt: Math.trunc(file.mtimeMs) })
+        }
+        return jsonReply(res, 200, track)
+      }
       if (!trackMatch[2] && method === 'PATCH') {
         try {
           const body = (await readJsonBody(req, 16 * 1024)) as (TrackEditInput & { identification?: unknown }) | null

@@ -91,7 +91,7 @@ export async function scanLocalLibrary(
     issues: []
   }
   const queue = [rootPath]
-  const pendingTracks: string[] = []
+  const pendingTracks: { path: string; size: number; modifiedAt: number }[] = []
   let queueIndex = 0
 
   const flushTracks = (): void => {
@@ -103,7 +103,7 @@ export async function scanLocalLibrary(
       result.addedTracks.push(...added.map(toScanTrack))
       result.restoredTracks.push(...restored.map(toScanTrack))
     } catch (error) {
-      for (const filePath of batch) {
+      for (const { path: filePath } of batch) {
         result.issues.push({
           path: filePath,
           operation: 'upsert',
@@ -168,7 +168,7 @@ export async function scanLocalLibrary(
             continue
           }
           result.audioFilesFound += 1
-          pendingTracks.push(realFile)
+          pendingTracks.push({ path: realFile, size: fileStat.size, modifiedAt: Math.trunc(fileStat.mtimeMs) })
           if (pendingTracks.length === UPSERT_BATCH_SIZE) flushTracks()
         } catch (error) {
           result.issues.push({ path: entryPath, operation: 'scan', message: messageOf(error) })

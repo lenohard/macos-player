@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -282,6 +282,38 @@ test('v7 旧库迁移到 v8：保留旧歌单与曲目关联，新列 NULL，旧
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('Web 曲目详情读取旧库记录的实际大小，拒绝越界链接，离线时保留记录', async t => {
+  const root = realpathSync(tempRoot())
+  const music = join(root, 'music')
+  mkdirSync(music)
+  const previousRoot = process.env.CORNER_MUSIC_DIR
+  process.env.CORNER_MUSIC_DIR = music
+  const server = await startServer({ endpointDir: join(root, 'ep'), dataDir: join(root, 'data'), mode: 'web' })
+  t.after(() => {
+    server.stop()
+    if (previousRoot === undefined) delete process.env.CORNER_MUSIC_DIR
+    else process.env.CORNER_MUSIC_DIR = previousRoot
+    rmSync(root, { recursive: true, force: true })
+  })
+  const file = join(music, 'song.mp3')
+  writeFileSync(file, 'fixture')
+  utimesSync(file, 1640000000.1234, 1640000000.1234)
+  const { id } = server.library.upsertLocalTrack(file)
+  const detail = async () => (await api(server, 'GET', `/tracks/${id}`)).body
+  assert.equal((await detail()).size, 7)
+  assert.equal((await detail()).modifiedAt, Math.trunc(statSync(file).mtimeMs))
+  server.db.prepare('UPDATE tracks SET size = 7 WHERE id = ?').run(id)
+  assert.equal((await detail()).modifiedAt, Math.trunc(statSync(file).mtimeMs))
+  server.db.prepare('UPDATE tracks SET size = 0 WHERE id = ?').run(id)
+  assert.equal(server.library.getTrackDetail(id).size, 0)
+  rmSync(file)
+  writeFileSync(join(root, 'outside.mp3'), 'outside')
+  symlinkSync(join(root, 'outside.mp3'), file)
+  assert.equal((await detail()).size, 0)
+  rmSync(music, { recursive: true })
+  assert.equal((await detail()).id, id)
 })
 
 test('Web REST：创建/读取/更新描述与封面；省略保持、空值清除；非法输入 400 且无部分写入', async () => {

@@ -499,11 +499,11 @@ export class LibraryService {
     return rows.map(rowToTrack)
   }
 
-  upsertLocalTracksBatch(filePaths: string[]): LocalTracksBatchResult {
+  upsertLocalTracksBatch(files: { path: string; size: number; modifiedAt: number }[]): LocalTracksBatchResult {
     const result: LocalTracksBatchResult = { added: [], restored: [] }
     runInTransaction(this.db, () => {
-      for (const filePath of filePaths) {
-        const { track, status } = this.writeLocalTrack(filePath)
+      for (const file of files) {
+        const { track, status } = this.writeLocalTrack(file.path, file)
         if (status === 'added') result.added.push(track)
         else if (status === 'restored') result.restored.push(track)
       }
@@ -515,7 +515,7 @@ export class LibraryService {
     return this.writeLocalTrack(filePath).track
   }
 
-  private writeLocalTrack(filePath: string): LocalTrackWriteResult {
+  private writeLocalTrack(filePath: string, file?: { size: number; modifiedAt: number }): LocalTrackWriteResult {
     const now = Date.now()
     const title = basename(filePath, extname(filePath))
     const existing = this.db.prepare(`
@@ -524,7 +524,7 @@ export class LibraryService {
     `).get(filePath) as TrackRow | undefined
 
     if (existing) {
-      // The scanner only refreshes presence. User-edited title/artist belong to
+      // User-edited title/artist belong to
       // the library row, not the filename, and must survive every later scan.
       // A completed delete leaves a persistent tombstone: stale scan batches
       // cannot revive it unless the real file has actually been restored.
@@ -532,11 +532,15 @@ export class LibraryService {
       const canUpsert = !deleting && !this.pendingLocalDeletes.has(filePath) &&
         (existing.is_deleted === 0 || canRestoreLocalTrackFile(filePath))
       if (!canUpsert) return { track: rowToTrack(existing), status: 'skipped' }
-      // 只刷新存在时间与墓碑标志：标题/艺术家/专辑/封面/MusicBrainz id 等历史元数据
+      // Web 扫描复用已校验的文件大小和修改时间，跳过未变化行。桌面导入沿用原有刷新逻辑。
+      if (file && file.size === existing.size && file.modifiedAt === existing.modified_at && existing.is_deleted === 0) {
+        return { track: rowToTrack(existing), status: 'unchanged' }
+      }
+      // 标题/艺术家/专辑/封面/MusicBrainz id 等历史元数据
       // 与 created_at 一律保留，恢复的曲目仍按原始入库时间排序。
       this.db.prepare(`
-        UPDATE tracks SET updated_at = ?, is_deleted = 0 WHERE id = ?
-      `).run(now, existing.id)
+        UPDATE tracks SET updated_at = ?, is_deleted = 0, size = ?, modified_at = ? WHERE id = ?
+      `).run(now, file?.size ?? existing.size, file?.modifiedAt ?? existing.modified_at, existing.id)
       return {
         track: rowToTrack(existing),
         status: existing.is_deleted === 0 ? 'unchanged' : 'restored'
@@ -548,8 +552,8 @@ export class LibraryService {
       INSERT INTO tracks (
         id, source_id, remote_id, path, title, artist, duration_sec, size,
         modified_at, md5, is_deleted, last_seen_sync, created_at, updated_at
-      ) VALUES (?, 'local', NULL, ?, ?, NULL, NULL, 0, ?, NULL, 0, NULL, ?, ?)
-    `).run(id, filePath, title, now, now, now)
+      ) VALUES (?, 'local', NULL, ?, ?, NULL, NULL, ?, ?, NULL, 0, NULL, ?, ?)
+    `).run(id, filePath, title, file?.size ?? 0, file?.modifiedAt ?? now, now, now)
     const row = this.getTrackRow(id)
     if (!row) throw new Error('无法保存本地曲目。')
     return { track: rowToTrack(row), status: 'added' }

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -55,7 +55,7 @@ function addAudioFile(root, name) {
 
 function rowByPath(db, filePath) {
   return db.prepare(
-    'SELECT id, path, title, artist, album, cover_url, mb_recording_id, is_deleted, created_at, updated_at FROM tracks WHERE source_id = \'local\' AND path = ?'
+    'SELECT id, path, size, modified_at, title, artist, album, cover_url, mb_recording_id, is_deleted, created_at, updated_at FROM tracks WHERE source_id = \'local\' AND path = ?'
   ).get(filePath)
 }
 
@@ -66,6 +66,7 @@ test('扫描汇总只报告新增与恢复的曲目，不把未变化的重复�
   const alpha = addAudioFile(root, 'alpha.mp3')
   const beta = addAudioFile(root, 'beta.flac')
 
+  utimesSync(alpha, 1640000000.1234, 1640000000.1234)
   const first = await scanLocalLibrary(library, root)
   assert.deepEqual(first.addedTracks.map(track => track.title).sort(), ['alpha', 'beta'])
   assert.deepEqual(first.restoredTracks, [])
@@ -76,7 +77,11 @@ test('扫描汇总只报告新增与恢复的曲目，不把未变化的重复�
     assert.equal(track.artist, null)
   }
 
-  // 未变化的重新发现：仍然写入（刷新 updated_at），但不算「新增」或「更新」。
+  assert.equal(rowByPath(db, alpha).size, 14)
+  assert.equal(rowByPath(db, alpha).modified_at, Math.trunc(statSync(alpha).mtimeMs))
+  // 模拟旧库与文件替换，重扫原地补齐大小。
+  db.prepare('UPDATE tracks SET size = 0, modified_at = created_at WHERE path = ?').run(alpha)
+  writeFileSync(beta, 'new')
   const before = rowByPath(db, alpha)
   const second = await scanLocalLibrary(library, root)
   assert.deepEqual(second.addedTracks, [])
@@ -84,7 +89,19 @@ test('扫描汇总只报告新增与恢复的曲目，不把未变化的重复�
   assert.equal(second.tracksUpserted, 2)
   const after = rowByPath(db, alpha)
   assert.equal(after.id, before.id)
-  assert.ok(after.updated_at >= before.updated_at)
+  assert.equal(after.size, 14)
+  assert.equal(after.modified_at, Math.trunc(statSync(alpha).mtimeMs))
+  assert.equal(after.created_at, before.created_at)
+  utimesSync(alpha, 1640000001.2345, 1640000001.2345)
+  await scanLocalLibrary(library, root)
+  assert.equal(rowByPath(db, alpha).modified_at, Math.trunc(statSync(alpha).mtimeMs))
+  assert.equal(rowByPath(db, beta).size, 3)
+  const changes = db.prepare('SELECT total_changes() AS count')
+  const previous = changes.get().count
+  await scanLocalLibrary(library, root)
+  assert.equal(changes.get().count, previous)
+  await assert.rejects(scanLocalLibrary(library, join(base, 'unmounted')), /不可用/)
+  assert.equal(changes.get().count, previous)
 
   // 用户元数据与识别结果在重扫后保持不变。
   db.prepare(`

@@ -18,6 +18,7 @@ interface MusicBrainzIdentifyProps {
   detail: TrackDetail | null
   api?: IdentifyApi
   onApplied(detail: TrackDetail): void
+  onReviewPending?(): void
   /** 桌面播放器直接打开识别窗口；详情页仍保留原有按钮入口。 */
   initialOpen?: boolean
   showHeader?: boolean
@@ -28,7 +29,7 @@ interface MusicBrainzIdentifyProps {
  * MusicBrainz 识别：候选检索不写库，用户点「使用此结果」后才写入
  * 标题/艺术家/专辑/封面/recording id 等字段。
  */
-export default function MusicBrainzIdentify({ detail, api = window.api, onApplied,
+export default function MusicBrainzIdentify({ detail, api = window.api, onApplied, onReviewPending,
   initialOpen = false, showHeader = true, onClose }: MusicBrainzIdentifyProps) {
   const [open, setOpen] = useState(initialOpen)
   const [loading, setLoading] = useState(false)
@@ -214,12 +215,13 @@ export default function MusicBrainzIdentify({ detail, api = window.api, onApplie
           <p className="ai-field-note">
             {identified
               ? `${detail?.identificationSource === 'ai' ? 'AI' : 'MusicBrainz'} 已识别${detail?.identifiedAt ? ` · ${new Date(detail.identifiedAt).toLocaleString()}` : ''}`
-              : '尚未识别。预览文字或音频识别候选，确认后保存专辑、封面与编号。'}
+              : onReviewPending ? '自动识别待确认。选择并确认候选后才会更新曲目信息。'
+              : '尚未识别。可通过文字或音频查找候选。'}
           </p>
         </div>
         <button type="button" className={identified ? 'quiet-button' : 'primary-button'}
-          onClick={openDialog} disabled={loading}>
-          {identified ? '重新识别' : '识别歌曲'}
+          onClick={identified ? openDialog : onReviewPending ?? openDialog} disabled={loading}>
+          {identified ? '重新识别' : onReviewPending ? '查看候选' : '识别歌曲'}
         </button>
       </div>}
       {applied && !open && (
