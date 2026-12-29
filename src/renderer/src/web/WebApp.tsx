@@ -876,7 +876,7 @@ export default function WebApp() {
   return (
     <div className="web-shell" data-testid="web-shell" data-has-track={!!currentTrack}>
       <header className="web-header">
-        <div className="web-brand"><img src="./corner-logo.png" alt="" /><strong>Corner <span>Web</span></strong></div>
+        <div className="web-brand"><img src="./logo.svg" alt="" /><strong>Corner <span>Web</span></strong></div>
         {connection === 'offline' ? (
           <button type="button" className="web-connection is-offline" data-testid="connection" onClick={retryConnection}>
             <span />离线 · 重试
