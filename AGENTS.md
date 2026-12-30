@@ -24,7 +24,7 @@ Do not commit `node_modules/`, `out/`, or `*.tsbuildinfo`.
 
 ## 发布到 ShareHub
 
-桌面 DMG 要同步到 ShareHub 资源 tab：构建/发版完成后在本机运行 `~/projects/share-hub/scripts/publish-corner.sh`（脚本内会跑 `npm run dist`；已构建过用 `--no-build`）。脚本自动把 `dist/corner-<ver>-mac-arm64.dmg` 改名为 `corner-<ver>-desktop-arm64.dmg` 拷入 `files/software/corner/`（server.mjs 的 `latest.dmg` 只认这个名字）、更新 `info.json` 并保留最近 3 个版本。仅改 Corner Web 不需要这步。
+桌面 DMG 要同步到 ShareHub 资源 tab：构建/发版完成后在本机运行 `~/projects/share-hub/scripts/publish-corner.sh`（脚本内会跑 `npm run dist`；已构建过用 `--no-build`）。脚本自动把 `dist/corner-<ver>-mac-arm64.dmg` 改名为 `corner-<ver>-desktop-arm64.dmg` 拷入 `files/software/corner/`（server.mjs 的 `latest.dmg` 只认这个名字）、更新 `info.json` 并删除旧版（只保留最新版本，不保留历史版本）。仅改 Corner Web 不需要这步。
 
 ## Architecture
 
