@@ -1,19 +1,30 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { LocalLibraryScanSummary, RepeatMode, Track } from '@shared/ipc'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { LocalLibraryScanSummary, RepeatMode, Track, TrackKindFilter } from '@shared/ipc'
 import ActionNotice, { problemHint } from '../ActionNotice'
 import AiSearchCenter from '../AiSearchCenter'
 import AiTrackPicker from '../AiTrackPicker'
 import AppDialog from '../AppDialog'
+import { LibraryStatus, filterName, filteredQuery, issueFilter, issueLabel, recognition, unavailable, type LibraryFilter } from '../LibraryStatus'
 import CoverImage from '../CoverImage'
 import PlayerBar, { type PlayerBarHandle, type PlayerIcon } from '../PlayerBar'
 import TrackDetail from '../TrackDetail'
+import MusicGlyph from '../MusicGlyph'
+import useTrackNavigation from '../useTrackNavigation'
 import useSongInfoTasks from '../useSongInfoTasks'
 import { createCornerWebApi, type WebPlaylistSummary } from './api'
-import AutoIdentificationReview from './AutoIdentificationReview'
+import MusicOverview, { MusicViews } from '../MusicOverview'
+import { useLibraryEnrichment } from './LibraryEnrichment'
+import AutoIdentificationReview, { UnmatchedTracks } from './AutoIdentificationReview'
 import useAutoIdentification from './useAutoIdentification'
 import WebSettings from './WebSettings'
 
 const PAGE_SIZE = 50
+const KIND_OPTIONS = [['all', '全部'], ['song', '歌曲'], ['instrumental', '纯音乐'], ['unknown', '待判断']] as const
+
+function initialKind(): TrackKindFilter {
+  const kind = new URLSearchParams(window.location.search).get('kind')
+  return KIND_OPTIONS.find(([value]) => value === kind)?.[0] ?? 'all'
+}
 const FAVORITES_ID = '__favorites__'
 
 type Tab = 'library' | 'queue' | 'playlists' | 'ai' | 'settings'
@@ -78,7 +89,8 @@ function TrackList({ tracks, currentTrack, isPlaying, noMatchIds, onPlay, onDeta
         return (
           <li key={`${track.id}-${queueIndex ?? index}`} className={active ? 'is-current' : ''} aria-current={active || undefined}>
             <button type="button" className="web-track-play" onClick={() => onPlay(index)}
-              aria-label={`播放 ${track.title}`}
+              disabled={unavailable(track)}
+              aria-label={`播放 ${track.title}${track.kind === 'instrumental' ? '，纯音乐' : ''}${track.artist ? '，' + track.artist : ''}`}
               aria-describedby={!track.identified && noMatchIds.has(track.id) ? `no-match-${track.id}-${index}` : undefined}>
               <span className="web-track-symbol" aria-hidden="true">{index + 1}</span>
               <span className="web-artwork">
@@ -87,13 +99,22 @@ function TrackList({ tracks, currentTrack, isPlaying, noMatchIds, onPlay, onDeta
               </span>
               <span className="web-track-copy">
                 <strong title={track.title}>{track.title}</strong>
-                {track.artist && <span title={track.artist}>{track.artist}</span>}
+                {(track.artist || track.album) && <span title={[track.artist, track.album].filter(Boolean).join(' · ')}>
+                  {track.artist}{track.album && <span className="web-album-inline">{track.artist && ' · '}{track.album}</span>}
+                </span>}
               </span>
-              {track.identified ? <span className="track-flag" title="已通过 MusicBrainz 或 AI 识别">已识别</span>
-                : noMatchIds.has(track.id) && <span className="track-flag web-track-no-match" id={`no-match-${track.id}-${index}`} title="自动识别未找到匹配">未匹配</span>}
+              <span className="web-track-album" title={track.album ?? undefined}>{track.album}</span>
+              <span className="web-track-mark">
+                {track.audioIssue && <span className="web-audio-issue" data-issue={track.audioIssue}
+                  title="查看详情了解检查依据">{issueLabel[track.audioIssue]}</span>}
+                {track.kind === 'instrumental' && <span className="web-instrumental">纯音乐</span>}
+                {!track.identified && noMatchIds.has(track.id) &&
+                  <span className="track-flag web-track-no-match" id={`no-match-${track.id}-${index}`} title="自动识别未找到匹配">未匹配</span>}
+                {track.identified && <span className="web-sr-only">已识别</span>}
+              </span>
               <time>{formatDuration(track.durationSec)}</time>
             </button>
-            <button type="button" className="web-track-detail" onClick={() => onDetail(track)}
+            <button type="button" className="web-track-detail" data-info-track={track.id} onClick={() => onDetail(track)}
               aria-label={`查看 ${track.title} 详情`} title="查看详情"><WebIcon name="info" /></button>
           </li>
         )
@@ -106,7 +127,7 @@ const NAV_ITEMS = [
   { tab: 'library', label: '音乐库', icon: 'music-note' },
   { tab: 'queue', label: '播放列表', icon: 'list-video' },
   { tab: 'playlists', label: '歌单', icon: 'list-music' },
-  { tab: 'ai', label: 'AI', icon: 'sparkles' },
+  { tab: 'ai', label: '资料', icon: 'disc' },
   { tab: 'settings', label: '设置', icon: 'settings' }
 ] as const satisfies readonly { tab: Tab; label: string; icon: string }[]
 
@@ -127,9 +148,15 @@ export default function WebApp() {
 
   const [activeTab, setActiveTab] = useState<Tab>('library')
   const [detailTrack, setDetailTrack] = useState<Track | null>(null)
+  const [linkedTrack, setLinkedTrack] = useState(() => {
+    const id = new URLSearchParams(window.location.search).get('track')
+    return id && /^[a-f0-9-]{36}$/.test(id) ? id : null
+  })
   const [trackDialog, setTrackDialog] = useState<'delete' | null>(null)
   const [query, setQuery] = useState('')
-  const [identifiedFilter, setIdentifiedFilter] = useState<'all' | 'identified' | 'unidentified'>('all')
+  const [identifiedFilter, setIdentifiedFilter] = useState<LibraryFilter>(() =>
+    issueFilter(new URLSearchParams(window.location.search).get('issue')) ?? 'all')
+  const [kindFilter, setKindFilter] = useState<TrackKindFilter>(initialKind)
   const [loadedQuery, setLoadedQuery] = useState('')
   const [libraryTracks, setLibraryTracks] = useState<Track[]>([])
   const [libraryTotal, setLibraryTotal] = useState(0)
@@ -137,8 +164,8 @@ export default function WebApp() {
   const [libraryLoadingMore, setLibraryLoadingMore] = useState(false)
   const [libraryError, setLibraryError] = useState(false)
   const [libraryReload, setLibraryReload] = useState(0)
+  const loadedRange = useRef({ filter: '', length: 0 })
   const libraryGenerationRef = useRef(0)
-  const identifiedFilterRef = useRef<'all' | 'identified' | 'unidentified'>('all')
 
   const [playlists, setPlaylists] = useState<WebPlaylistSummary[]>([])
   const [playlistDraft, setPlaylistDraft] = useState<{
@@ -166,6 +193,8 @@ export default function WebApp() {
   const [currentIndex, setCurrentIndex] = useState(-1)
   const [playbackRequest, setPlaybackRequest] = useState(0)
   const [isPlaying, setIsPlaying] = useState(false)
+  const [detailPosition, setDetailPosition] = useState(0)
+  const lastPosition = useRef({ id: '', seconds: 0 })
   const [shuffle, setShuffle] = useState(false)
   const [repeatMode, setRepeatMode] = useState<RepeatMode>('off')
   const [playOrder, setPlayOrder] = useState<number[]>([])
@@ -176,6 +205,7 @@ export default function WebApp() {
   const currentIndexRef = useRef(-1)
   const playOrderRef = useRef<number[]>([])
   const [showTrackPicker, setShowTrackPicker] = useState(false)
+  const [overview, setOverview] = useState(true)
   const [aiInitialTab, setAiInitialTab] = useState<'running' | 'history'>('running')
   const [aiViewKey, setAiViewKey] = useState(0)
   const [notice, setNotice] = useState<Notice | null>(null)
@@ -184,7 +214,6 @@ export default function WebApp() {
   const [trackMutationError, setTrackMutationError] = useState<string | null>(null)
   const [showRandomPicker, setShowRandomPicker] = useState(false)
   const [autoIdentificationDialog, setAutoIdentificationDialog] = useState<'pending' | 'detail' | 'no-match' | null>(null)
-  const [noMatchLimit, setNoMatchLimit] = useState(PAGE_SIZE)
   const [randomCount, setRandomCount] = useState('20')
   const [randomError, setRandomError] = useState<string | null>(null)
   const [randomFailed, setRandomFailed] = useState(false)
@@ -229,6 +258,34 @@ export default function WebApp() {
   const randomReady = randomCountValid && randomResult !== null && randomResult.count === parsedRandomCount
     && randomResult.tracks.length > 0
 
+  // A diagnostic report can link to a single track. Opening it never starts playback.
+  useEffect(() => {
+    if (!linkedTrack) return
+    if (detailTrack || activeTab !== 'library') { setLinkedTrack(null); return }
+    let active = true
+    void api.trackGetDetail(linkedTrack).then(track => {
+      if (!active) return
+      if (!track) throw new Error('曲目不在音乐库中')
+      setDetailTrack(track)
+    }).catch(error => {
+      if (active) setNotice({ title: '未能打开曲目详情', message: readableRequestError(error), tone: 'error' })
+    }).finally(() => { if (active) setLinkedTrack(null) })
+    return () => { active = false }
+  }, [api, activeTab, linkedTrack, detailTrack])
+
+  useEffect(() => {
+    const url = new URL(window.location.href)
+    if (kindFilter === 'all') url.searchParams.delete('kind')
+    else url.searchParams.set('kind', kindFilter)
+    const issue = issueFilter(identifiedFilter)
+    if (issue) url.searchParams.set('issue', issue)
+    else url.searchParams.delete('issue')
+    const id = detailTrack?.id ?? linkedTrack
+    if (id) url.searchParams.set('track', id)
+    else url.searchParams.delete('track')
+    if (url.href !== window.location.href) window.history.replaceState(window.history.state, '', url)
+  }, [kindFilter, identifiedFilter, detailTrack?.id, linkedTrack])
+
   useEffect(() => {
     const search = query.trim()
     const generation = ++libraryGenerationRef.current
@@ -236,19 +293,34 @@ export default function WebApp() {
     setLibraryLoading(true)
     setLibraryError(false)
     const timer = window.setTimeout(() => {
-      void api.listTracksPage('all', 0, PAGE_SIZE, search, identifiedFilterRef.current).then(page => {
-        if (!active || generation !== libraryGenerationRef.current) return
-        setLibraryTracks(page.tracks)
-        setLibraryTotal(page.total)
+      // An edit or a completed background job can refresh the list while the
+      // detail view is open. Keep every loaded page for the same filter.
+      const filter = JSON.stringify([search, identifiedFilter, kindFilter])
+      const length = Math.max(PAGE_SIZE, loadedRange.current.filter === filter ? loadedRange.current.length : 0)
+      const refreshPages = async (): Promise<void> => {
+        let total = 0
+        const rows: Track[] = []
+        do {
+          const page = await api.listTracksPage('all', rows.length, Math.min(100, length - rows.length),
+            filteredQuery(identifiedFilter, search), recognition(identifiedFilter), kindFilter)
+          if (!active || generation !== libraryGenerationRef.current) return
+          total = page.total
+          rows.push(...page.tracks)
+          if (!page.tracks.length) break
+        } while (rows.length < Math.min(total, length))
+        loadedRange.current = { filter, length: rows.length }
+        setLibraryTracks(rows)
+        setLibraryTotal(total)
         setLoadedQuery(search)
-      }).catch(() => {
+      }
+      void refreshPages().catch(() => {
         if (active) setLibraryError(true)
       }).finally(() => {
         if (active) setLibraryLoading(false)
       })
     }, 220)
     return () => { active = false; window.clearTimeout(timer) }
-  }, [api, query, libraryReload])
+  }, [api, query, libraryReload, identifiedFilter, kindFilter])
 
   const refreshMetadata = useCallback(async () => {
     if (metadataInFlightRef.current) return
@@ -324,9 +396,11 @@ export default function WebApp() {
     }
   }, [selection?.id])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mainRef.current?.scrollTo({ top: 0 })
+    setDetailPosition(detailTrack?.id === lastPosition.current.id ? lastPosition.current.seconds : 0)
   }, [activeTab, detailTrack?.id, selection?.id])
+  const browse = useTrackNavigation(detailTrack?.id, setDetailTrack, libraryTracks, '.web-main')
 
   useEffect(() => {
     if (!notice) return
@@ -350,10 +424,10 @@ export default function WebApp() {
     let active = true
     const timer = window.setTimeout(() => {
       if (!active) return
-      api.listRandomTracks(count).then(page => {
+      api.listRandomTracks(count, filteredQuery(identifiedFilter, query), recognition(identifiedFilter), kindFilter).then(page => {
         if (!active) return
         setRandomResult({ count, tracks: page.tracks })
-        if (page.tracks.length === 0) setRandomError('音乐库里还没有可播放的曲目。')
+        if (page.tracks.length === 0) setRandomError('当前筛选范围没有可播放的曲目。')
       }).catch(() => {
         if (active) {
           setRandomFailed(true)
@@ -367,7 +441,7 @@ export default function WebApp() {
       active = false
       window.clearTimeout(timer)
     }
-  }, [api, showRandomPicker, randomCount, randomReload])
+  }, [api, showRandomPicker, randomCount, randomReload, query, identifiedFilter, kindFilter])
 
   useEffect(() => {
     const offline = () => setConnection('offline')
@@ -384,10 +458,15 @@ export default function WebApp() {
     }
   }, [refreshAiTasks, refreshMetadata])
 
-  function startQueue(tracks: Track[], index: number): void {
+  function startQueue(tracks: Track[], index: number, startSec?: number): void {
+    if (tracks.some(unavailable)) {
+      const before = tracks.slice(0, index).filter(unavailable).length
+      tracks = tracks.filter(item => !unavailable(item))
+      index -= before
+    }
     const track = tracks[index]
     if (!track) return
-    playerRef.current?.play(track)
+    playerRef.current?.play(track, startSec)
     setQueue(tracks)
     setQueueVisibleCount(Math.max(PAGE_SIZE, index + 1))
     setCurrentIndex(index)
@@ -406,10 +485,10 @@ export default function WebApp() {
     startQueue(randomResult.tracks, 0)
   }
 
-  function playQueueIndex(index: number): void {
+  function playQueueIndex(index: number, startSec?: number): void {
     const track = queue[index]
     if (!track) return
-    playerRef.current?.play(track)
+    playerRef.current?.play(track, startSec)
     setCurrentIndex(index)
     setPlaybackRequest(value => value + 1)
   }
@@ -451,6 +530,15 @@ export default function WebApp() {
     setLibraryReload(value => value + 1)
     setSelectionReload(value => value + 1)
   }, trackId => actualPlaybackRef.current.isPlaying && actualPlaybackRef.current.trackId === trackId)
+
+  const enrichment = useLibraryEnrichment(api, activeTab === 'ai' && overview && !detailTrack, () => {
+    setLibraryReload(value => value + 1)
+    setSelectionReload(value => value + 1)
+    void autoIdentification.refresh()
+    for (const id of new Set([currentTrack?.id, detailTrack?.id])) {
+      if (id) void api.trackGetDetail(id).then(track => { if (track) mergeUpdatedTrack(track) }).catch(() => {})
+    }
+  })
 
   const pending = autoIdentification.state.pending
   const detailPending = detailTrack && !detailTrack.identified ? pending.find(item => item.trackId === detailTrack.id) : undefined
@@ -498,8 +586,9 @@ export default function WebApp() {
     const offset = libraryTracks.length
     setLibraryLoadingMore(true)
     try {
-      const page = await api.listTracksPage('all', offset, PAGE_SIZE, requestQuery, identifiedFilterRef.current)
+      const page = await api.listTracksPage('all', offset, PAGE_SIZE, filteredQuery(identifiedFilter, requestQuery), recognition(identifiedFilter), kindFilter)
       if (generation !== libraryGenerationRef.current || requestQuery !== loadedQuery) return
+      loadedRange.current.length = offset + page.tracks.length
       setLibraryTracks(tracks => [...tracks, ...page.tracks])
       setLibraryTotal(page.total)
     } catch {
@@ -617,56 +706,62 @@ export default function WebApp() {
   }
 
   function renderLibrary() {
+    const playable = libraryTracks.filter(item => !unavailable(item)).length
     return (
       <section className="web-page web-library" aria-labelledby="web-library-title">
         <div className="web-page-heading">
           <div><h1 id="web-library-title">音乐库</h1></div>
           <div className="web-heading-actions">
-            <button type="button" className="quiet-button" disabled={libraryLoading && !loadedQuery}
+            <button type="button" className="quiet-button" disabled={libraryLoading || libraryTotal === 0}
               onClick={() => { setRandomError(null); setRandomResult(null); setShowRandomPicker(true) }}>
               <WebIcon name="shuffle" />随机播放
             </button>
-            <button type="button" className="primary-button" disabled={libraryTracks.length === 0}
+            <button type="button" className="primary-button" disabled={libraryLoading || playable === 0}
               title="播放已加载的曲目" onClick={() => startQueue(libraryTracks, 0)}>
-              <WebIcon name="play" />播放{libraryTracks.length > 0 && ` ${libraryTracks.length} 首`}
+              <WebIcon name="play" />播放{playable > 0 && ` ${playable} 首`}
             </button>
           </div>
         </div>
         <div className="web-library-tools">
+          <div className="web-search-and-state">
           <label className="web-search">
             <WebIcon name="search" />
             <span className="web-sr-only">搜索音乐库</span>
-            <input type="search" value={query} placeholder="搜索歌名或艺术家" onChange={event => setQuery(event.target.value)} />
+            <input type="search" value={query} placeholder="搜索歌名、歌手或专辑" onChange={event => setQuery(event.target.value)} />
             {query && <button type="button" aria-label="清除搜索" onClick={() => setQuery('')}>×</button>}
           </label>
-          <div className="filter-chips" role="group" aria-label="识别状态筛选">
-            {([['all', '全部'], ['identified', '已识别'], ['unidentified', '未识别']] as const).map(([value, label]) => (
-              <button key={value} type="button" aria-pressed={identifiedFilter === value}
-                onClick={() => {
-                  identifiedFilterRef.current = value
-                  setIdentifiedFilter(value)
-                  setLibraryReload(current => current + 1)
-                }}>{label}</button>
+          <LibraryStatus web value={identifiedFilter} onChange={setIdentifiedFilter} />
+          </div>
+          <div className="filter-chips web-kind-filter" role="group" aria-label="音乐类型">
+            {KIND_OPTIONS.map(([value, label]) => (
+              <button key={value} type="button" aria-pressed={kindFilter === value}
+                onClick={() => setKindFilter(value)}>{label}</button>
             ))}
           </div>
         </div>
         <div className="web-list-status">
           <span role="status">{libraryLoading ? (query.trim() !== loadedQuery ? '正在搜索…' : '正在载入…')
-            : !libraryError && `已加载 ${libraryTracks.length} / ${libraryTotal.toLocaleString()} 首`}</span>
+            : !libraryError && `共 ${libraryTotal.toLocaleString()} 首`}</span>
           <div className="web-library-management" role="group" aria-label="音乐库管理">
+            <button type="button" className="quiet-button web-organize" aria-label="整理音乐库"
+              onClick={() => { setOverview(true); setActiveTab('ai') }}>
+              {enrichment.running && <span className="web-spinner" aria-hidden="true" />}
+              {enrichment.running ? '整理中' : '曲库概览'}
+            </button>
             <button type="button" className="quiet-button web-auto-review-button"
+              data-empty={!autoIdentification.state.pending.length}
               data-testid="auto-identification-review"
               aria-label={`未能确定（${autoIdentification.state.pending.length}）`}
               onClick={() => {
                 setAutoIdentificationDialog('pending')
                 void autoIdentification.refresh()
               }}>
-              未能确定 <span data-testid="auto-identification-pending-count">{autoIdentification.state.pending.length}</span>
+              待确认 <span data-testid="auto-identification-pending-count">{autoIdentification.state.pending.length}</span>
             </button>
             <button type="button" className="quiet-button web-auto-review-button"
+              data-empty={!noMatchTracks?.length}
               data-testid="auto-identification-no-match"
               onClick={() => {
-                setNoMatchLimit(PAGE_SIZE)
                 setAutoIdentificationDialog('no-match')
                 void autoIdentification.refresh()
               }}>
@@ -684,7 +779,7 @@ export default function WebApp() {
         {libraryTracks.length > 0 ? (
           <>
             <TrackList tracks={libraryTracks} currentTrack={currentTrack} isPlaying={isPlaying} noMatchIds={noMatchIds}
-              onPlay={index => startQueue(libraryTracks, index)} onDetail={setDetailTrack} />
+              onPlay={index => startQueue(libraryTracks, index)} onDetail={browse.show} />
             {libraryTracks.length < libraryTotal && (
               <button type="button" className="quiet-button web-load-more" data-testid="load-more"
                 disabled={libraryLoadingMore || libraryLoading || query.trim() !== loadedQuery} onClick={() => void loadMore()}>
@@ -695,8 +790,8 @@ export default function WebApp() {
         ) : libraryLoading ? (
           <div className="web-empty" role="status"><span className="web-spinner" />正在读取音乐库…</div>
         ) : !libraryError ? (
-          <div className="web-empty"><span aria-hidden="true">♪</span><h2>{query || identifiedFilter !== 'all' ? '没有匹配的曲目' : '音乐库还是空的'}</h2>
-            <p>{query || identifiedFilter !== 'all' ? '试试其他关键词或筛选条件。' : '请检查服务器音乐目录是否挂载并完成扫描。'}</p></div>
+          <div className="web-empty"><span aria-hidden="true">♪</span><h2>{query || identifiedFilter !== 'all' || kindFilter !== 'all' ? '没有匹配的曲目' : '音乐库还是空的'}</h2>
+            <p>{query || identifiedFilter !== 'all' || kindFilter !== 'all' ? '试试其他关键词或筛选条件。' : '请检查服务器音乐目录是否挂载并完成扫描。'}</p></div>
         ) : null}
       </section>
     )
@@ -861,14 +956,30 @@ export default function WebApp() {
     return (
       <section className="web-page" aria-labelledby="web-ai-title">
         <div className="web-page-heading">
-          <div><p className="web-eyebrow">SONG INFO</p><h1 id="web-ai-title">AI 检索</h1><p>歌曲资料、介绍、歌词与检索历史</p></div>
+          <div><p className="web-eyebrow">MUSIC LIBRARY</p><h1 id="web-ai-title">曲目资料</h1><p>{overview ? '查看歌词、识别进度和音频问题' : '查找专辑、封面与歌曲介绍'}</p></div>
           <button type="button" className="primary-button web-ai-picker" data-testid="ai-picker"
             onClick={() => setShowTrackPicker(true)}>检索曲目</button>
         </div>
-        <AiSearchCenter key={aiViewKey} initialTab={aiInitialTab} api={api}
+        <MusicViews overview={overview} setOverview={next => {
+          setOverview(next)
+          if (!next) setAiInitialTab(runningAiIds.size ? 'running' : 'history')
+        }} running={runningAiIds.size} />
+        {overview ? <>
+          {enrichment.notice}
+          {enrichment.status ? <MusicOverview counts={enrichment.status.counts} status={enrichment.status}
+            pending={pending.length} unmatched={noMatchTracks?.length ?? 0} actions={enrichment.actions}
+            onReview={() => { setAutoIdentificationDialog('pending'); void autoIdentification.refresh() }}
+            onUnmatched={() => { setAutoIdentificationDialog('no-match'); void autoIdentification.refresh() }}
+            onFilter={(kind, state, search) => {
+              setKindFilter(kind)
+              setIdentifiedFilter(state ?? 'all')
+              setQuery(search ?? '')
+              setActiveTab('library')
+            }} /> : !enrichment.notice && <p className="music-note" role="status">正在读取曲库…</p>}
+        </> : <AiSearchCenter key={aiViewKey} initialTab={aiInitialTab} api={api}
           tasks={aiTasks} loading={aiLoading} loadError={aiLoadError}
           onRefresh={refreshAiTasks} onOpenTrack={openTrackById}
-          renderIcon={(name, className) => <WebIcon name={name} className={className} />} />
+          renderIcon={(name, className) => <WebIcon name={name} className={className} />} />}
       </section>
     )
   }
@@ -891,8 +1002,8 @@ export default function WebApp() {
       <nav className="web-navigation" data-testid="navigation" aria-label="主要导航">
         {NAV_ITEMS.map(({ tab, label, icon }) => (
           <button type="button" key={tab} data-testid={`nav-${tab}`} aria-current={activeTab === tab && !detailTrack ? 'page' : undefined}
-            className={activeTab === tab ? 'is-active' : ''} onClick={() => { setActiveTab(tab); setDetailTrack(null) }}>
-            <WebIcon name={icon} />
+            className={activeTab === tab ? 'is-active' : ''} onClick={() => { if (tab === 'ai') setOverview(true); setActiveTab(tab); setDetailTrack(null) }}>
+            {tab === 'ai' ? <MusicGlyph name="disc" size={20} /> : <WebIcon name={icon} />}
             <span>{label}</span>
           </button>
         ))}
@@ -901,18 +1012,25 @@ export default function WebApp() {
       <main className="web-main" data-testid="main" ref={mainRef}>
         {detailTrack ? (
           <section className="web-page web-track-detail-page">
-            <header className="web-detail-heading">
-              <button type="button" className="web-back" onClick={() => setDetailTrack(null)}>‹ 返回</button>
-              <div className="web-detail-actions">
-                <button type="button" className="quiet-button danger" onClick={openTrackDialog}>删除</button>
-              </div>
-            </header>
-            <TrackDetail key={detailTrack.id} api={api} track={detailTrack} tasks={aiTasks}
+            <TrackDetail key={detailTrack.id} api={api} navigation={browse.navigation} track={detailTrack} tasks={aiTasks} onOpenAlternate={openTrackById}
               playing={currentTrack?.id === detailTrack.id && isPlaying}
+              onDelete={openTrackDialog}
+              positionSec={currentTrack?.id === detailTrack.id && currentTrack.id === lastPosition.current.id ? detailPosition : undefined}
+              onPlayAt={seconds => {
+                if (currentTrack?.id === detailTrack.id) {
+                  playerRef.current?.seek(seconds)
+                  if (!isPlaying) playerRef.current?.togglePlay()
+                  return
+                }
+                const index = queue.findIndex(t => t.id === detailTrack.id)
+                if (index >= 0) playQueueIndex(index, seconds)
+                else startQueue([detailTrack], 0, seconds)
+              }}
               coverFallbackClassName={sleeveClass(detailTrack.id)}
               onReviewPending={detailPending ? () => setAutoIdentificationDialog('detail') : undefined}
               onRefreshTasks={refreshAiTasks}
               onOpenTasks={history => {
+                setOverview(false)
                 setAiInitialTab(history ? 'history' : 'running')
                 setAiViewKey(value => value + 1)
                 setActiveTab('ai')
@@ -964,7 +1082,10 @@ export default function WebApp() {
           setQueue(items => items.map(fillDuration))
         }}
         onVolumeChange={() => {}}
-        onPositionChange={() => {}}
+        onPositionChange={seconds => {
+          lastPosition.current = { id: currentTrack?.id || '', seconds }
+          if (detailTrack && currentTrack?.id === detailTrack.id) setDetailPosition(seconds)
+        }}
         onShuffleChange={changeShuffle}
         onRepeatChange={cycleRepeatMode}
         onTemporaryEnded={() => {}}
@@ -980,6 +1101,7 @@ export default function WebApp() {
         <AiTrackPicker api={api} runningIds={runningAiIds} onClose={() => setShowTrackPicker(false)} onStarted={() => {
           setShowTrackPicker(false)
           setActiveTab('ai')
+          setOverview(false)
           setAiInitialTab('running')
           setAiViewKey(value => value + 1)
           refreshAiTasks()
@@ -1025,7 +1147,9 @@ export default function WebApp() {
               min={1} max={500} step={1} value={randomCount}
               onChange={event => { setRandomCount(event.target.value); setRandomResult(null); setRandomError(null) }}
               onKeyDown={event => { if (event.key === 'Enter') playRandomNow() }} />
-            <p>将从整个音乐库中随机选取，替换当前播放队列并立即播放；不足指定数量时播放全部曲目。</p>
+            <p>从{kindFilter === 'all' ? '全部类型' : KIND_OPTIONS.find(([k]) => kindFilter === k)?.[1]}
+              {identifiedFilter !== 'all' && (' · ' + filterName(identifiedFilter))}
+              {query.trim() && ` · “${query.trim()}”`}的 {libraryTotal.toLocaleString()} 首中随机选取，替换队列并播放。数量不足时播放全部可用曲目。</p>
             {randomError && (
               <ActionNotice title={randomError} tone="error"
                 action={randomFailed ? { label: '重试', run: () => setRandomReload(value => value + 1) } : undefined}
@@ -1085,32 +1209,8 @@ export default function WebApp() {
           onClose={() => setAutoIdentificationDialog(null)} onRefresh={autoIdentification.refresh}
           onDismissError={autoIdentification.clearError} />
       )}
-      {autoIdentificationDialog === 'no-match' && (
-        <AppDialog title="自动识别未匹配" onClose={() => setAutoIdentificationDialog(null)} footer={
-          <button type="button" className="primary-button" onClick={() => setAutoIdentificationDialog(null)}>完成</button>
-        }>
-          <div className="web-auto-review" data-testid="auto-identification-no-match-dialog">
-            <p className="web-auto-review-intro">这些曲目的声纹与文字检索都没有找到匹配。之后重新播放会再次查询，也可以在曲目详情中手动识别。</p>
-            {autoIdentification.error && <ActionNotice title="未能更新识别记录" message={autoIdentification.error}
-              action={{ label: '重试', run: () => void autoIdentification.refresh() }} />}
-            {!noMatchTracks?.length ? <p role="status">当前没有未匹配的曲目。</p> : (
-              <ul className="web-result-track-list">
-                {noMatchTracks.slice(0, noMatchLimit).map(track => <li key={track.trackId}>
-                  <strong>{track.title}</strong><span>{track.artist || '未知艺术家'}</span>
-                  <button type="button" className="quiet-button web-result-track-detail" aria-label={`查看 ${track.title} 详情`} onClick={() => {
-                    void openTrackById(track.trackId).then(() => setAutoIdentificationDialog(null)).catch(error => {
-                      setAutoIdentificationDialog(null)
-                      setNotice({ title: '未能打开曲目详情', message: readableRequestError(error), tone: 'error' })
-                    })
-                  }}>详情</button>
-                </li>)}
-              </ul>
-            )}
-            {(noMatchTracks?.length ?? 0) > noMatchLimit && <button type="button" className="quiet-button"
-              onClick={() => setNoMatchLimit(limit => limit + PAGE_SIZE)}>显示更多</button>}
-          </div>
-        </AppDialog>
-      )}
+      {autoIdentificationDialog === 'no-match' &&
+        <UnmatchedTracks tracks={noMatchTracks ?? []} onOpen={openTrackById} onClose={() => setAutoIdentificationDialog(null)} />}
       {notice && <div className="web-toast"><ActionNotice {...notice} onDismiss={() => setNotice(null)} /></div>}
     </div>
   )

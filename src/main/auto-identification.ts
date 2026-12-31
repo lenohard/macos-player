@@ -1,16 +1,15 @@
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
-import type { LibraryService, TrackRow } from './library'
+import type { LibraryService } from './library'
 import { compareCandidates, decideAutoApply, scoreCandidates } from './identification-scoring'
 import type { CandidateScore, CandidateSimilarityOptions, ScoreDecision } from './identification-scoring'
-import { trustedCoverUrl } from '../shared/cover-url'
+import { hasIdentification, rowToTrack } from './track-summary'
 import type {
   AutoIdentificationMutation,
   AutoIdentificationPending,
   AutoIdentificationState,
   AutoIdentificationTrack,
   MusicBrainzCandidate,
-  Track,
   TrackDetail,
   TrackIdentification,
   TrackIdentificationResult
@@ -22,12 +21,12 @@ import type {
  * 设计约束：
  * - 同时复用 identifyTrack 的 fingerprint 与 text 通道及限流；声纹优先，单边命中可作备选。
  *   同一时刻只发起一次自动请求（避免与前端/手工识别抢占），忙时返回 429 供前端退避。
- * - 自动写入由综合置信度决定（identification-scoring.ts，门槛见 decideAutoApply）：
+ * - 开启 applySingle 时，合并后唯一有效录音可直接写入。其余自动写入由综合置信度决定（identification-scoring.ts，门槛见 decideAutoApply）：
  *   计分证据 = 检索/指纹分数 + 文件名 + 既有标签 + 时长（同源只计一次）；要求
  *   provider 分 ≥ 90、≥2 项证据且含本地证据、置信度 ≥ 95、跨身份显著领先、
  *   同身份录音未贴身难分、版本标记（live/remaster 等）一致。候选一致与 AcoustID
  *   命中溯源只入审计（含免责说明），不计分：同一次命中可映射多个录音，hit ≠ 独立提交。
- *   低置信度/incomplete 一律不写入，回落待确认；incomplete 0 候选不落地、可重试；
+ *   合并后只有一条有效候选时直接采用；其他情况继续评分。incomplete 0 候选可重试。
  * - 仅两路均正常完成且零候选才记 no-result；重新播放可重查，不永久屏蔽旧记录。
  * - 超时/网络错误及 incomplete 零候选不写持久记录、不计为无匹配，允许随后重试。
  * - 开关关闭：保留队列与持久记录，不写尚未完成的自动结果（以启用代数判定，
@@ -76,6 +75,8 @@ export interface AutoIdentificationDeps {
   now?: () => number
   /** 桌面允许本地与已接入的网盘曲目；Web 保持仅本地曲目的默认限制。 */
   allowCloudTracks?: boolean
+  /** 桌面与 Web 均开启唯一有效候选自动采用，多候选继续评分。 */
+  applySingle?: boolean
 }
 
 type PersistState = 'active' | 'no-result' | 'ignored'
@@ -248,19 +249,6 @@ function parsePersistedResult(json: string | null): TrackIdentificationResult | 
   }
 }
 
-function toTrack(row: TrackRow): Track {
-  return {
-    id: row.id,
-    title: row.title,
-    artist: row.artist,
-    durationSec: row.duration_sec,
-    sourceId: row.source_id,
-    playbackUrl: `app-media://${row.id}/audio`,
-    identified: Boolean(row.mb_recording_id || row.ai_identified_at != null),
-    coverUrl: trustedCoverUrl(row.cover_url)
-  }
-}
-
 export class AutoIdentificationService {
   private readonly now: () => number
   private readonly db: DatabaseSync
@@ -302,6 +290,18 @@ export class AutoIdentificationService {
       'SELECT value FROM auto_identification_settings WHERE key = ?'
     ).get('enabled') as { value: string } | undefined
     this.enabled = setting?.value === '1'
+    if (this.enabled) this.applySavedSingles()
+  }
+
+  private applySavedSingles(): void {
+    if (!this.deps.applySingle) return
+    for (const row of this.activeRows()) {
+      const result = parsePersistedResult(row.result_json)
+      if (result?.candidates.length !== 1) continue
+      const track = this.library.getTrackDetail(row.track_id)
+      if (!track || track.identified || track.sourceId !== 'local' || track.modifiedAt > row.updated_at) continue
+      this.absorbResult(track, result)
+    }
   }
 
   close(): void {
@@ -317,7 +317,7 @@ export class AutoIdentificationService {
     const pending: AutoIdentificationPending[] = []
     for (const row of this.activeRows()) {
       const track = this.library.getTrackRow(row.track_id)
-      if (!track || track.mb_recording_id || track.ai_identified_at != null) {
+      if (!track || hasIdentification(track)) {
         this.remove(row.track_id)
         continue
       }
@@ -327,11 +327,13 @@ export class AutoIdentificationService {
     const noMatch: AutoIdentificationTrack[] = []
     for (const row of this.noResultRows()) {
       const track = this.library.getTrackRow(row.track_id)
-      if (!track || track.mb_recording_id || track.ai_identified_at != null) continue
+      if (!track || hasIdentification(track)) continue
       noMatch.push({ trackId: row.track_id, title: track.title, artist: track.artist })
     }
     return { enabled: this.enabled, pending, noMatch }
   }
+
+  get isEnabled(): boolean { return this.enabled }
 
   setEnabled(enabled: boolean): AutoIdentificationState {
     if (typeof enabled !== 'boolean') throw new AutoIdentificationError('开关参数必须是布尔值。', 400)
@@ -342,6 +344,7 @@ export class AutoIdentificationService {
     if (this.enabled !== enabled) {
       this.enabled = enabled
       this.generation += 1
+      if (enabled) this.applySavedSingles()
     }
     return this.state()
   }
@@ -405,7 +408,7 @@ export class AutoIdentificationService {
     }
     const track2 = this.library.getTrackRow(trackId)
     return track2?.mb_recording_id
-      ? { state: this.state(), track: toTrack(track2) }
+      ? { state: this.state(), track: rowToTrack(track2) }
       : { state: this.state() }
   }
 
@@ -427,15 +430,15 @@ export class AutoIdentificationService {
     if (track.identified || track.mbRecordingId) {
       // 已被更新的手工识别解决：幂等返回现状（不动 ignored/no-result 记录）。
       if (row?.state === 'active') this.remove(trackId)
-      return { state: this.state(), track: toTrack(this.library.getTrackRow(trackId)!) }
+      return { state: this.state(), track: rowToTrack(this.library.getTrackRow(trackId)!) }
     }
     if (row?.state !== 'active') {
       // 从未进入待确认或已被处理（ignored/no-result）：幂等返回现状。
-      return { state: this.state(), track: toTrack(this.library.getTrackRow(trackId)!) }
+      return { state: this.state(), track: rowToTrack(this.library.getTrackRow(trackId)!) }
     }
     if (recordingId === null) {
       this.upsert(trackId, 'ignored', null, null)
-      return { state: this.state(), track: toTrack(this.library.getTrackRow(trackId)!) }
+      return { state: this.state(), track: rowToTrack(this.library.getTrackRow(trackId)!) }
     }
     // 只接受 pending 中实际存在的候选，防止提交任意未存候选。
     const candidate = parsePersistedResult(row.result_json)?.candidates.find(item => item.id === recordingId)
@@ -458,7 +461,7 @@ export class AutoIdentificationService {
     }
     this.remove(trackId)
     const updated = this.library.getTrackRow(trackId)
-    return updated ? { state: this.state(), track: toTrack(updated) } : { state: this.state() }
+    return updated ? { state: this.state(), track: rowToTrack(updated) } : { state: this.state() }
   }
 
   // ---- 评分审计（结构化日志 + 有界审计表，不含路径/文件名） ----
@@ -508,13 +511,15 @@ export class AutoIdentificationService {
 
   /**
    * 识别结果落地：按综合置信度决策（identification-scoring.ts）并记审计：
-   * 高置信完整候选 → 自动写入；低置信/incomplete/多候选未显著领先/版本不一致 →
+   * 唯一有效候选或高置信完整候选 → 自动写入；多候选未显著领先等 →
    * 待确认；incomplete 0 候选 → 不落地可重试；双通道零候选 → no-result，可在重播时复查。
    */
   private absorbResult(track: TrackDetail, result: TrackIdentificationResult): void {
     const trackId = track.id
     const scores = scoreCandidates(track, result)
-    const decision = decideAutoApply(scores, { incomplete: Boolean(result.incomplete) })
+    const decision = decideAutoApply(scores, {
+      incomplete: Boolean(result.incomplete), applySingle: this.deps.applySingle
+    })
     this.logAudit(trackId, decision, scores)
     if (decision.action === 'deferred') return
     if (decision.action === 'no-result') {

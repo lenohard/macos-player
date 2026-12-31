@@ -248,7 +248,7 @@ export default function AiSettings() {
           <label className="ai-field-label" htmlFor="ai-prompt">自定义歌曲检索提示词</label>
           <textarea id="ai-prompt" className="ai-prompt-input" value={songInfoPrompt}
             placeholder="留空使用内置提示词" onChange={event => setSongInfoPrompt(event.target.value)} rows={5} spellCheck={false} />
-          <span className="ai-field-note">{'使用 {query} 插入曲目信息。自定义提示词须保留 JSON 字段：found、intro、lyrics、lyricsBilingual、reason。'}</span>
+          <span className="ai-field-note">{'用 {query} 插入曲目信息。请保留 found、title、artist、album、coverUrl、intro 和 reason 字段。涉及歌词的旧模板会改用默认资料模板。'}</span>
           {songInfoPrompt && <button type="button" className="quiet-button align-start" onClick={() => setSongInfoPrompt('')}>恢复默认</button>}
         </div>
       </details>

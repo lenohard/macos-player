@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
+  AutoIdentificationState,
+  EnrichmentStatus,
   BaiduAuthStatus,
   BaiduImportResult,
   CloudEntry,
@@ -14,20 +16,27 @@ import type {
   Track,
   TrackDetail as TrackDetailData,
   TrackContextMenuAction,
+  TrackKindFilter,
   UpdateSnapshot,
   WebDAVStatus
 } from '@shared/ipc'
 import ActionNotice, { ErrorToast, problemHint } from './ActionNotice'
+import MusicOverview, { MusicViews } from './MusicOverview'
+import AutoIdentificationReview, { UnmatchedTracks } from './web/AutoIdentificationReview'
 import AiSearchCenter from './AiSearchCenter'
 import AiTrackPicker from './AiTrackPicker'
 import AppDialog from './AppDialog'
 import useSongInfoTasks from './useSongInfoTasks'
 import PlayerBar, { type PlayerBarHandle } from './PlayerBar'
 import SearchField from './SearchField'
+import { LibraryStatus, filteredQuery, recognition, unavailable, type LibraryFilter } from './LibraryStatus'
+import { LibrarySong, matchesTrackQuery, songLabel } from './LibrarySong'
 import SettingsPanel from './SettingsPanel'
 import SyncResultPanel from './SyncResultPanel'
 import { trackSourceLabel } from './sourceLabels'
 import TrackDetail from './TrackDetail'
+import useTrackNavigation from './useTrackNavigation'
+import MusicGlyph from './MusicGlyph'
 
 const sourceIcon: Record<LibrarySource['type'], string> = {
   local: '♫',
@@ -37,7 +46,7 @@ const sourceIcon: Record<LibrarySource['type'], string> = {
 
 const PAGE_SIZE = 100
 
-const AUDIO_EXTENSIONS = new Set(['aac', 'flac', 'm4a', 'mp3', 'ogg', 'wav'])
+const AUDIO_EXTENSIONS = new Set(['aac', 'flac', 'm4a', 'mp3', 'ogg', 'opus', 'wav'])
 
 function isAudioFile(name: string): boolean {
   const extension = name.split('.').pop()?.toLowerCase()
@@ -110,15 +119,6 @@ function shuffleOrder(length: number, currentIndex: number): number[] {
   return order
 }
 
-function matchesTrackQuery(track: Track, query: string): boolean {
-  const q = query.trim().toLowerCase()
-  if (!q) return true
-  return (
-    track.title.toLowerCase().includes(q) ||
-    (track.artist?.toLowerCase().includes(q) ?? false)
-  )
-}
-
 type MainView =
   | { kind: 'source'; sourceId: string }
   | { kind: 'playlist'; playlistId: string }
@@ -132,13 +132,14 @@ type CloudPanel = 'browse' | 'index'
 
 export default function App() {
   const [sources, setSources] = useState<LibrarySource[]>([])
-  const [mainView, setMainView] = useState<MainView>({ kind: 'source', sourceId: 'local' })
+  const [mainView, setMainView] = useState<MainView>({ kind: 'source', sourceId: 'all' })
   const [localTracks, setLocalTracks] = useState<Track[]>([])
   const [libraryTracks, setLibraryTracks] = useState<Track[]>([])
   const [libraryTotal, setLibraryTotal] = useState(0)
   const [libraryOffset, setLibraryOffset] = useState(0)
   const [librarySearch, setLibrarySearch] = useState('')
-  const [identifiedFilter, setIdentifiedFilter] = useState<'all' | 'identified' | 'unidentified'>('all')
+  const [kindFilter, setKindFilter] = useState<TrackKindFilter>('all')
+  const [identifiedFilter, setIdentifiedFilter] = useState<LibraryFilter>('all')
   const [playlistSearch, setPlaylistSearch] = useState('')
   const [playlistTracks, setPlaylistTracks] = useState<Track[]>([])
   const [favoriteTracks, setFavoriteTracks] = useState<Track[]>([])
@@ -156,7 +157,9 @@ export default function App() {
   const playerBarRef = useRef<PlayerBarHandle>(null)
   const queuePersistenceReady = useRef(false)
   const librarySearchRef = useRef('')
-  const identifiedFilterRef = useRef<'all' | 'identified' | 'unidentified'>('all')
+  const kindFilterRef = useRef<TrackKindFilter>('all')
+  const libraryPageRef = useRef<HTMLDivElement>(null)
+  const identifiedFilterRef = useRef<LibraryFilter>('all')
   const cloudSourceRef = useRef<'baidu' | 'quark' | 'all' | 'local'>('baidu')
   const libraryRequestSeq = useRef(0)
   const playlistRequestSeq = useRef(0)
@@ -201,7 +204,11 @@ export default function App() {
   const [isWebdavBusy, setIsWebdavBusy] = useState(false)
   const [webdavPanel, setWebdavPanel] = useState<CloudPanel>('browse')
   const [settingsSection, setSettingsSection] = useState<'connections' | 'identification' | 'backup' | 'ai' | 'about'>('connections')
-  const [autoIdentifyUncertainId, setAutoIdentifyUncertainId] = useState<string | null>(null)
+  const [identification, setIdentification] = useState<AutoIdentificationState>({ enabled: false, pending: [], noMatch: [] })
+  const [insights, setInsights] = useState<EnrichmentStatus['counts']>()
+  const [insightsFailed, setInsightsFailed] = useState(false)
+  const [review, setReview] = useState<{ id?: string; unmatched?: boolean } | null>(null)
+  const [resolving, setResolving] = useState<{ trackId: string; recordingId: string | null } | null>(null)
   const [autoIdentifyEnabled, setAutoIdentifyEnabled] = useState<boolean | null>(null)
   const [autoIdentifyBusy, setAutoIdentifyBusy] = useState(false)
   const [autoIdentifyError, setAutoIdentifyError] = useState<string | null>(null)
@@ -243,6 +250,7 @@ export default function App() {
     try {
       const settings = await window.api.desktopAutoIdentificationGet()
       setAutoIdentifyEnabled(settings.enabled)
+      setIdentification(settings)
     } catch {
       setAutoIdentifyError('暂时无法读取自动识别设置。')
     }
@@ -255,6 +263,7 @@ export default function App() {
     try {
       const settings = await window.api.desktopAutoIdentificationSet(enabled)
       setAutoIdentifyEnabled(settings.enabled)
+      setIdentification(settings)
     } catch {
       setAutoIdentifyError('自动识别设置未能保存，请重试。')
     } finally {
@@ -263,6 +272,39 @@ export default function App() {
   }, [autoIdentifyBusy])
 
   useEffect(() => { void loadAutoIdentification() }, [loadAutoIdentification])
+  const overviewVisible = mainView.kind === 'ai' && mainView.history === undefined
+  const loadInsights = useCallback(() => {
+    void window.api.libraryInsights().then(counts => {
+      setInsights(counts)
+      setInsightsFailed(false)
+    }).catch(() => setInsightsFailed(true))
+    void loadAutoIdentification()
+  }, [loadAutoIdentification])
+
+  useEffect(() => {
+    if (!overviewVisible) return
+    loadInsights()
+    return window.api.onLibraryChanged(loadInsights)
+  }, [overviewVisible, loadInsights])
+
+  function reviewTrack(id?: string): (() => void) | undefined {
+    return id && identification.pending.some(item => item.trackId === id) ? () => setReview({ id }) : undefined
+  }
+
+  async function resolvePending(trackId: string, recordingId: string | null): Promise<string | null> {
+    if (resolving) return '正在保存上一首。'
+    setResolving({ trackId, recordingId })
+    try {
+      const result = await window.api.desktopAutoIdentificationResolve(trackId, recordingId)
+      setIdentification(result.state)
+      if (result.track) mergeLibraryTrack(result.track)
+      if (review?.id === trackId) setReview(null)
+      setAutoIdentifyFeedback(current => current?.trackId === trackId ? null : current)
+      loadInsights()
+      return null
+    } catch { return '未能保存这个版本，请刷新后重试。' }
+    finally { setResolving(null) }
+  }
 
   const activeSourceId = mainView.kind === 'source' ? mainView.sourceId : 'baidu'
   const activePlaylistId = mainView.kind === 'playlist' ? mainView.playlistId : null
@@ -302,10 +344,17 @@ export default function App() {
 
   const loadLibraryPage = useCallback(async (sourceId: string, offset = 0, search?: string): Promise<void> => {
     const seq = ++libraryRequestSeq.current
-    const query = (search ?? librarySearchRef.current).trim()
+    const filter = sourceId === 'all' ? identifiedFilterRef.current : 'all'
+    const query = filteredQuery(filter, search ?? librarySearchRef.current)
     try {
-      const page = await window.api.listTracksPage(sourceId, offset, PAGE_SIZE, query || undefined,
-        identifiedFilterRef.current)
+      const identified = recognition(filter)
+      const kind = sourceId === 'all' ? kindFilterRef.current : 'all'
+      let page = await window.api.listTracksPage(sourceId, offset, PAGE_SIZE, query || undefined, identified, kind)
+      if (seq !== libraryRequestSeq.current) return
+      if (offset && offset >= page.total) {
+        const last = Math.max(0, Math.ceil(page.total / PAGE_SIZE) - 1) * PAGE_SIZE
+        page = await window.api.listTracksPage(sourceId, last, PAGE_SIZE, query || undefined, identified, kind)
+      }
       if (seq !== libraryRequestSeq.current) return
       setLibraryTracks(page.tracks)
       setLibraryTotal(page.total)
@@ -315,12 +364,30 @@ export default function App() {
     }
   }, [])
 
-  const changeIdentifiedFilter = useCallback((next: 'all' | 'identified' | 'unidentified'): void => {
+  const changeIdentifiedFilter = useCallback((next: LibraryFilter): void => {
     identifiedFilterRef.current = next
     setIdentifiedFilter(next)
     setLibraryOffset(0)
     void loadLibraryPage(cloudSourceRef.current, 0)
   }, [loadLibraryPage])
+
+  function changeKindFilter(next: TrackKindFilter): void {
+    kindFilterRef.current = next
+    setKindFilter(next)
+    void loadLibraryPage('all', 0)
+  }
+
+  function clearLibraryFilters(): void {
+    setKindFilter(kindFilterRef.current = 'all')
+    setIdentifiedFilter(identifiedFilterRef.current = 'all')
+    setLibrarySearch(librarySearchRef.current = '')
+    void loadLibraryPage('all', 0, '')
+  }
+
+  function turnLibraryPage(next: number): void {
+    libraryPageRef.current?.scrollIntoView({ block: 'start' })
+    void loadLibraryPage('all', next)
+  }
 
   const runLibrarySearch = useCallback(
     (query: string): void => {
@@ -338,6 +405,7 @@ export default function App() {
       cloudSourceRef.current = next
       setLibraryOffset(0)
       setLibrarySearch('')
+      librarySearchRef.current = ''
       void loadLibraryPage(next, 0, '')
     }
   }, [mainView, loadLibraryPage])
@@ -379,17 +447,25 @@ export default function App() {
     void refreshAllTracksTotal()
     void loadLibraryPage(cloudSourceRef.current, libraryOffset)
     if (activePlaylistId) void refreshPlaylistTracks(activePlaylistId)
+    // Look up fresh metadata by ID without replacing the queue, order, or current selection.
+    const active = new Set([detailTrack?.id, temporaryTrack?.id, tracks[currentIndex]?.id])
+    for (const id of active) {
+      if (id) void window.api.trackGetDetail(id).then(t => { if (t) mergeLibraryTrack(t) }).catch(() => {})
+    }
+    if (tracks.length) void window.api.queueLoad().then(saved => {
+      if (!saved?.tracks.length) return
+      const updates = new Map(saved.tracks.map(item => [item.id, item]))
+      setTracks(queue => queue.map(item => updates.get(item.id) ?? item))
+    }).catch(() => {})
   }), [activePlaylistId, libraryOffset, loadLibraryPage, refreshPlaylists, refreshFavorites,
-    refreshAllTracksTotal, refreshPlaylistTracks])
+    refreshAllTracksTotal, refreshPlaylistTracks, mergeLibraryTrack, detailTrack?.id, temporaryTrack?.id, tracks, currentIndex])
 
   function playAllFromPlaylist(): void {
-    if (playlistTracks.length === 0) return
-    replaceQueueAndPlay(playlistTracks)
+    if (visiblePlaylistRows.length) replaceQueueAndPlay(visiblePlaylistRows)
   }
 
   function playRandomTwentyFromPlaylist(): void {
-    if (playlistTracks.length === 0) return
-    replaceQueueAndPlay(pickRandomTracks(playlistTracks, 20))
+    if (visiblePlaylistRows.length) replaceQueueAndPlay(pickRandomTracks(visiblePlaylistRows, 20))
   }
 
   function playAllFromFavorites(): void {
@@ -402,21 +478,17 @@ export default function App() {
     replaceQueueAndPlay(pickRandomTracks(favoriteTracks, 20))
   }
 
-  async function playAllFromLibrary(sourceId: string): Promise<void> {
+  async function playLibrarySelection(random = false): Promise<void> {
+    const seq = libraryRequestSeq.current
     try {
-      const all = await window.api.listTracks(sourceId)
-      if (all.length > 0) replaceQueueAndPlay(all)
+      const { tracks: selection } = await window.api.listTracksPage('all', 0, Math.max(libraryTotal, allTracksTotal),
+        filteredQuery(identifiedFilter, librarySearch), recognition(identifiedFilter), kindFilter)
+      if (seq !== libraryRequestSeq.current || !selection.length) return
+      const playable = selection.filter(track => !unavailable(track))
+      if (!playable.length) { setError({ title: '当前结果中没有可播放的曲目' }); return }
+      replaceQueueAndPlay(random ? pickRandomTracks(playable, 20) : playable)
     } catch (reason) {
-      setError(messageFrom(reason, '无法载入全部音乐'))
-    }
-  }
-
-  async function playRandomTwentyFromLibrary(sourceId: string): Promise<void> {
-    try {
-      const all = await window.api.listTracks(sourceId)
-      if (all.length > 0) replaceQueueAndPlay(pickRandomTracks(all, 20))
-    } catch (reason) {
-      setError(messageFrom(reason, '无法载入全部音乐'))
+      setError(messageFrom(reason, '无法载入选中的音乐'))
     }
   }
 
@@ -463,7 +535,7 @@ export default function App() {
         if (status.connected) {
           void loadBaiduDirectory('/')
           void window.api.baiduListRoots().then(setBaiduRoots)
-          void loadLibraryPage('baidu', 0)
+          if (cloudSourceRef.current === 'baidu') void loadLibraryPage('baidu', 0)
         }
       })
       .catch(() => setBaiduStatus({ configured: false, connected: false, expiresAt: null }))
@@ -634,7 +706,9 @@ export default function App() {
     if (mainView.kind === 'favorites') void refreshFavorites()
   }, [mainView.kind, refreshFavorites])
 
-  function replaceQueueAndPlay(queue: Track[]): void {
+  function replaceQueueAndPlay(input: Track[]): void {
+    const queue = input.filter(track => !unavailable(track))
+    if (!queue.length) return
     requestPlayback()
     setTemporaryTrack(null)
     setTracks(queue)
@@ -800,7 +874,7 @@ export default function App() {
   function playLibraryTrack(pageLocalIndex: number): void {
     if (pageLocalIndex < 0 || pageLocalIndex >= libraryTracks.length) return
     const track = libraryTracks[pageLocalIndex]
-    if (track) playTemporary(track)
+    if (track && !unavailable(track)) playTemporary(track)
   }
 
   async function chooseLocalTracks(): Promise<void> {
@@ -1142,6 +1216,7 @@ export default function App() {
   const currentTrack = temporaryTrack ?? tracks[currentIndex]
   const currentTrackId = currentTrack?.id ?? null
   const detailReturnView = mainView.kind === 'trackDetail' ? mainView.returnTo : null
+  const browse = useTrackNavigation(detailReturnView ? detailTrack?.id : undefined, openTrackDetail, libraryTracks, '.library-content')
 
   // 底部封面与手动识别均按当前 id 获取详情；切歌后立即清空，拒绝旧请求回写。
   useEffect(() => {
@@ -1165,7 +1240,7 @@ export default function App() {
       if (mutation.track) mergeLibraryTrack(mutation.track)
       const pending = mutation.state.pending.some(item => item.trackId === playingTrack.id)
       const noMatch = mutation.state.noMatch.some(item => item.trackId === playingTrack.id)
-      setAutoIdentifyUncertainId(pending ? playingTrack.id : null)
+      setIdentification(mutation.state)
       setAutoIdentifyFeedback({ trackId: playingTrack.id,
         text: mutation.track ? '自动识别成功' : pending ? '自动识别待确认' : noMatch ? '自动识别无匹配' : '自动识别未完成，可重试' })
     }).catch(error => {
@@ -1240,8 +1315,8 @@ export default function App() {
         <nav className="source-nav" aria-label="发现">
           <button type="button" className={`source-button ${mainView.kind === 'ai' ? 'active' : ''}`}
             aria-current={mainView.kind === 'ai' ? 'page' : undefined} onClick={() => setMainView({ kind: 'ai' })}>
-            <span className="source-icon source-local" aria-hidden="true">✦</span>
-            <span>AI 检索</span>
+            <span className="source-icon source-local" aria-hidden="true"><MusicGlyph name="disc" size={16} /></span>
+            <span>曲目资料</span>
             {runningAiTasks.length > 0 && <span className="source-status ai-nav-count" title="进行中的检索">{runningAiTasks.length} 进行中</span>}
           </button>
         </nav>
@@ -1260,7 +1335,7 @@ export default function App() {
             onClick={() => setMainView({ kind: 'source', sourceId: 'all' })}
           >
             <span className="source-icon source-local" aria-hidden="true">♬</span>
-            <span>所有歌曲</span>
+            <span>所有音乐</span>
             <span className="native-badge">系统</span>
             <span className="source-status">{allTracksTotal}</span>
           </button>
@@ -1323,7 +1398,7 @@ export default function App() {
 
       <main className="main-content">
         <div className="window-drag-region main-window-drag-region" />
-        <header className="content-header">
+        {!detailReturnView && <header className="content-header">
           <div>
             <p className="eyebrow">
               {mainView.kind === 'settings'
@@ -1335,31 +1410,37 @@ export default function App() {
                     ? '收藏'
                     : isPlaylistView
                       ? '歌单'
-                      : mainView.kind === 'trackDetail'
-                        ? '曲目详情'
-                        : '音乐库'}
+                      : '音乐库'}
             </p>
             <h1>
               {mainView.kind === 'settings'
                 ? SETTINGS_TITLES[settingsSection]
-                : mainView.kind === 'ai' ? 'AI 检索'
+                : mainView.kind === 'ai' ? '曲目资料'
                 : mainView.kind === 'queue'
                   ? '当前播放'
                   : mainView.kind === 'favorites'
                     ? '我喜欢'
                     : isPlaylistView
                       ? activePlaylist?.name ?? '歌单'
-                      : mainView.kind === 'trackDetail'
-                        ? detailTrack?.title ?? '曲目'
-                        : isAll
+                      : isAll
                           ? '所有音乐'
                           : activeSource?.name ?? '音乐'}
             </h1>
           </div>
           {mainView.kind === 'ai' && (
             <div className="header-actions">
-              <button type="button" className="quiet-button" onClick={openAiSettings}>大模型设置</button>
+              {!overviewVisible && <button type="button" className="quiet-button" onClick={openAiSettings}>检索设置</button>}
               <button type="button" className="primary-button" onClick={() => setShowTrackPicker(true)}>检索曲目</button>
+            </div>
+          )}
+          {isAll && (
+            <div className="header-actions">
+              <button className="primary-button" onClick={() => void playLibrarySelection()} disabled={!libraryTotal}>
+                {kindFilter !== 'all' || identifiedFilter !== 'all' || librarySearch.trim() ? '播放结果' : '全部播放'}
+              </button>
+              <button className="quiet-button" onClick={() => void playLibrarySelection(true)} disabled={!libraryTotal}>
+                {libraryTotal > 20 ? '随机 20 首' : '随机播放'}
+              </button>
             </div>
           )}
           {isLocal && (
@@ -1380,7 +1461,7 @@ export default function App() {
               setMainView({ kind: 'settings' })
             }}>连接设置</button>
           )}
-        </header>
+        </header>}
 
         {syncProgress?.phase === 'scanning' && (
           <div className="sync-banner" role="status" title={syncProgress.currentPath}>
@@ -1396,11 +1477,28 @@ export default function App() {
         )}
 
         <section className="library-content" key={mainView.kind === 'source' ? mainView.sourceId : mainView.kind === 'playlist' ? mainView.playlistId : mainView.kind}>
-          {mainView.kind === 'ai' && (
-            <AiSearchCenter key={aiRunningView} initialTab={mainView.history ? 'history' : 'running'}
+          {mainView.kind === 'ai' && <section className="music-center">
+            <MusicViews overview={overviewVisible} running={runningAiTasks.length} setOverview={value =>
+              setMainView(value ? { kind: 'ai' } : { kind: 'ai', history: runningAiTasks.length === 0 })} />
+            {overviewVisible ? <>
+              {insightsFailed && <ActionNotice title="曲库概览加载失败" action={{ label: '重试', run: loadInsights }} />}
+              {insights ? <MusicOverview counts={insights} pending={identification.pending.length}
+                unmatched={identification.noMatch.length} onReview={() => setReview({})}
+                onUnmatched={() => setReview({ unmatched: true })}
+                onFilter={(kind, state, search) => {
+                  cloudSourceRef.current = 'all'
+                  setKindFilter(kindFilterRef.current = kind)
+                  setIdentifiedFilter(identifiedFilterRef.current = state ?? 'all')
+                  setLibrarySearch(librarySearchRef.current = search ?? '')
+                  setLibraryOffset(0)
+                  setMainView({ kind: 'source', sourceId: 'all' })
+                  void loadLibraryPage('all', 0, search ?? '')
+                }} actions={<p className="music-note">这台电脑从 Corner Web 同步已匹配的曲目资料、歌词和检查结果。播放仍使用所选音源。</p>} />
+                : !insightsFailed && <p role="status" className="music-note">正在读取曲库…</p>}
+            </> : <AiSearchCenter key={aiRunningView} initialTab={mainView.history ? 'history' : 'running'}
               tasks={aiTasks} loading={aiLoading} loadError={aiLoadError}
-              onRefresh={refreshAiTasks} onOpenTrack={openTrackById} onOpenSettings={openAiSettings} />
-          )}
+              onRefresh={refreshAiTasks} onOpenTrack={openTrackById} onOpenSettings={openAiSettings} />}
+          </section>}
           {mainView.kind === 'settings' && (
             <SettingsPanel
               section={settingsSection}
@@ -1429,13 +1527,33 @@ export default function App() {
           )}
 
           {detailReturnView && detailTrack && (
-            <TrackDetail key={detailTrack.id}
+            <TrackDetail key={detailTrack.id} navigation={browse.navigation}
               track={detailTrack}
               tasks={aiTasks}
               onRefreshTasks={refreshAiTasks}
-              onOpenTasks={history => setMainView({ kind: 'ai', history })}
+              onReviewPending={!detailTrack.identified ? reviewTrack(detailTrack.id) : undefined}
+              onOpenTasks={history => setMainView({ kind: 'ai', history: !!history })}
               onBack={() => setMainView(detailReturnView)}
-              onPlay={() => playTemporary(detailTrack)}
+              playing={currentTrackId === detailTrack.id && isPlaying}
+              positionSec={currentTrackId === detailTrack.id ? positionSec : undefined}
+              onPlay={() => {
+                if (currentTrackId === detailTrack.id) playerBarRef.current?.togglePlay()
+                else playTemporary(detailTrack)
+              }}
+              onPlayAt={seconds => {
+                if (currentTrackId === detailTrack.id) {
+                  playerBarRef.current?.seek(seconds)
+                  if (!isPlaying) playerBarRef.current?.togglePlay()
+                  return
+                }
+                playerBarRef.current?.play(detailTrack, seconds)
+                playTemporary(detailTrack)
+              }}
+              onOpenAlternate={async id => {
+                const alternate = await window.api.trackGetDetail(id)
+                if (!alternate) throw new Error('找不到较长的录音')
+                setDetailTrack(alternate)
+              }}
               onLibraryChanged={updated => {
                 if (updated) mergeLibraryTrack(updated)
                 void loadLibraryPage(cloudSourceRef.current, libraryOffset)
@@ -1474,14 +1592,11 @@ export default function App() {
                       event.preventDefault()
                       void showTrackContextMenu(track, { queueIndex: index })
                     }}
-                    aria-label={`${track.title}，${trackSourceLabel(track.sourceId)}`}
+                    aria-label={songLabel(track)}
                     role="row"
                   >
                     <span className="track-number">{index === currentIndex && !temporaryTrack ? '▶' : index + 1}</span>
-                    <span className="track-name-cell">
-                      <span className="track-name">{track.title}</span>
-                      <span className="track-artist">{track.artist ?? trackSourceLabel(track.sourceId)}</span>
-                    </span>
+                    <LibrarySong track={track} />
                     <span className="track-source">{trackSourceLabel(track.sourceId)}</span>
                   </button>
                 ))}
@@ -1513,14 +1628,14 @@ export default function App() {
                   <button
                     className="primary-button"
                     onClick={playAllFromPlaylist}
-                    disabled={playlistTracks.length === 0}
+                    disabled={visiblePlaylistRows.length === 0}
                   >
                     全部播放
                   </button>
                   <button
                     className="quiet-button"
                     onClick={playRandomTwentyFromPlaylist}
-                    disabled={playlistTracks.length === 0}
+                    disabled={visiblePlaylistRows.length === 0}
                   >
                     随机选择20首
                   </button>
@@ -1566,7 +1681,7 @@ export default function App() {
                       event.preventDefault()
                       if (activePlaylistId) void showTrackContextMenu(track, { playlistId: activePlaylistId })
                     }}
-                    aria-label={`${track.title}，${trackSourceLabel(track.sourceId)}`}
+                    aria-label={songLabel(track)}
                     onKeyDown={event => {
                       if (event.key === 'Enter' || event.key === ' ') {
                         event.preventDefault()
@@ -1575,10 +1690,7 @@ export default function App() {
                     }}
                   >
                     <span className="track-number">{track.id === currentTrackId ? '▶' : rowIndex + 1}</span>
-                    <span className="track-name-cell">
-                      <span className="track-name">{track.title}</span>
-                      <span className="track-artist">{trackSourceLabel(track.sourceId)}</span>
-                    </span>
+                    <LibrarySong track={track} />
                     <span className="track-source">{trackSourceLabel(track.sourceId)}</span>
                     <button
                       className="row-play-button"
@@ -1638,16 +1750,10 @@ export default function App() {
                         openTrackDetail(track)
                       }
                     }}
-                    aria-label={`${track.title}，${trackSourceLabel(track.sourceId)}`}
+                    aria-label={songLabel(track)}
                   >
                     <span className="track-number">{track.id === currentTrackId ? '▶' : rowIndex + 1}</span>
-                    <span className="track-name-cell">
-                      <span className="track-name">{track.title}</span>
-                      <span className="track-artist">
-                        {track.artist ?? trackSourceLabel(track.sourceId)}
-                        {track.durationSec != null ? ` · ${formatDuration(track.durationSec)}` : ''}
-                      </span>
-                    </span>
+                    <LibrarySong track={track} duration={formatDuration(track.durationSec)} />
                     <span className="track-source">{trackSourceLabel(track.sourceId)}</span>
                     <button
                       className="row-play-button"
@@ -1677,91 +1783,62 @@ export default function App() {
           )}
 
           {isAll && (
-            <div className="library-panel playlist-panel">
-              <div className="panel-header-row playlist-panel-header">
-                <div>
-                  <p className="panel-title">全部音乐（{libraryTotal} 首）</p>
-                </div>
-                <div className="playlist-actions">
-                  <button
-                    className="primary-button"
-                    onClick={() => void playAllFromLibrary('all')}
-                    disabled={libraryTotal === 0}
-                  >
-                    全部播放
-                  </button>
-                  <button
-                    className="quiet-button"
-                    onClick={() => void playRandomTwentyFromLibrary('all')}
-                    disabled={libraryTotal === 0}
-                  >
-                    随机选择20首
-                  </button>
-                  <div className="filter-chips" role="group" aria-label="识别状态筛选">
-                    {([['all', '全部'], ['identified', '已识别'], ['unidentified', '未识别']] as const).map(([value, label]) => (
-                      <button key={value} type="button" aria-pressed={identifiedFilter === value}
-                        onClick={() => changeIdentifiedFilter(value)}>{label}</button>
+            <div className="library-panel playlist-panel catalog" ref={libraryPageRef}>
+              <div className="catalog-controls">
+                <div className="filter-chips" role="group" aria-label="音乐类型">
+                  {([['all', '全部'], ['song', '歌曲'], ['instrumental', '纯音乐'], ['unknown', '待判断']] as const)
+                    .map(([value, label]) => (
+                      <button key={value} type="button" aria-pressed={kindFilter === value}
+                        onClick={() => changeKindFilter(value)}>{label}</button>
                     ))}
-                  </div>
-                  <SearchField
-                    value={librarySearch}
-                    onChange={setLibrarySearch}
-                    placeholder="搜索标题…"
-                    aria-label="搜索全部音乐"
-                    debounceMs={350}
-                    onDebouncedChange={runLibrarySearch}
-                  />
-                  <div className="pager">
-                    <button
-                      className="quiet-button"
-                      disabled={libraryOffset <= 0}
-                      onClick={() => void loadLibraryPage('all', Math.max(0, libraryOffset - PAGE_SIZE))}
-                    >
-                      上一页
-                    </button>
-                    <span>
-                      {libraryTotal === 0
-                        ? '0 首'
-                        : `${libraryOffset + 1}-${Math.min(libraryOffset + PAGE_SIZE, libraryTotal)}`}
-                    </span>
-                    <button
-                      className="quiet-button"
-                      disabled={libraryOffset + PAGE_SIZE >= libraryTotal}
-                      onClick={() => void loadLibraryPage('all', libraryOffset + PAGE_SIZE)}
-                    >
-                      下一页
-                    </button>
-                  </div>
                 </div>
+                <LibraryStatus value={identifiedFilter} onChange={changeIdentifiedFilter} />
+                <SearchField value={librarySearch} onChange={setLibrarySearch}
+                  placeholder="曲名、歌手、专辑或文件名" aria-label="搜索全部音乐" debounceMs={225}
+                  onDebouncedChange={runLibrarySearch} />
+              </div>
+              <div className="catalog-page">
+                <span role="status" aria-live="polite">
+                  {libraryTotal.toLocaleString()} 首
+                  {libraryTotal > PAGE_SIZE && ` · 第 ${Math.floor(libraryOffset / PAGE_SIZE) + 1} / ${Math.ceil(libraryTotal / PAGE_SIZE)} 页`}
+                </span>
+                {(librarySearch || identifiedFilter !== 'all' || kindFilter !== 'all') &&
+                  <button type="button" className="clear-filters" onClick={clearLibraryFilters}>清除筛选</button>}
+                {libraryTotal > PAGE_SIZE && <div className="pager">
+                  <button className="quiet-button" disabled={libraryOffset <= 0}
+                    onClick={() => turnLibraryPage(Math.max(0, libraryOffset - PAGE_SIZE))}>上一页</button>
+                  <button className="quiet-button" disabled={libraryOffset + PAGE_SIZE >= libraryTotal}
+                    onClick={() => turnLibraryPage(libraryOffset + PAGE_SIZE)}>下一页</button>
+                </div>}
               </div>
               <div className="track-table" role="table" aria-label="全部音乐">
                 <div className="track-table-header" role="row">
-                  <span>#</span><span>标题</span><span>来源</span>
+                  <span>#</span><span>曲名 / 歌手与专辑</span><span>来源</span><span>时长</span><span />
                 </div>
                 {libraryTracks.map((track, index) => (
-                  <button
-                    key={track.id}
-                    className={`track-row ${track.id === currentTrackId ? 'selected' : ''}`}
-                    onClick={() => playLibraryTrack(index)}
-                    onContextMenu={event => {
-                      event.preventDefault()
-                      void showTrackContextMenu(track)
-                    }}
-                    aria-label={`${track.title}，${trackSourceLabel(track.sourceId)}`}
-                    role="row"
-                  >
-                    <span className="track-number">{track.id === currentTrackId ? '▶' : libraryOffset + index + 1}</span>
-                    <span className="track-name-cell">
-                      <span className="track-title-line">
-                        <span className="track-name">{track.title}</span>
-                        {track.identified && <span className="track-flag" title="已完成 MusicBrainz 识别">MB</span>}
+                  <div key={track.id} className={`track-row ${track.id === currentTrackId ? 'selected' : ''}`}
+                    role="row" onContextMenu={event => { event.preventDefault(); void showTrackContextMenu(track) }}>
+                    <button type="button" className="catalog-play" disabled={unavailable(track)} onClick={() => playLibraryTrack(index)}
+                      aria-label={`播放 ${songLabel(track)}`}>
+                      <span className="track-number">{track.id === currentTrackId ? '▶' : libraryOffset + index + 1}</span>
+                      <LibrarySong track={track} />
+                      <span className="track-source" title={track.fromWeb ? '曲目信息来自 Corner Web' : undefined}>
+                        {trackSourceLabel(track.sourceId)}
                       </span>
-                      <span className="track-artist">{track.artist ?? trackSourceLabel(track.sourceId)}</span>
-                    </span>
-                    <span className="track-source">{trackSourceLabel(track.sourceId)}</span>
-                  </button>
+                      <span className="track-duration">{formatDuration(track.durationSec) || '–'}</span>
+                    </button>
+                    <button type="button" className="catalog-more" data-info-track={track.id} aria-label={`查看 ${track.title} 的详情`}
+                      title="查看详情或编辑曲目信息" onClick={() => browse.show(track)}>
+                      <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor"
+                        strokeWidth="1.35" strokeLinecap="round" aria-hidden="true">
+                        <circle cx="8" cy="8" r="6.25"/><path d="M8 7.5v3.4M8 5v.2"/>
+                      </svg>
+                    </button>
+                  </div>
                 ))}
-                {libraryTracks.length === 0 && <div className="directory-empty">没有匹配的曲目。</div>}
+                {!libraryTracks.length && <div className="directory-empty">
+                  {allTracksTotal ? '没有符合条件的曲目。试试缩短关键词，或清除筛选。' : '音乐库还没有曲目。可从左侧添加本机或网盘音乐。'}
+                </div>}
               </div>
             </div>
           )}
@@ -1784,13 +1861,7 @@ export default function App() {
                   role="row"
                 >
                   <span className="track-number">{track.id === currentTrackId ? '▶' : index + 1}</span>
-                  <span className="track-name-cell">
-                    <span className="track-title-line">
-                      <span className="track-name">{track.title}</span>
-                      {track.identified && <span className="track-flag" title="已完成 MusicBrainz 识别">MB</span>}
-                    </span>
-                    <span className="track-artist">{track.artist ?? '本地文件'}</span>
-                  </span>
+                  <LibrarySong track={track} />
                   <span className="track-source">本地</span>
                 </button>
               ))}
@@ -1942,7 +2013,7 @@ export default function App() {
                       <SearchField
                         value={librarySearch}
                         onChange={setLibrarySearch}
-                        placeholder="搜索标题…"
+                        placeholder="搜索曲名、歌手或专辑"
                         aria-label="搜索本地索引"
                         disabled={isBaiduBusy}
                         debounceMs={350}
@@ -1983,10 +2054,7 @@ export default function App() {
                           role="row"
                         >
                           <span className="track-number">{libraryOffset + index + 1}</span>
-                          <span className="track-name-cell">
-                            <span className="track-name">{track.title}</span>
-                            <span className="track-artist">百度网盘</span>
-                          </span>
+                          <LibrarySong track={track} />
                           <span className="track-source">索引</span>
                         </button>
                       ))}
@@ -2124,7 +2192,7 @@ export default function App() {
                       <SearchField
                         value={librarySearch}
                         onChange={setLibrarySearch}
-                        placeholder="搜索标题…"
+                        placeholder="搜索曲名、歌手或专辑"
                         aria-label="搜索 WebDAV 索引"
                         disabled={isWebdavBusy}
                         debounceMs={350}
@@ -2165,10 +2233,7 @@ export default function App() {
                           role="row"
                         >
                           <span className="track-number">{libraryOffset + index + 1}</span>
-                          <span className="track-name-cell">
-                            <span className="track-name">{track.title}</span>
-                            <span className="track-artist">WebDAV</span>
-                          </span>
+                          <LibrarySong track={track} />
                           <span className="track-source">索引</span>
                         </button>
                       ))}
@@ -2187,10 +2252,16 @@ export default function App() {
         </AppDialog>
       )}
       {error && <ErrorToast notice={error} onDismiss={dismissError} />}
+      {review?.unmatched && <UnmatchedTracks tracks={identification.noMatch} onOpen={openTrackById} onClose={() => setReview(null)} />}
+      {review && !review.unmatched && <AutoIdentificationReview
+        pending={review.id ? identification.pending.filter(item => item.trackId === review.id) : identification.pending}
+        resolving={resolving} error={autoIdentifyError} onDismissError={() => setAutoIdentifyError(null)}
+        onRefresh={loadAutoIdentification} onResolve={resolvePending} onClose={() => setReview(null)} />}
       {showTrackPicker && (
         <AiTrackPicker runningIds={runningAiIds} onClose={() => setShowTrackPicker(false)} onStarted={() => {
           setShowTrackPicker(false)
           setAiRunningView(value => value + 1)
+          setMainView({ kind: 'ai', history: false })
           refreshAiTasks()
         }} />
       )}
@@ -2262,7 +2333,7 @@ export default function App() {
         onAddToPlaylist={playlistId => void addCurrentTrackToPlaylist(playlistId)}
         onTrackPlaying={setPlayingTrack}
         identification={{ detail: currentTrackDetail, onApplied: mergeLibraryTrack,
-          uncertain: autoIdentifyUncertainId === currentTrack?.id }}
+          review: !currentTrack?.identified ? reviewTrack(currentTrack?.id) : undefined }}
         autoIdentifyFeedback={currentTrack && autoIdentifyFeedback?.trackId === currentTrack.id
           ? autoIdentifyFeedback.text : undefined}
         isFavorite={currentTrack !== undefined && favoriteTracks.some(track => track.id === currentTrack.id)}

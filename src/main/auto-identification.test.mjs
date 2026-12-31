@@ -88,6 +88,7 @@ function makeService(library, opts = {}) {
       return respond(track, method)
     },
       dataDir: dir,
+      applySingle: opts.applySingle,
       allowCloudTracks: opts.allowCloudTracks,
       lookupShared: opts.lookupShared,
       now: () => clock.now
@@ -307,7 +308,7 @@ test('暂时性错误不落任何持久记录，可立即重试且不计为无�
   } finally { harness.cleanup() }
 })
 
-test('incomplete 绝不自动写入：单候选进待确认，零候选不落地可重试', async () => {
+test('默认桌面策略下 incomplete 绝不自动写入：单候选进待确认，零候选不落地可重试', async () => {
   const library = makeLibrary([makeRow()])
   const harness = makeService(library)
   try {
@@ -655,4 +656,51 @@ test('响应不暴露本机 path', async () => {
     assert.equal(pendingMutation.state.pending.length, 1)
     assert.equal(JSON.stringify(pendingMutation).includes('secret-path'), false)
   } finally { harness.cleanup() }
+})
+
+test('Web applies one genuinely distinct candidate once, even when another channel timed out', async () => {
+  const library = makeLibrary([makeRow()])
+  const h = makeService(library, { applySingle: true })
+  try {
+    h.service.setEnabled(true)
+    h.respond(() => result([candidate({ score: 19 })], { incomplete: true }))
+    const change = await h.service.identifyPlaying(TRACK_ID)
+    assert.equal(change.track.identified, true)
+    assert.equal(change.track.title, 'Song')
+    assert.equal(change.state.pending.length, 0)
+    assert.equal(library.tracks.get(TRACK_ID).mb_recording_id, candidate().id)
+    await h.service.identifyPlaying(TRACK_ID)
+    assert.equal(h.calls.length, 1)
+  } finally { h.cleanup() }
+})
+
+test('Web still leaves two close candidates to review, and hides a row later matched by a catalog', async () => {
+  const library = makeLibrary([makeRow()])
+  const h = makeService(library, { applySingle: true })
+  try {
+    h.service.setEnabled(true)
+    h.respond(() => result([candidate(), candidate({ id: '33333333-3333-4333-8333-333333333333', title: 'Other' })]))
+    const change = await h.service.identifyPlaying(TRACK_ID)
+    assert.equal(change.state.pending.length, 1)
+    assert.equal(library.tracks.get(TRACK_ID).mb_recording_id, null)
+    library.tracks.get(TRACK_ID).enriched_source = 'catalog'
+    assert.equal(h.service.state().pending.length, 0)
+  } finally { h.cleanup() }
+})
+
+test('Web reuses an existing single pending hit, with no new lookup or loss of manual decision', async () => {
+  const library = makeLibrary([makeRow()])
+  const old = makeService(library)
+  let next
+  try {
+    old.service.setEnabled(true)
+    old.respond(() => result([candidate({ score: 40 })]))
+    await old.service.identifyPlaying(TRACK_ID)
+    assert.equal(old.service.state().pending.length, 1)
+    old.service.close()
+    next = makeService(library, { dataDir: old.dir, applySingle: true })
+    assert.equal(next.service.state().pending.length, 0)
+    assert.equal(library.tracks.get(TRACK_ID).mb_recording_id, candidate().id)
+    assert.equal(next.calls.length, 0)
+  } finally { next?.service.close(); old.cleanup() }
 })

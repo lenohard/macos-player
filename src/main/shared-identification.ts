@@ -5,10 +5,12 @@ import { DatabaseSync } from 'node:sqlite'
 import type { TrackDetail, TrackIdentification, TrackIdentificationResult } from '../shared/ipc'
 import type { LibraryService } from './library'
 import { validateLocalTrackFile } from './local-track-file'
+import { MetadataMirror, sharedMetadataRequest, type ReadThumbnail } from './metadata-mirror'
 import { isDigest, parseSharedIdentification,
   type SharedIdentificationStore } from './shared-identification-store'
 
 export const SHARED_IDENTIFICATION_ROUTE = '/internal/shared-identification/v2'
+export const MATCHED_AUDIO_ROUTE = SHARED_IDENTIFICATION_ROUTE + '/audio'
 const MAX_BACKFILL_TRACKS = 5
 const MAX_BACKFILL_CANDIDATES = 30
 const FLUSH_MS = 30_000
@@ -19,7 +21,8 @@ interface Publication extends Proof { identification: TrackIdentification; manua
 
 /** Web's authoritative registry plus narrow filename/size prefilter against its local index. */
 export class SharedIdentificationWeb {
-  constructor(private readonly store: SharedIdentificationStore, private readonly library: LibraryService) {}
+  constructor(private readonly store: SharedIdentificationStore, private readonly library: LibraryService,
+    private readonly thumbnail?: ReadThumbnail) {}
 
   lookup(hash: string): Match { return this.store.lookup(hash) }
   publish(entry: Publication): boolean {
@@ -31,6 +34,9 @@ export class SharedIdentificationWeb {
     const bad = () => reply({ error: 'Invalid shared identification request' }, 400)
     if (!body || typeof body !== 'object' || Array.isArray(body)) return bad()
     const input = body as Record<string, unknown>
+    if (input.op === 'manifest' || input.op === 'metadata' || input.op === 'thumbnail') {
+      return sharedMetadataRequest(this.library, input, this.thumbnail)
+    }
     if (input.op === 'lookup' && isDigest(input.hash)) return reply(this.lookup(input.hash))
     if (input.op === 'publish' && isDigest(input.hash) && typeof input.manual === 'boolean') {
       const identification = parseSharedIdentification(input.identification)
@@ -74,7 +80,7 @@ export class SharedIdentificationWeb {
 class LocalWebClient {
   constructor(private readonly endpointDir: string) {}
 
-  async request(input: unknown): Promise<unknown> {
+  private async connect(): Promise<{ base: string; token: string }> {
     const port = (await readFile(join(this.endpointDir, 'cli-port'), 'utf8')).trim()
     const n = Number(port)
     if (!/^\d{1,5}$/.test(port) || n < 1 || n > 65535) throw new Error('Invalid Corner Web port')
@@ -84,18 +90,47 @@ class LocalWebClient {
     if (!health.ok || (await health.json()).mode !== 'web') throw new Error('Not Corner Web')
     const token = (await readFile(join(this.endpointDir, 'cli-token'), 'utf8')).trim()
     if (!/^[0-9a-f]{32}$/.test(token)) throw new Error('Invalid Corner Web token')
+    return { base, token }
+  }
+
+  async request(input: unknown): Promise<unknown> {
+    const { base, token } = await this.connect()
     const response = await fetch(`${base}${SHARED_IDENTIFICATION_ROUTE}`, {
-      ...options, method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      redirect: 'error', signal: AbortSignal.timeout(8000), method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       body: JSON.stringify(input)
     })
     if (!response.ok) throw new Error('Corner Web shared identification unavailable')
     return response.json()
   }
+
+  async audio(id: string, revision: number, request: Request): Promise<Response | null> {
+    if (!/^[a-f0-9-]{36}$/.test(id) || !Number.isSafeInteger(revision) || revision <= 0 ||
+        !['GET', 'HEAD'].includes(request.method)) return null
+    const { base, token } = await this.connect()
+    const range = request.headers.get('range')
+    const deadline = new AbortController()
+    // Only time out waiting for headers. A slow listener can keep the stream open.
+    const timer = setTimeout(() => deadline.abort(), 2500)
+    try {
+      const response = await fetch(`${base}${MATCHED_AUDIO_ROUTE}?id=${id}&v=${revision}`, {
+        method: request.method, redirect: 'error',
+        headers: { authorization: `Bearer ${token}`, ...(range ? { range } : {}) },
+        signal: AbortSignal.any([request.signal, deadline.signal])
+      })
+      if ([200, 206, 416].includes(response.status) && response.headers.get('Content-Type')?.startsWith('audio/')) {
+        // A fresh Response keeps the private loopback URL out of the renderer.
+        return new Response(response.body, { status: response.status, headers: response.headers })
+      }
+      await response.body?.cancel()
+      return null
+    } finally { clearTimeout(timer) }
+  }
 }
 
 function identificationOf(track: TrackDetail): TrackIdentification {
   return { recordingId: track.mbRecordingId!, releaseId: track.mbReleaseId, artistId: track.mbArtistId,
-    title: track.title, artist: track.artist, album: track.album, coverUrl: track.coverUrl, score: track.mbScore }
+    title: track.title, artist: track.artist, album: track.album,
+    coverUrl: track.coverUrl?.startsWith('https://') ? track.coverUrl : null, score: track.mbScore }
 }
 
 async function localProof(track: TrackDetail, web: boolean, unchangedSince: number): Promise<Proof | null> {
@@ -118,6 +153,7 @@ function matchKey(name: string, size: number): string {
 }
 
 export class SharedIdentification {
+  readonly metadata?: MetadataMirror
   private readonly client?: LocalWebClient
   private readonly outbox?: DatabaseSync
   private readonly timer?: ReturnType<typeof setInterval>
@@ -128,7 +164,7 @@ export class SharedIdentification {
 
   constructor(private readonly library: LibraryService, deps: {
     web: SharedIdentificationWeb
-  } | { endpointDir: string; dataDir: string }) {
+  } | { endpointDir: string; dataDir: string; onMetadataChanged?: () => void }) {
     if ('web' in deps) {
       this.web = deps.web
     } else {
@@ -136,16 +172,31 @@ export class SharedIdentification {
       this.outbox = new DatabaseSync(join(deps.dataDir, 'name-size-identification-outbox.sqlite'))
       this.outbox.exec(`CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS pending (track_id TEXT PRIMARY KEY, payload TEXT NOT NULL)`)
-      this.timer = setInterval(() => void this.sync(), FLUSH_MS)
+      if (deps.onMetadataChanged) {
+        this.metadata = new MetadataMirror(library, input => this.client!.request(input),
+          deps.dataDir, deps.onMetadataChanged)
+      }
+      this.timer = setInterval(() => {
+        void this.sync()
+        void this.metadata?.sync()
+      }, FLUSH_MS)
       this.timer.unref()
     }
   }
   private readonly web?: SharedIdentificationWeb
 
+  async localAudio(id: string, request: Request): Promise<Response | null> {
+    if (this.closing || !this.client || !this.metadata?.status().preferLocalPlayback) return null
+    const row = this.library.getTrackRow(id)
+    if (!row || row.source_id !== 'baidu' || !row.mirror_id || !row.mirror_revision) return null
+    return this.client.audio(row.mirror_id, row.mirror_revision, request)
+  }
+
   close(): void {
     if (this.closing) return
     this.closing = true
     clearInterval(this.timer)
+    this.metadata?.close()
     this.outbox?.close()
   }
 

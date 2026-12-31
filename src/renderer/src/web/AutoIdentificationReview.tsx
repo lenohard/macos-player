@@ -1,90 +1,12 @@
-import { useState } from 'react'
-import type { AutoIdentificationPending } from '@shared/ipc'
+import { useEffect, useState } from 'react'
+import type { AutoIdentificationPending, AutoIdentificationTrack } from '@shared/ipc'
 import ActionNotice from '../ActionNotice'
 import AppDialog from '../AppDialog'
+import MusicGlyph from '../MusicGlyph'
 import IdentificationCandidates, { formatDuration } from '../IdentificationCandidates'
 import type { AutoIdentificationResolution } from './useAutoIdentification'
 
 type Resolve = (trackId: string, recordingId: string | null) => Promise<string | null>
-
-function revealError(node: HTMLDivElement | null) {
-  node?.scrollIntoView({ block: 'nearest' })
-}
-
-function PendingIdentification({ item, resolving, onResolve }: {
-  item: AutoIdentificationPending
-  resolving: AutoIdentificationResolution | null
-  onResolve: Resolve
-}) {
-  // 不预选：必须由用户显式选择并确认后才写库。
-  const [selectedId, setSelectedId] = useState<string | null>(null)
-  const busy = resolving !== null
-  const resolvingThis = resolving?.trackId === item.trackId
-  const saving = resolvingThis && resolving.recordingId !== null
-  const [failure, setFailure] = useState<string | null>(null)
-  // resolve 只接收录音编号，按存储顺序匹配第一项。展示相同的可选集合。
-  const candidates = item.result.candidates.filter((candidate, index, all) =>
-    all.findIndex(other => other.id === candidate.id) === index)
-  const selected = candidates.find(candidate => candidate.id === selectedId)
-
-  function select(id: string | null) {
-    setFailure(null)
-    setSelectedId(id)
-  }
-
-  async function resolve(recordingId: string | null) {
-    setFailure(null)
-    setFailure(await onResolve(item.trackId, recordingId))
-  }
-
-  return (
-    <section className="web-auto-pending" data-testid="auto-identification-pending" data-track-id={item.trackId}>
-      <header className="web-auto-pending-heading">
-        <div><strong>{item.title}</strong><span>{item.artist || '未知艺术家'}</span></div>
-        <button type="button" className="quiet-button" data-testid="auto-identification-ignore"
-          data-track-id={item.trackId} aria-label={`忽略：${item.title}`} disabled={busy}
-          onClick={() => void resolve(null)}>
-          {resolvingThis && resolving.recordingId === null ? '忽略中…' : '忽略此曲'}
-        </button>
-      </header>
-      <p className="web-auto-method">
-        未能确定 · {item.result.sources?.length
-          ? item.result.sources.map(source => source === 'text' ? '文字搜索' : '音频指纹').join(' + ')
-          : item.result.matchedBy === 'text' ? '文字搜索' : '音频指纹'} · 本地时长 {formatDuration(item.result.localDurationSec)}
-      </p>
-      {item.result.notice && <p className="web-auto-result-notice">{item.result.notice}</p>}
-      {item.result.incomplete && !item.result.notice && (
-        <p className="web-auto-result-notice">指纹匹配不完整，未能确定识别结果。</p>
-      )}
-      {candidates.length > 0 && (
-        <details className="web-auto-candidates">
-          <summary>查看候选（{candidates.length}）</summary>
-          {candidates.length < item.result.candidates.length && (
-            <p className="ai-field-note">同一录音编号有多条结果，仅显示可保存的第一项。</p>
-          )}
-          <IdentificationCandidates result={{ ...item.result, candidates }} selectedId={selectedId} onSelect={select}
-            disabled={busy} label={`${item.title} 的识别候选`} />
-          <p className="ai-field-note">选择一个候选并确认后才会写入音乐库，不改动音频文件；不选择则保持原样。</p>
-          <div className="mb-identify-methods web-auto-confirm">
-            <button type="button" className="primary-button" data-testid="auto-identification-confirm"
-              data-track-id={item.trackId} disabled={busy || !selected}
-              onClick={() => { if (selected) void resolve(selected.id) }}>
-              {saving ? '保存中…' : '确认使用所选结果'}
-            </button>
-            <button type="button" className="quiet-button" data-testid="auto-identification-cancel"
-              data-track-id={item.trackId} disabled={busy || !selected}
-              onClick={() => select(null)}>取消选择</button>
-          </div>
-        </details>
-      )}
-      {failure && (
-        <div ref={revealError} className="web-auto-confirm">
-          <ActionNotice title="自动识别操作未完成" message={failure} onDismiss={() => setFailure(null)} />
-        </div>
-      )}
-    </section>
-  )
-}
 
 export default function AutoIdentificationReview({ pending, resolving, error, onResolve, onClose, onRefresh, onDismissError }: {
   pending: AutoIdentificationPending[]
@@ -95,30 +17,101 @@ export default function AutoIdentificationReview({ pending, resolving, error, on
   onRefresh(): Promise<void>
   onDismissError(): void
 }) {
+  const [index, setIndex] = useState(0)
+  const [selection, select] = useState<{ track: string; id: string }>()
+  const [failure, setFailure] = useState('')
+  const cursor = Math.max(0, Math.min(index, pending.length - 1))
+  const item = pending[cursor]
+  const busy = !!resolving
+  // Resolve identifies a recording by ID. Only its first available release can be applied.
+  const candidates = item?.result.candidates.filter((candidate, i, all) =>
+    all.findIndex(other => other.id === candidate.id) === i) ?? []
+  const chosen = selection?.track === item?.trackId && candidates.find(row => row.id === selection?.id)
+  useEffect(() => { setFailure(''); select(undefined) }, [item?.trackId])
+
+  async function resolve(id: string | null) {
+    if (!item || busy) return
+    setFailure('')
+    const message = await onResolve(item.trackId, id)
+    if (message) setFailure(message)
+    else select(undefined)
+  }
   return (
-    <AppDialog title="自动识别未能确定" onClose={onClose} footer={
-      <>
-        <button type="button" className="quiet-button" disabled={resolving !== null}
-          onClick={() => void onRefresh()}>刷新</button>
+    <AppDialog title="确认识别结果" onClose={onClose} footer={
+      item ? <>
+        <button type="button" className="quiet-button" data-testid="auto-identification-ignore"
+          data-track-id={item.trackId} disabled={busy} onClick={() => void resolve(null)}>
+          {resolving?.recordingId === null ? '忽略中…' : '忽略此曲'}
+        </button>
+        <button type="button" className="primary-button" data-testid="auto-identification-confirm"
+          data-track-id={item.trackId} disabled={busy || !chosen} onClick={() => { if (chosen) void resolve(chosen.id) }}>
+          {resolving?.recordingId ? '保存中…' : '采用所选版本'}
+        </button>
+      </> : <>
+        <button type="button" className="quiet-button" disabled={busy} onClick={() => void onRefresh()}>刷新</button>
         <button type="button" className="primary-button" onClick={onClose}>完成</button>
       </>
     }>
-      <div className="web-auto-review" data-testid="auto-identification-dialog">
-        <p className="web-auto-review-intro">这些曲目仍保留原有曲名和艺术家，不会自动覆盖。展开「查看候选」、选择一个候选并点「确认使用所选结果」后才会写入音乐库；不选择就保持原样。可忽略无需保留的条目，或直接完成。</p>
-        {error && <ActionNotice title="自动识别操作未完成" message={error} onDismiss={onDismissError}
-          action={{ label: '重试读取', run: () => void onRefresh() }} />}
-        {pending.length === 0 ? (
-          <div className="web-auto-review-empty" role="status">
-            <span aria-hidden="true">✓</span><strong>没有未能确定的曲目</strong>
-            <p>开启自动识别后，播放未识别的音乐时会在后台查找候选。</p>
+      <div className="recognition-dialog" data-testid="auto-identification-dialog">
+        {error && <ActionNotice title="无法更新识别记录" message={error} onDismiss={onDismissError}
+          action={{ label: '刷新', run: () => void onRefresh() }} />}
+        {item ? <section key={item.trackId} data-testid="auto-identification-pending" data-track-id={item.trackId}>
+          {pending.length > 1 && <div className="recognition-pager">
+            <button type="button" className="music-link" disabled={busy || !cursor}
+              onClick={() => setIndex(cursor - 1)}>上一首</button>
+            <span>{cursor + 1} / {pending.length} 首待确认</span>
+            <button type="button" className="music-link" disabled={busy || cursor >= pending.length - 1}
+              onClick={() => setIndex(cursor + 1)}>下一首</button>
+          </div>}
+          <div className="recognition-original">
+            <div className="recognition-art"><MusicGlyph name="audio" size={22} /></div>
+            <div><span>当前曲目</span><strong>{item.title}</strong><p>{item.artist || '未知艺术家'}</p></div>
+            <time>{formatDuration(item.result.localDurationSec)}</time>
           </div>
-        ) : (
-          <div className="web-auto-pending-list">
-            {pending.map(item => <PendingIdentification key={item.trackId} item={item}
-              resolving={resolving} onResolve={onResolve} />)}
+          <p className="music-note">核对专辑和时长后选择版本。{item.result.notice || '关闭窗口会保留待确认记录。'}</p>
+          <div className="recognition-count">
+            <h3>候选录音 <span>{candidates.length}</span></h3>
+            {chosen && <button type="button" className="music-link" data-testid="auto-identification-cancel"
+              data-track-id={item.trackId} disabled={busy} onClick={() => select(undefined)}>取消选择</button>}
           </div>
-        )}
+          <IdentificationCandidates result={{ ...item.result, candidates }} selectedId={chosen ? chosen.id : null}
+            onSelect={id => { setFailure(''); select({ track: item.trackId, id }) }}
+            disabled={busy} label={item.title + ' 的识别候选'} />
+          {failure && <div ref={node => node?.scrollIntoView({ block: 'nearest' })}>
+            <ActionNotice title="无法保存选择" message={failure} onDismiss={() => setFailure('')} /></div>}
+        </section> : <div className="recognition-none" role="status">
+          <MusicGlyph name="check" size={24} /><strong>没有待确认的曲目</strong>
+          <p className="music-note">自动识别遇到多个相近的版本时，会在这里等你选择。</p>
+        </div>}
       </div>
     </AppDialog>
   )
+}
+
+export function UnmatchedTracks({ tracks, onOpen, onClose }: {
+  tracks: AutoIdentificationTrack[]
+  onOpen(id: string): Promise<void>
+  onClose(): void
+}) {
+  const [limit, setLimit] = useState(50)
+  const [failure, setFailure] = useState('')
+  return <AppDialog title="未匹配的录音" onClose={onClose} footer={
+    <button type="button" className="primary-button" onClick={onClose}>完成</button>
+  }>
+    <div className="recognition-dialog" data-testid="auto-identification-no-match-dialog">
+      <p className="music-note">{!tracks.length ? '目前没有未匹配的曲目。'
+        : '这 ' + tracks.length + ' 首曲目通过指纹和文字都没有找到匹配。打开曲目可手动补充资料。'}</p>
+      {failure && <ActionNotice title="未能打开曲目" message={failure} onDismiss={() => setFailure('')} />}
+      <ul className="unmatched-records">
+        {tracks.slice(0, limit).map(track => <li key={track.trackId}>
+          <button type="button" onClick={() => { void onOpen(track.trackId).then(onClose)
+            .catch(() => setFailure('此曲目可能已经移出音乐库，请刷新后再试。')) }}>
+            <span><strong>{track.title}</strong><small>{track.artist || '未知艺术家'}</small></span>
+            <MusicGlyph name="next" />
+          </button>
+        </li>)}
+      </ul>
+      {tracks.length > limit && <button type="button" className="quiet-button" onClick={() => setLimit(limit + 50)}>显示更多</button>}
+    </div>
+  </AppDialog>
 }

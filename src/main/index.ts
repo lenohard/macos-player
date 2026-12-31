@@ -31,6 +31,7 @@ import {
   type TrackContextMenuAction,
   type TrackContextMenuRequest,
   type TrackEditInput,
+  type TrackKindFilter,
   type TrackIdentification,
   type UpdateSnapshot
 } from '../shared/ipc'
@@ -39,7 +40,7 @@ import { AiService } from './ai'
 import { resyncBaiduDirectory, syncBaiduDirectory } from './baidu-sync'
 import { BaiduService } from './baidu'
 import { openLibraryDatabase } from './library-db'
-import { LibraryService } from './library'
+import { LibraryService, rowToTrack } from './library'
 import { streamTrack } from './track-stream'
 import { WebDAVService } from './webdav'
 import { syncWebDAVDirectory, resyncWebDAVDirectory } from './webdav-sync'
@@ -50,9 +51,9 @@ import { acoustidKeySet, acoustidKeyStatus } from './acoustid'
 import { AutoIdentificationService } from './auto-identification'
 import { setPlaybackState, startCliServer } from './cli-server'
 import { SharedIdentification } from './shared-identification'
-import { DesktopPlaybackCommands, installDesktopCli } from './desktop-cli'
+import { DesktopPlaybackCommands, installDesktopCli, refreshInstalledLinuxCli } from './desktop-cli'
 
-const AUDIO_EXTENSIONS = new Set(['.aac', '.flac', '.m4a', '.mp3', '.ogg', '.wav'])
+const AUDIO_EXTENSIONS = new Set(['.aac', '.flac', '.m4a', '.mp3', '.ogg', '.opus', '.wav'])
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -104,12 +105,19 @@ function getSongInfo(): SongInfoService {
   return songInfoService
 }
 
+function notifyLibraryChanged(): void {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send(LIBRARY_CHANGED_CHANNEL)
+  }
+}
+
 let sharedIdentification: SharedIdentification | undefined
 function getSharedIdentification(): SharedIdentification {
   if (!sharedIdentification) {
     sharedIdentification = new SharedIdentification(getLibrary(), {
       endpointDir: process.env.CORNER_SHARE_ENDPOINT_DIR || join(app.getPath('appData'), 'corner'),
-      dataDir: process.env.CORNER_DATA_DIR!
+      dataDir: process.env.CORNER_DATA_DIR!,
+      onMetadataChanged: notifyLibraryChanged
     })
     app.once('before-quit', () => sharedIdentification?.close())
   }
@@ -124,7 +132,8 @@ function getDesktopAutoIdentification(): AutoIdentificationService {
       dataDir: process.env.CORNER_DATA_DIR!,
       lookupShared: track => getSharedIdentification().lookup(track),
       onSaved: (track, input, manual) => getSharedIdentification().saved(track, input, manual),
-      allowCloudTracks: true
+      allowCloudTracks: true,
+      applySingle: true
     })
     app.once('before-quit', () => desktopAutoIdentification?.close())
   }
@@ -170,7 +179,7 @@ function createWindow(): void {
     minWidth: 760,
     minHeight: 520,
     backgroundColor: '#15171a',
-    titleBarStyle: 'hiddenInset',
+    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
@@ -220,9 +229,16 @@ ipcMain.handle(IPC_CHANNELS.listTracks, (_event, sourceId: string): Track[] =>
 ipcMain.handle(
   IPC_CHANNELS.listTracksPage,
   (_event, sourceId: string, offset: number, limit: number, search?: string,
-    identified?: 'all' | 'identified' | 'unidentified') =>
-    getLibrary().listTracksPage(sourceId, offset, limit, search, identified ?? 'all')
+    identified?: 'all' | 'identified' | 'unidentified', kind?: TrackKindFilter) =>
+    getLibrary().listTracksPage(sourceId, offset, limit, search, identified ?? 'all', 'title', kind)
 )
+ipcMain.handle(IPC_CHANNELS.syncWebMetadata, (_event, start?: boolean) => {
+  const sync = getSharedIdentification().metadata!
+  if (start === true) void sync.sync(true)
+  return sync.status()
+})
+ipcMain.handle(IPC_CHANNELS.setLocalPlayback, (_event, preferLocal: boolean) =>
+  getSharedIdentification().metadata!.setLocalPlayback(preferLocal))
 ipcMain.handle(IPC_CHANNELS.trackGetDetail, (_event, id: string) => getLibrary().getTrackDetail(id))
 ipcMain.handle(IPC_CHANNELS.trackEdit, (_event, id: string, input: TrackEditInput) => getLibrary().editTrack(id, input))
 
@@ -297,7 +313,7 @@ ipcMain.handle(IPC_CHANNELS.webdavCreateTrack, (_event, entry: CloudEntry): Trac
   if (entry.isDirectory) throw new Error('文件夹不能播放。')
   const { trackId } = getLibrary().upsertCloudTrack('quark', entry, Date.now()); const row = getLibrary().getTrackRow(trackId)
   if (!row) throw new Error('无法创建播放条目。')
-  return { id: row.id, title: row.title, artist: row.artist, durationSec: row.duration_sec, sourceId: row.source_id, playbackUrl: `app-media://${row.id}/audio` }
+  return rowToTrack(row)
 })
 ipcMain.handle(IPC_CHANNELS.webdavImportDirectory, (_event, root: string, name: string) => syncWebDAVDirectory(webdavService,getLibrary(),root,name,emitSyncProgress))
 ipcMain.handle(IPC_CHANNELS.webdavResyncDirectory, (_event, root: string) => resyncWebDAVDirectory(webdavService,getLibrary(),root,emitSyncProgress))
@@ -317,26 +333,21 @@ ipcMain.handle(IPC_CHANNELS.baiduCreateTrack, (_event, entry: CloudEntry): Track
   const { trackId } = getLibrary().upsertBaiduTrack(entry, syncToken)
   const row = getLibrary().getTrackRow(trackId)
   if (!row) throw new Error('无法创建播放条目。')
-  return {
-    id: row.id,
-    title: row.title,
-    artist: row.artist,
-    durationSec: row.duration_sec,
-    sourceId: row.source_id,
-    playbackUrl: `app-media://${row.id}/audio`
-  }
+  return rowToTrack(row)
 })
 
 ipcMain.handle(
   IPC_CHANNELS.baiduImportDirectory,
   async (_event, rootPath: string, playlistName: string) =>
     syncBaiduDirectory(baiduService, getLibrary(), rootPath, playlistName, emitSyncProgress)
+      .then(result => { void getSharedIdentification().metadata?.sync(true); return result })
 )
 
 ipcMain.handle(
   IPC_CHANNELS.baiduResyncDirectory,
   async (_event, rootPath: string) =>
     resyncBaiduDirectory(baiduService, getLibrary(), rootPath, emitSyncProgress)
+      .then(result => { void getSharedIdentification().metadata?.sync(true); return result })
 )
 
 ipcMain.handle(IPC_CHANNELS.baiduListRoots, () =>
@@ -492,9 +503,12 @@ ipcMain.handle(IPC_CHANNELS.songInfoDeleteTask, (_event, id: string) => getSongI
 // MusicBrainz 识别：候选检索不写库，用户确认后由 trackApplyIdentification 写入。
 ipcMain.handle(IPC_CHANNELS.acoustidKeyStatus, () => acoustidKeyStatus())
 ipcMain.handle(IPC_CHANNELS.acoustidKeySet, (_event, key: unknown) => acoustidKeySet(key))
-ipcMain.handle(IPC_CHANNELS.desktopAutoIdentificationGet, () => ({ enabled: getDesktopAutoIdentification().state().enabled }))
+ipcMain.handle(IPC_CHANNELS.libraryInsights, () => getLibrary().enrichmentCounts('all'))
+ipcMain.handle(IPC_CHANNELS.desktopAutoIdentificationResolve, (_event, id: string, recordingId: string | null) =>
+  getDesktopAutoIdentification().resolve(id, recordingId))
+ipcMain.handle(IPC_CHANNELS.desktopAutoIdentificationGet, () => getDesktopAutoIdentification().state())
 ipcMain.handle(IPC_CHANNELS.desktopAutoIdentificationSet, (_event, enabled: unknown) =>
-  ({ enabled: getDesktopAutoIdentification().setEnabled(enabled as boolean).enabled }))
+  getDesktopAutoIdentification().setEnabled(enabled as boolean))
 ipcMain.handle(IPC_CHANNELS.desktopAutoIdentifyPlaying, (_event, trackId: string) =>
   getDesktopAutoIdentification().identifyPlaying(trackId))
 
@@ -514,6 +528,11 @@ app.whenReady().then(() => {
   if (!ownsProfile) return
   const desktopLibrary = getLibrary()
   try {
+    refreshInstalledLinuxCli()
+  } catch (error) {
+    console.warn('[CLI] could not refresh the installed command:', error)
+  }
+  try {
     app.once('before-quit', startCliServer({
       library: desktopLibrary,
       songInfo: getSongInfo(),
@@ -526,18 +545,16 @@ app.whenReady().then(() => {
         async resyncLibrary(rootPath) {
           const normalized = rootPath.replace(/\/+$/, '') || '/'
           if (desktopLibrary.listLibraryRoots('baidu').some(root => root.root_path === normalized)) {
-            return resyncBaiduDirectory(baiduService, desktopLibrary, normalized, emitSyncProgress)
+            const result = await resyncBaiduDirectory(baiduService, desktopLibrary, normalized, emitSyncProgress)
+            void getSharedIdentification().metadata?.sync(true)
+            return result
           }
           if (desktopLibrary.listLibraryRoots('quark').some(root => root.root_path === normalized)) {
             return resyncWebDAVDirectory(webdavService, desktopLibrary, normalized, emitSyncProgress)
           }
           throw new Error('该目录尚未导入，请先执行导入。')
         },
-        onLibraryChanged: () => {
-          if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
-            mainWindow.webContents.send(LIBRARY_CHANGED_CHANNEL)
-          }
-        }
+        onLibraryChanged: notifyLibraryChanged
       }
     }))
   } catch (error) {
@@ -550,9 +567,20 @@ app.whenReady().then(() => {
     }
   })
   installApplicationMenu()
-  protocol.handle('app-media', request =>
-    streamTrack(getLibrary(), baiduService, webdavService, new URL(request.url).hostname, request)
-  )
+  protocol.handle('app-media', async request => {
+    const url = new URL(request.url)
+    if (url.pathname === '/cover') {
+      const image = await getSharedIdentification().metadata?.thumbnail(url.hostname, url.searchParams.get('v'))
+      return image ? new Response(new Uint8Array(image), { headers: {
+        'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=86400, immutable',
+        'X-Content-Type-Options': 'nosniff'
+      } }) : new Response(null, { status: 404 })
+    }
+    if (url.pathname !== '/audio') return new Response(null, { status: 404 })
+    return streamTrack(getLibrary(), baiduService, webdavService, url.hostname, request,
+      (id, req) => getSharedIdentification().localAudio(id, req))
+  })
+  void getSharedIdentification().metadata?.sync()
 
   createWindow()
   appUpdater.scheduleStartupCheck()

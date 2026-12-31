@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { join } from 'path'
 import { getDataDir } from './data-path'
 
-const SCHEMA_VERSION = 8
+const SCHEMA_VERSION = 9
 
 const MIGRATION_V1 = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -180,6 +180,41 @@ ALTER TABLE playlists ADD COLUMN cover_url TEXT;
 ALTER TABLE playlists ADD COLUMN description TEXT;
 `
 
+// Keep file-bound evidence and user corrections separate. An old observation
+// cannot describe a replacement file with the same path.
+const MIGRATION_V9 = `
+-- Baidu list responses can report a different digest even after a byte-for-byte
+-- verified upload. Only use this hint as positive evidence.
+ALTER TABLE tracks ADD COLUMN listed_md5 TEXT;
+ALTER TABLE tracks ADD COLUMN equivalent_content TEXT;
+CREATE TABLE track_enrichment (
+  track_id TEXT PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+  size INTEGER NOT NULL,
+  modified_at INTEGER NOT NULL,
+  checked_at INTEGER,
+  source TEXT CHECK(source IN ('tags','catalog','fingerprint','luna')),
+  source_url TEXT,
+  cover_key TEXT,
+  cached_cover_url TEXT,
+  mirror_id TEXT,
+  mirror_revision INTEGER,
+  mirrored_values TEXT,
+  actual_duration REAL,
+  audio_issue TEXT CHECK(audio_issue IN ('shortened','preview','damaged','unplayable')),
+  search_aliases TEXT,
+  search_text TEXT,
+  local_lyrics TEXT,
+  has_draft INTEGER NOT NULL DEFAULT 0,
+  detected_kind TEXT NOT NULL DEFAULT 'unknown' CHECK(detected_kind IN ('song','instrumental','unknown')),
+  manual_kind TEXT CHECK(manual_kind IN ('song','instrumental','unknown')),
+  kind_source TEXT CHECK(kind_source IN ('audio','audio-web','audio-lyrics','audio-transcript','web')),
+  sample_count INTEGER NOT NULL DEFAULT 0,
+  retry INTEGER NOT NULL DEFAULT 0,
+  original_json TEXT,
+  evidence_json TEXT
+);
+`
+
 function migrate(db: DatabaseSync): void {
   const hasMeta = db.prepare(`
     SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'
@@ -224,6 +259,7 @@ function migrate(db: DatabaseSync): void {
     if (currentVersion < 8) {
       db.exec(MIGRATION_V8)
     }
+    if (currentVersion < 9) db.exec(MIGRATION_V9)
     db.prepare('UPDATE schema_meta SET version = ?').run(SCHEMA_VERSION)
     db.exec('COMMIT')
   } catch (error) {

@@ -34,6 +34,7 @@ import {
   type TrackContextMenuAction,
   type TrackContextMenuRequest,
   type TrackDetail,
+  type TrackKindFilter,
   type TrackIdentification,
   type TrackIdentificationMethod,
   type TracksPage,
@@ -43,6 +44,7 @@ import {
 } from '../shared/ipc'
 
 const api: IPCApi = {
+  platform: process.platform,
   queueSave: (state: PlaybackQueueState): Promise<void> =>
     ipcRenderer.invoke(IPC_CHANNELS.queueSave, state),
   queueLoad: (): Promise<PlaybackQueueState | null> => ipcRenderer.invoke(IPC_CHANNELS.queueLoad),
@@ -50,8 +52,10 @@ const api: IPCApi = {
   listTracks: (sourceId: string): Promise<Track[]> =>
     ipcRenderer.invoke(IPC_CHANNELS.listTracks, sourceId),
   listTracksPage: (sourceId: string, offset: number, limit: number, search?: string,
-    identified?: 'all' | 'identified' | 'unidentified'): Promise<TracksPage> =>
-    ipcRenderer.invoke(IPC_CHANNELS.listTracksPage, sourceId, offset, limit, search, identified),
+    identified?: 'all' | 'identified' | 'unidentified', kind?: TrackKindFilter): Promise<TracksPage> =>
+    ipcRenderer.invoke(IPC_CHANNELS.listTracksPage, sourceId, offset, limit, search, identified, kind),
+  syncWebMetadata: (start = false) => ipcRenderer.invoke(IPC_CHANNELS.syncWebMetadata, start),
+  setLocalPlayback: preferLocal => ipcRenderer.invoke(IPC_CHANNELS.setLocalPlayback, preferLocal),
   trackGetDetail: (id: string): Promise<TrackDetail | null> =>
     ipcRenderer.invoke(IPC_CHANNELS.trackGetDetail, id),
   trackEdit: (id, input) => ipcRenderer.invoke(IPC_CHANNELS.trackEdit, id, input),
@@ -156,6 +160,9 @@ const api: IPCApi = {
     ipcRenderer.invoke(IPC_CHANNELS.trackDownload, trackId, dest),
   acoustidKeyStatus: () => ipcRenderer.invoke(IPC_CHANNELS.acoustidKeyStatus),
   acoustidKeySet: (key: string) => ipcRenderer.invoke(IPC_CHANNELS.acoustidKeySet, key),
+  libraryInsights: () => ipcRenderer.invoke(IPC_CHANNELS.libraryInsights),
+  desktopAutoIdentificationResolve: (trackId: string, recordingId: string | null) =>
+    ipcRenderer.invoke(IPC_CHANNELS.desktopAutoIdentificationResolve, trackId, recordingId),
   desktopAutoIdentificationGet: () => ipcRenderer.invoke(IPC_CHANNELS.desktopAutoIdentificationGet),
   desktopAutoIdentificationSet: (enabled: boolean) => ipcRenderer.invoke(IPC_CHANNELS.desktopAutoIdentificationSet, enabled),
   desktopAutoIdentifyPlaying: (trackId: string) => ipcRenderer.invoke(IPC_CHANNELS.desktopAutoIdentifyPlaying, trackId),

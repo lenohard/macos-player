@@ -58,11 +58,15 @@ export const IPC_CHANNELS = {
   songInfoDeleteTask: 'songInfo:deleteTask',
   acoustidKeyStatus: 'acoustid:keyStatus',
   acoustidKeySet: 'acoustid:keySet',
+  libraryInsights: 'library:insights',
+  desktopAutoIdentificationResolve: 'desktopAutoIdentification:resolve',
   desktopAutoIdentificationGet: 'desktopAutoIdentification:get',
   desktopAutoIdentificationSet: 'desktopAutoIdentification:set',
   desktopAutoIdentifyPlaying: 'desktopAutoIdentification:identifyPlaying',
   musicBrainzLookup: 'musicBrainz:lookup',
   trackApplyIdentification: 'track:applyIdentification',
+  syncWebMetadata: 'library:syncWebMetadata',
+  setLocalPlayback: 'library:setLocalPlayback',
   trackDownload: 'track:download',
   aiGetConfig: 'ai:getConfig',
 
@@ -103,6 +107,81 @@ export interface PlaybackState {
   durationSec: number
 }
 
+export type TrackKind = 'song' | 'instrumental' | 'unknown'
+
+// The desktop and Web libraries use the same search words for unresolved recordings.
+export const KIND_CLUES = {
+  speech: '说话声为主', nature: '自然声为主', conflict: '分类有分歧', short: '样本过短', unreadable: '无法分析'
+} as const
+export type KindClue = keyof typeof KIND_CLUES
+export type TrackKindFilter = 'all' | TrackKind
+export type AudioProblem = 'shortened' | 'preview' | 'damaged' | 'unplayable'
+export type AudioIssue = AudioProblem | 'empty' | 'missing' | 'duplicate'
+export type AudioReason = 'header' | 'fixed' | 'named' | 'folder' | 'waveform' | 'decode' | 'silent' | 'cloud' | 'catalog' | 'embeddedTag'
+export type MetadataSource = 'tags' | 'catalog' | 'fingerprint' | 'luna'
+export type KindEvidence = 'audio' | 'audio-web' | 'audio-lyrics' | 'audio-transcript' | 'web' | 'manual'
+export interface MetadataSyncStatus {
+  preferLocalPlayback: boolean
+  running: boolean
+  connected: boolean
+  total: number
+  matched: number
+  retained: number
+  applied: number
+  errors: number
+  lastSyncAt: number | null
+}
+
+/** Soniox is bound to this file version. Manual lyrics always take priority. */
+export interface SonioxLyrics {
+  status: 'ready' | 'review' | 'unclear'
+  starts: number[]
+  language: string
+  confidence: number | null
+  recordedAt: number
+  corrected?: boolean
+}
+
+export interface LyricProgress {
+  configured: boolean
+  automatic: boolean
+  queued: number
+  running: boolean
+  message?: string
+}
+
+export type LyricRequest = 'soniox' | 'legacy'
+export type LyricResponse = { status: 'queued' | 'running' } | { status: 'legacy'; text: string }
+
+export interface EnrichmentStatus {
+  transcription?: LyricProgress
+  running: boolean
+  processed: number
+  total: number
+  failed: number
+  message?: string
+  counts: Record<TrackKind | KindClue, number> & {
+    checked: number
+    artist: number
+    album: number
+    cover: number
+    lyrics: number
+    missingLyrics: number
+    soniox: number
+    reviewLyrics: number
+    unclearLyrics: number
+    drafts: number
+    empty: number
+    missing: number
+    aliases: number
+    problems: number
+    preview: number
+    damaged: number
+    unplayable: number
+    shortened: number
+  }
+}
+
 export interface Track {
   id: string
   title: string
@@ -110,7 +189,12 @@ export interface Track {
   durationSec: number | null
   sourceId: string
   playbackUrl: string
-  /** 是否已通过 MusicBrainz 或 AI 识别。 */
+  album?: string | null
+  kind?: TrackKind
+  audioIssue?: AudioIssue
+  /** 与 Corner Web 本机录音匹配，由桌面音乐库保存。 */
+  fromWeb?: boolean
+  /** 已通过录音、曲库目录或联网检索确认。 */
   identified?: boolean
   /** 曲库中已保存的受信任封面地址。 */
   coverUrl?: string | null
@@ -123,10 +207,29 @@ export interface TrackDetail extends Track {
   md5: string | null
   remoteId: string | null
   album: string | null
-  /** 来自受信任封面站点的 HTTPS 地址。 */
+  /** 受信任的封面链接或本机生成的缩略图地址。 */
   coverUrl: string | null
-  identificationSource?: 'ai' | 'musicbrainz' | null
-  /** null = 使用检索歌词；空字符串 = 手动清除。 */
+  identificationSource?: 'ai' | 'musicbrainz' | MetadataSource | null
+  kindSource?: KindEvidence | null
+  detectedKind?: TrackKind
+  kindNote?: KindClue | null
+  headerDurationSec?: number | null
+  audioReason?: AudioReason | null
+  longerDurationSec?: number | null
+  decodeErrors?: number | null
+  firstErrorSec?: number | null
+  sampleCount?: number
+  metadataUrl?: string | null
+  localLyrics?: string | null
+  /** 旧版草稿仅在主动对照时读取，跟随当前音频版本。 */
+  hasLyricDraft?: boolean
+  soniox?: SonioxLyrics
+  canTranscribe?: boolean
+  transcribing?: boolean
+  transcriptionError?: string
+  /** 同名且可用的另一条本地记录，仅供查看，不合并或替换。 */
+  alternateTrackId?: string
+  /** null 使用已有歌词或转录结果，空字符串表示手动清除。 */
   manualLyrics?: string | null
   mbRecordingId: string | null
   mbReleaseId: string | null
@@ -139,9 +242,12 @@ export interface TrackDetail extends Track {
 export interface TrackEditInput {
   title: string
   artist: string | null
+  /** null 恢复自动判断，unknown 表示明确标为待判断。 */
+  kind?: TrackKind | null
   album?: string | null
   coverUrl?: string | null
   lyrics?: string | null
+  keepLyricTiming?: boolean
 }
 
 /** MusicBrainz 单曲候选（由主进程 musicbrainz.ts 生成）。 */
@@ -259,6 +365,7 @@ export interface CloudEntry {
   isDirectory: boolean
   size: number
   modifiedAt: number
+  md5?: string
 }
 
 export type CloudSourceId = 'baidu' | 'quark'
@@ -491,12 +598,15 @@ export interface AiTestResult {
 }
 
 export interface IPCApi {
+  readonly platform: string
   queueSave(state: PlaybackQueueState): Promise<void>
   queueLoad(): Promise<PlaybackQueueState | null>
   getSources(): Promise<LibrarySource[]>
   listTracks(sourceId: string): Promise<Track[]>
   listTracksPage(sourceId: string, offset: number, limit: number, search?: string,
-    identified?: 'all' | 'identified' | 'unidentified'): Promise<TracksPage>
+    identified?: 'all' | 'identified' | 'unidentified', kind?: TrackKindFilter): Promise<TracksPage>
+  syncWebMetadata(start?: boolean): Promise<MetadataSyncStatus>
+  setLocalPlayback(preferLocal: boolean): Promise<MetadataSyncStatus>
   trackGetDetail(id: string): Promise<TrackDetail | null>
   trackEdit(id: string, input: TrackEditInput): Promise<TrackDetail>
   openLocalTracks(): Promise<Track[]>
@@ -568,8 +678,10 @@ export interface IPCApi {
   acoustidKeyStatus(): Promise<{ configured: boolean }>
   acoustidKeySet(key: string): Promise<void>
   /** 桌面播放时自动识别；配置和查询记录独立于 Corner Web。 */
-  desktopAutoIdentificationGet(): Promise<{ enabled: boolean }>
-  desktopAutoIdentificationSet(enabled: boolean): Promise<{ enabled: boolean }>
+  libraryInsights(): Promise<EnrichmentStatus['counts']>
+  desktopAutoIdentificationResolve(trackId: string, recordingId: string | null): Promise<AutoIdentificationMutation>
+  desktopAutoIdentificationGet(): Promise<AutoIdentificationState>
+  desktopAutoIdentificationSet(enabled: boolean): Promise<AutoIdentificationState>
   desktopAutoIdentifyPlaying(trackId: string): Promise<AutoIdentificationMutation>
   /** 手动单曲候选识别（只读，不写库）；auto 默认使用音频指纹。 */
   musicBrainzLookup(trackId: string, method?: TrackIdentificationMethod): Promise<TrackIdentificationResult>

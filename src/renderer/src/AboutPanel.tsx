@@ -88,7 +88,7 @@ export default function AboutPanel({
           <p className="panel-title">corner · v{snapshot.appVersion}</p>
           <p className="about-lead">本地与网盘音乐播放器。</p>
         </div>
-        <span className="about-version">macOS</span>
+        <span className="about-version">{window.api.platform === 'win32' ? 'Windows' : window.api.platform === 'linux' ? 'Linux' : 'macOS'}</span>
       </div>
 
       <section className="about-cli" aria-labelledby="about-cli-title">

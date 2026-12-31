@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { trustedCoverUrl } from '@shared/cover-url'
+import { isLibraryCover, trustedCoverUrl } from '@shared/cover-url'
 
 interface CoverImageProps {
   src?: string | null
@@ -11,7 +11,7 @@ interface CoverImageProps {
 
 export default function CoverImage({ src, className, fallbackClassName, alt = '', loading }: CoverImageProps) {
   const [failedSrc, setFailedSrc] = useState<string | null>(null)
-  const trustedSrc = trustedCoverUrl(src)
+  const trustedSrc = isLibraryCover(src) ? src : trustedCoverUrl(src)
   if (!trustedSrc || failedSrc === trustedSrc) {
     return <span className={fallbackClassName ? `${className} ${fallbackClassName}` : className} aria-hidden="true">♪</span>
   }

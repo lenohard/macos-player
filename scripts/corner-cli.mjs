@@ -7,12 +7,14 @@
 import { readFileSync, writeFileSync } from 'fs'
 import { execFileSync } from 'child_process'
 import { homedir } from 'os'
-import { join } from 'path'
+import { isAbsolute, join } from 'path'
 
-// 桌面版、网页版各写一套发现文件（端口 + token），互不共用：
-//   桌面版  ~/Library/Application Support/corner/desktop-cli/{cli-port,cli-token}
-//   网页版  ~/Library/Application Support/corner/{cli-port,cli-token}
-const APP_SUPPORT = join(homedir(), 'Library', 'Application Support', 'corner')
+// Mirror Electron's appData path. Desktop and Web publish separate endpoints.
+// Relative XDG paths must never allow a working directory to impersonate the player.
+const config = process.platform === 'win32' ? process.env.APPDATA : process.env.XDG_CONFIG_HOME
+const APP_SUPPORT = join(process.platform === 'darwin' ? join(homedir(), 'Library', 'Application Support')
+  : config && isAbsolute(config) ? config
+  : process.platform === 'win32' ? join(homedir(), 'AppData', 'Roaming') : join(homedir(), '.config'), 'corner')
 const DESKTOP_BUNDLE_ID = 'com.lenohard.corner.desktop'
 const DESKTOP_APP_PATH = '/Applications/corner.app'
 const TARGET_LABEL = { desktop: 'corner desktop', web: 'Corner Web' }
@@ -112,6 +114,9 @@ async function startDesktop(observed) {
   if (process.env.CORNER_ENDPOINT_DIR?.trim()) {
     throw new Error('已设置 CORNER_ENDPOINT_DIR（隔离测试模式），CLI 不自动启动桌面 App：' +
       '经 LaunchServices 启动的 App 收不到该环境变量，会连到真实曲库。请先手动启动一个使用该目录的桌面实例。')
+  }
+  if (process.platform !== 'darwin') {
+    throw new Error('没有发现正在运行的 Corner 桌面版。请先打开应用后重试。')
   }
   if (!launchDesktopApp()) {
     throw new Error(`无法启动 corner 桌面 App（bundle id ${DESKTOP_BUNDLE_ID} 或 ${DESKTOP_APP_PATH}）。` +
@@ -334,11 +339,24 @@ function formatHuman(data) {
     return data.map((s, i) => `${i + 1}. ${s.name} [${s.type}] (id: ${s.id})`).join('\n')
   }
 
+  if (typeof data.configured === 'boolean' && typeof data.automatic === 'boolean' && typeof data.queued === 'number') {
+    return ['Soniox ' + (data.configured ? '已配置' : '未配置'), '新歌自动转录' + (data.automatic ? '已开启' : '已关闭'),
+      data.running ? '转录中' : '空闲', '排队 ' + data.queued, data.message].filter(Boolean).join(' · ')
+  }
+
+  if (data.counts && typeof data.processed === 'number') {
+    const c = data.counts
+    return [data.running ? '正在整理' : data.message || '曲库整理', `${data.processed}/${data.total}，失败 ${data.failed}`,
+      `歌曲 ${c.song} · 纯音乐 ${c.instrumental} · 待判断 ${c.unknown} · 音频片段 ${c.shortened} · 空文件 ${c.empty} · 失效路径 ${c.missing} · 重复路径 ${c.aliases}`,
+      `歌手 ${c.artist} · 专辑 ${c.album} · 封面 ${c.cover} · 歌词 ${c.lyrics} · 仅有草稿 ${c.drafts}`,
+      ...(data.transcription ? [`Soniox ${c.soniox} · 待校对 ${c.reviewLyrics} · 未听清 ${c.unclearLyrics} · 缺歌词 ${c.missingLyrics}`] : [])].join('\n')
+  }
+
   // search / favorites results
   if (data.tracks && Array.isArray(data.tracks)) {
     if (data.tracks.length === 0) return 'No tracks found.'
     return data.tracks.map((t, i) =>
-      `${i + 1}. ${t.title} — ${t.artist || 'unknown'} [${t.sourceId}] (id: ${t.id})`
+      `${i + 1}. ${t.title} — ${t.artist || 'unknown'}${t.album ? ' · ' + t.album : ''} [${t.sourceId}${t.kind ? ', ' + t.kind : ''}${t.audioIssue ? ', ' + t.audioIssue : ''}] (id: ${t.id})`
     ).join('\n')
   }
 
@@ -434,7 +452,9 @@ Both targets (desktop by default; add --web for the Web library):
   corner playlist add <id> <trackId>      add a track to a playlist
   corner playlist remove <id> <trackId>   remove a track from a playlist
   corner sources                          list sources
-  corner search <query>                   search tracks
+  corner search [query] [--kind song|instrumental|unknown|all]  search titles, artists, albums and filenames
+  corner library sync [status|start|prefer-local|prefer-cloud]  desktop Baidu metadata and playback preference
+  corner --web enrich [status|start|retry|pause]  organize local tracks and inspect coverage
   corner favorites                        list favorite tracks
   corner favorite <trackId>               add to favorites
   corner unfavorite <trackId>             remove from favorites
@@ -443,7 +463,10 @@ Both targets (desktop by default; add --web for the Web library):
                                           preview candidates; fingerprint can read cloud audio
   corner track apply-identification <trackId> <recordingId> --from <preview.json>
                                           save one confirmed candidate from identify --json
-  corner track edit <trackId> [--title <title>] [--artist <artist>|--clear-artist] [--album <album>|--clear-album] [--cover-url <url>|--clear-cover] [--lyrics-file <path>|--clear-lyrics]
+  corner --web lyrics configure            read SONIOX_API_KEY from this Mac's environment, preserve auto setting
+  corner --web lyrics [status|enable|disable]   inspect or change paid transcription for newly added songs
+  corner --web track transcribe <trackId>  queue paid Soniox transcription for an eligible song
+  corner track edit <trackId> [--kind song|instrumental|unknown|auto] [--title <title>] [--artist <artist>|--clear-artist] [--album <album>|--clear-album] [--cover-url <url>|--clear-cover] [--lyrics-file <path>|--clear-lyrics]
                                           edit library metadata (does not write file tags)
   corner track delete <trackId> --yes     move local file to Trash and soft-delete index
   corner download <trackId> [--out <path>] download track audio to local disk
@@ -552,6 +575,17 @@ async function main() {
       case 'library': {
         const [sub, ...subArgs] = flags
         switch (sub) {
+          case 'sync': {
+            if (leadingWeb || subArgs.length > 1 || !['status', 'start', 'prefer-local', 'prefer-cloud'].includes(subArgs[0] ?? 'status')) {
+              throw new Error('Usage: corner library sync [status|start|prefer-local|prefer-cloud]')
+            }
+            if (subArgs[0]?.startsWith('prefer-')) {
+              print(await request('/library/metadata-sync', 'PATCH', { preferLocalPlayback: subArgs[0] === 'prefer-local' }), useJson)
+              break
+            }
+            print(await request('/library/metadata-sync', subArgs[0] === 'start' ? 'POST' : 'GET'), useJson)
+            break
+          }
           case 'update': {
             if (subArgs.length === 1 && subArgs[0] === '--all') {
               const summary = await updateAllLibraries()
@@ -572,14 +606,47 @@ async function main() {
         }
         break
       }
-      case 'search': {
-        if (flags.length === 0) {
-          console.error('Usage: corner search <query>')
-          process.exit(1)
+      case 'lyrics': {
+        const action = flags[0] ?? 'status'
+        if (!leadingWeb || flags.length > 1 || !['configure', 'status', 'enable', 'disable'].includes(action)) {
+          throw new Error('Usage: corner --web lyrics [status|configure|enable|disable]')
         }
-        const query = flags.join(' ')
-        const data = await request(`/search?q=${encodeURIComponent(query)}&limit=20`)
-        print(data, useJson)
+        if (action === 'configure') {
+          const key = process.env.SONIOX_API_KEY?.trim()
+          if (!key) throw new Error('请先在本机环境变量 SONIOX_API_KEY 中配置密钥。')
+          // Do not echo a configuration payload or a server error containing it.
+          try { await request('/internal/soniox/configure', 'POST', { key }) }
+          catch { throw new Error('无法保存密钥，请检查本机 Corner Web 服务和钥匙串。') }
+        }
+        const data = action === 'enable' || action === 'disable'
+          ? await request('/library/enrichment', 'POST', { action: 'lyrics-auto', enabled: action === 'enable' })
+          : await request('/library/enrichment')
+        if (!data.transcription) throw new Error('当前服务未提供 Soniox 转录。')
+        const { configured, automatic, queued, running, message } = data.transcription
+        print({ configured, automatic, queued, running, message }, useJson)
+        break
+      }
+      case 'enrich': {
+        const action = flags[0] ?? 'status'
+        if (!leadingWeb || flags.length > 1 || !['status', 'start', 'retry', 'pause'].includes(action)) {
+          throw new Error('Usage: corner --web enrich [status|start|retry|pause]')
+        }
+        print(action === 'status' ? await request('/library/enrichment')
+          : await request('/library/enrichment', 'POST', { action }), useJson)
+        break
+      }
+      case 'search': {
+        if (!flags.length) throw new Error('Usage: corner search [query] [--kind song|instrumental|unknown|all]')
+        const idx = flags.indexOf('--kind')
+        if (idx !== -1) {
+          const kind = flags[idx + 1]
+          if (!['song', 'instrumental', 'unknown', 'all'].includes(kind)) throw new Error('Invalid --kind')
+          flags.splice(idx, 2)
+          const params = new URLSearchParams({ q: flags.join(' '), kind, limit: '20' })
+          print(await request(`/tracks?${params}`), useJson)
+        } else {
+          print(await request(`/search?q=${encodeURIComponent(flags.join(' '))}&limit=20`), useJson)
+        }
         break
       }
       case 'play': {
@@ -717,10 +784,15 @@ async function main() {
       case 'track': {
         const [sub, ...subArgs] = flags
         const trackId = subArgs[0]
-        const usage = 'Usage: corner track <identify|apply-identification|edit|delete> <trackId> ...'
+        const usage = 'Usage: corner track <identify|apply-identification|transcribe|edit|delete> <trackId> ...'
         if (!trackId || trackId.startsWith('--')) throw new Error(usage)
         const trackUrl = `/tracks/${encodeURIComponent(trackId)}`
-        if (sub === 'identify') {
+        if (sub === 'transcribe') {
+          if (!leadingWeb || subArgs.length !== 1) throw new Error('Usage: corner --web track transcribe <trackId>')
+          const job = await request(`${trackUrl}/transcribe`, 'POST', { provider: 'soniox' })
+          if (useJson) print(job, true)
+          else console.log(job.status)
+        } else if (sub === 'identify') {
           const method = subArgs[1] === '--method' ? subArgs[2] : 'auto'
           if ((subArgs.length !== 1 && (subArgs.length !== 3 || subArgs[1] !== '--method')) ||
               !['auto', 'text', 'fingerprint'].includes(method)) {
@@ -769,6 +841,11 @@ async function main() {
             } else if (clear && args.includes(clear)) {
               patch[key] = null
             }
+          }
+          if (args.includes('--kind')) {
+            const kind = valueAfter('--kind')
+            if (!['song', 'instrumental', 'unknown', 'auto'].includes(kind)) throw new Error('Invalid --kind')
+            patch.kind = kind === 'auto' ? null : kind
           }
           if (!Object.keys(patch).length) throw new Error('Specify at least one song field to edit. See corner help.')
           const current = await request(trackUrl)

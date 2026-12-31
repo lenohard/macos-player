@@ -1,6 +1,7 @@
 import { lstat, readdir, realpath } from 'node:fs/promises'
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises'
+import { canPlayWma } from './wma-playback'
 import type { LibraryService } from './library'
 import type { LocalLibraryScanTrack } from '../shared/ipc'
 
@@ -36,8 +37,9 @@ function toScanTrack(track: { id: string; title: string; artist: string | null }
   return { id: track.id, title: track.title, artist: track.artist }
 }
 
-function isAudioFile(filePath: string): boolean {
-  return AUDIO_EXTENSIONS.has(extname(filePath).toLowerCase())
+export function isAudioFile(filePath: string): boolean {
+  const ext = extname(filePath).toLowerCase()
+  return AUDIO_EXTENSIONS.has(ext) || (canPlayWma && ext === '.wma')
 }
 
 function isInsideRoot(rootPath: string, candidatePath: string): boolean {
@@ -69,6 +71,7 @@ export async function scanLocalLibrary(
 ): Promise<LocalLibraryScanResult> {
   if (!musicRoot.trim()) throw new Error('本地音乐目录不能为空。')
 
+  const seen = new Set<string>()
   const requestedRoot = resolve(musicRoot)
   let rootPath: string
   try {
@@ -168,6 +171,7 @@ export async function scanLocalLibrary(
             continue
           }
           result.audioFilesFound += 1
+          seen.add(realFile)
           pendingTracks.push({ path: realFile, size: fileStat.size, modifiedAt: Math.trunc(fileStat.mtimeMs) })
           if (pendingTracks.length === UPSERT_BATCH_SIZE) flushTracks()
         } catch (error) {
@@ -181,5 +185,6 @@ export async function scanLocalLibrary(
   }
 
   flushTracks()
+  if (!result.issues.length) library.updateLocalAvailability(seen)
   return result
 }

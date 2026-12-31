@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { AiModelInfo } from '@shared/ipc'
+import type { AiModelInfo, LyricProgress } from '@shared/ipc'
 import ActionNotice from '../ActionNotice'
 import type { CornerWebApi } from './api'
 import type useAutoIdentification from './useAutoIdentification'
 
 type AutoIdentificationController = ReturnType<typeof useAutoIdentification>
-type ModelApi = Pick<CornerWebApi, 'getSongInfoModel' | 'listSongInfoModels' | 'setSongInfoModel'>
+type ModelApi = Pick<CornerWebApi, 'getSongInfoModel' | 'listSongInfoModels' | 'setSongInfoModel' | 'enrichment' | 'setAutoLyrics'>
 
 function fullId(model: AiModelInfo): string {
   const provider = model.provider ?? 'opencode-go'
@@ -32,6 +32,20 @@ export default function WebSettings({ api, auto }: {
   const [saveError, setSaveError] = useState<string | null>(null)
   const [saved, setSaved] = useState(false)
   const mountedRef = useRef(true)
+  const [lyrics, setLyrics] = useState<LyricProgress>()
+  const [lyricBusy, setLyricBusy] = useState(false)
+  const [lyricError, setLyricError] = useState('')
+
+  const updateLyrics = useCallback(async (enabled?: boolean) => {
+    setLyricBusy(true)
+    setLyricError('')
+    try {
+      const status = enabled === undefined ? await api.enrichment() : await api.setAutoLyrics(enabled)
+      if (mountedRef.current) setLyrics(status.transcription)
+    } catch (error) {
+      if (mountedRef.current) setLyricError(errorMessage(error, '无法读取或更新转录设置。'))
+    } finally { if (mountedRef.current) setLyricBusy(false) }
+  }, [api])
 
   const loadCurrent = useCallback(async () => {
     setCurrentLoading(true)
@@ -65,8 +79,9 @@ export default function WebSettings({ api, auto }: {
     mountedRef.current = true
     void loadCurrent()
     void loadModels()
+    void updateLyrics()
     return () => { mountedRef.current = false }
-  }, [loadCurrent, loadModels])
+  }, [loadCurrent, loadModels, updateLyrics])
 
   const options = useMemo(() => {
     const byId = new Map<string, { id: string; label: string }>()
@@ -104,13 +119,13 @@ export default function WebSettings({ api, auto }: {
     <section className="web-page web-settings-page" aria-labelledby="web-settings-title">
       <div className="web-page-heading">
         <div><p className="web-eyebrow">PREFERENCES</p><h1 id="web-settings-title">设置</h1>
-          <p>自动识别与歌曲信息检索</p></div>
+          <p>识别、歌词与资料检索</p></div>
       </div>
 
       <section className="web-settings-section" aria-labelledby="web-auto-setting-title">
         <div className="web-settings-section-heading">
-          <div><h2 id="web-auto-setting-title">自动音频识别</h2>
-            <p>综合候选信息后，可信结果会自动保存；无法确定的曲目保留原始信息并显示为「未能确定」。</p></div>
+          <div><h2 id="web-auto-setting-title">新歌识别</h2>
+            <p>自动读取标签，匹配音频指纹并判断歌曲或纯音乐。只有一个候选时直接保存。</p></div>
           <button type="button" role="switch" className="web-auto-toggle"
             data-testid="auto-identification-toggle" aria-label="自动音频识别"
             aria-checked={auto.state.enabled} disabled={auto.loading || auto.toggleBusy}
@@ -119,17 +134,37 @@ export default function WebSettings({ api, auto }: {
             <span>{auto.toggleBusy ? '保存中…' : auto.state.enabled ? '已开启' : '已关闭'}</span>
           </button>
         </div>
-        <p className="web-settings-note">默认关闭。可从音乐库顶部的「未能确定」入口查看原曲信息与可选候选，无需选择候选。</p>
+        <p className="web-settings-note">新文件复制完成约 12 秒后扫描，启动和每小时再检查一次。缺项通过音乐目录和 Luna 联网核对，多个相近版本留在「待确认」。</p>
         {auto.error && <ActionNotice title="自动识别状态未能更新" message={auto.error}
           action={{ label: '重试', run: () => void auto.refresh() }} onDismiss={auto.clearError} />}
         {auto.playbackMessage && <p className="web-auto-playback-message" role="status"
           data-testid="auto-identification-playback-message">{auto.playbackMessage.text}</p>}
       </section>
 
+      <section className="web-settings-section" aria-labelledby="web-lyric-setting-title">
+        <div className="web-settings-section-heading">
+          <div><h2 id="web-lyric-setting-title">新歌自动转录歌词</h2>
+            <p>仅用 Soniox 处理新入库、音频正常且没有歌词的歌曲。跳过纯音乐和待判断的曲目。</p></div>
+          <button type="button" role="switch" className="web-auto-toggle" data-testid="soniox-toggle"
+            aria-label="新歌自动转录歌词" aria-checked={!!lyrics?.automatic}
+            disabled={lyricBusy || !lyrics?.configured} onClick={() => void updateLyrics(!lyrics?.automatic)}>
+            <span className="web-auto-switch-track" aria-hidden="true"><span /></span>
+            <span>{lyricBusy ? '更新中…' : lyrics?.automatic ? '已开启' : lyrics?.configured ? '已关闭' : '未配置'}</span>
+          </button>
+        </div>
+        <p className="web-settings-note">自动上传去除文件信息的音频，按时长计费。完成后保存逐行歌词，并从 Soniox 删除本次任务和音频。关闭后不会再自动提交新歌。</p>
+        {lyrics?.automatic && !auto.state.enabled && !auto.loading &&
+          <p className="music-note music-caution">新歌识别已关闭。手动整理并确认类型后，符合条件的新歌才能自动转录。</p>}
+        {lyrics?.message && <p className="music-note" role="status">{lyrics.message}</p>}
+        {lyrics && !lyrics.configured && <p className="music-note">请在运行 Corner Web 的 Mac 上配置 Soniox。</p>}
+        {lyricError && <ActionNotice title="转录设置不可用" message={lyricError}
+          action={{ label: '重新读取', run: () => void updateLyrics() }} />}
+      </section>
+
       <section className="web-settings-section" aria-labelledby="web-model-setting-title">
         <div className="web-settings-section-heading">
-          <div><h2 id="web-model-setting-title">歌曲信息与歌词模型</h2>
-            <p>用于新发起的歌曲介绍、歌词与信息检索。</p></div>
+          <div><h2 id="web-model-setting-title">联网资料检索模型</h2>
+            <p>用于手动查找曲目、专辑、封面和介绍，不参与歌词转录。</p></div>
           <button type="button" className="quiet-button" data-testid="song-info-models-retry"
             disabled={modelsLoading} onClick={() => void loadModels()}>
             {modelsLoading ? '加载中…' : '刷新目录'}
@@ -156,7 +191,7 @@ export default function WebSettings({ api, auto }: {
           {saved && <span className="web-model-saved" role="status">已保存</span>}
         </div>
         {saveError && <ActionNotice title="未能保存模型" message={saveError} />}
-        <p className="web-settings-note">只修改默认模型，不会改变 pi-web 地址或自定义检索提示词。</p>
+        <p className="web-settings-note">更改仅对之后发起的资料检索生效。</p>
       </section>
     </section>
   )

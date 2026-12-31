@@ -11,6 +11,11 @@ files:
   - '!**/.env'
   - '!**/.env.*'
 extraResources:
+  - from: scripts/enrich
+    to: enrich
+    filter:
+      - "*.py"
+      - "!test_*.py"
   - from: scripts/corner-cli.mjs
     to: corner-cli.mjs
 mac:

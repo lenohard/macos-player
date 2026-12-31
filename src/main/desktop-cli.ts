@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { lstatSync, mkdirSync, readlinkSync, renameSync, symlinkSync, unlinkSync } from 'node:fs'
+import { lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { app, type BrowserWindow, type WebContents } from 'electron'
@@ -72,17 +72,49 @@ export class DesktopPlaybackCommands {
   }
 }
 
+const cliLink = () => join(homedir(), '.local', 'bin', 'corner')
+const linuxCli = () => join(app.getPath('userData'), 'cli', 'corner-cli.mjs')
+
+// An AppImage's mount disappears on quit. Keep an executable copy only for users
+// who chose CLI installation, and replace it atomically when they update the app.
+export function stageLinuxCli(source: string, destination: string): string {
+  const body = readFileSync(source)
+  const current = lstatSync(destination, { throwIfNoEntry: false })
+  if (current) {
+    if (!current.isFile()) throw new Error('命令行副本位置已被占用')
+    if ((current.mode & 0o100) && readFileSync(destination).equals(body)) return destination
+  }
+  mkdirSync(dirname(destination), { recursive: true, mode: 0o700 })
+  const staged = `${destination}.${randomUUID()}`
+  try {
+    writeFileSync(staged, body, { flag: 'wx', mode: 0o700 })
+    renameSync(staged, destination)
+  } finally {
+    if (lstatSync(staged, { throwIfNoEntry: false })) unlinkSync(staged)
+  }
+  return destination
+}
+
+export function refreshInstalledLinuxCli(): void {
+  if (!app.isPackaged || process.platform !== 'linux') return
+  const link = cliLink()
+  if (lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink() && readlinkSync(link) === linuxCli()) {
+    stageLinuxCli(join(process.resourcesPath, 'corner-cli.mjs'), linuxCli())
+  }
+}
+
 export function installDesktopCli(): string {
-  const source = app.isPackaged
+  const script = app.isPackaged
     ? join(process.resourcesPath, 'corner-cli.mjs')
     : join(app.getAppPath(), 'scripts', 'corner-cli.mjs')
-  if (!lstatSync(source, { throwIfNoEntry: false })?.isFile()) {
+  if (!lstatSync(script, { throwIfNoEntry: false })?.isFile()) {
     throw new Error('找不到命令行文件，请重新安装 Corner 桌面版。')
   }
-  const destination = join(homedir(), '.local', 'bin', 'corner')
+  const destination = cliLink()
   mkdirSync(dirname(destination), { recursive: true })
   const existing = lstatSync(destination, { throwIfNoEntry: false })
   if (existing && !existing.isSymbolicLink()) throw new Error(`安装目标已被其他文件占用：${destination}`)
+  const source = app.isPackaged && process.platform === 'linux' ? stageLinuxCli(script, linuxCli()) : script
   if (!existing) {
     symlinkSync(source, destination)
     return destination

@@ -2,7 +2,7 @@ import { readFile } from 'fs/promises'
 import { basename, extname, isAbsolute } from 'path'
 import { DEFAULT_AI_MODEL } from '../shared/ai-defaults'
 import type { SongInfoMeta, SongInfoTask, SongInfoToolStatus } from '../shared/ipc'
-import type { LibraryService, SongLyricsLine, SongMeta } from './library'
+import type { LibraryService, SongMeta } from './library'
 import { SongInfoTaskManager } from './song-info-tasks'
 import { trustedCoverUrl } from '../shared/cover-url'
 
@@ -28,24 +28,21 @@ const DEFAULT_SONG_INFO_PROMPT = [
   '',
   '【检索要求】',
   '1. 必须使用 web_search 工具联网搜索，禁止仅凭记忆回答',
-  '2. 一次检索任务内按需多次搜索，核对歌名、演唱者、同一录音版本的专辑和封面，并查找介绍及歌词；使用歌曲本身语言的关键词。',
-  '3. 外语歌曲尽量再搜索歌词的中文翻译',
-  '4. 歌词原文（lyrics / lyricsBilingual 的 original）必须从搜索或 API 返回的歌词文本中逐字复制：保留所有空格、标点与大小写，严禁凭记忆背诵、改写、合并或丢失单词间的空格',
+  '2. 按需多次搜索，核对歌名、演唱者、同一录音的专辑、封面和介绍。请用歌曲本身语言的关键词。',
+  '3. 只检索曲目资料。不要搜索、生成或返回歌词及翻译。',
   '',
   '【最终输出格式 — 程序按此解析入库，极其重要】',
   '全部搜索完成后，只输出一行 JSON：无解释、无前后缀、无 Markdown 代码围栏。字段固定为：',
-  '{"found":true,"title":"歌曲标题","artist":"艺术家","album":"专辑","coverUrl":"","intro":"歌曲介绍","lyrics":"完整歌词","lyricsBilingual":[],"reason":""}',
+  '{"found":true,"title":"歌曲标题","artist":"艺术家","album":"专辑","coverUrl":"","intro":"歌曲介绍","reason":""}',
   '- found (boolean)：是否成功找到歌曲信息',
   '- title (string)：歌曲标题（检索到的官方/通行写法）；无法确认时返回空字符串，禁止编造',
   '- artist (string)：艺术家/歌手名；无法确认时返回空字符串，禁止编造',
   '- album (string)：确认对应录音的发行专辑或单曲名称；不确定则留空',
   '- coverUrl (string)：该发行已查证的 HTTPS 封面图片直链（Cover Art Archive、Internet Archive、Apple Music 图片 CDN *.mzstatic.com、Wikimedia Commons upload.wikimedia.org）；不是网页地址，不得猜测，查不到留空',
   '- intro (string)：歌曲介绍（背景、歌手、专辑等）；无则空字符串',
-  '- lyrics (string)：完整歌词，行间用 \\n 分隔（中文歌曲用此字段）',
-  '- lyricsBilingual (array)：外语歌曲逐行 {"original":"原文","translated":"中文翻译"}；中文歌曲为空数组',
   '- reason (string)：found=false 时填具体原因；true 时为空字符串',
   '',
-  '确认歌曲但未找到歌词或封面时，仍返回 found:true，缺少的字段留空；只有无法确认歌曲才返回 found:false。',
+  '确认歌曲即返回 found:true，缺少的字段留空。只有无法确认歌曲才返回 found:false。',
   '',
   '用户请求：{query}'
 ].join('\n')
@@ -53,10 +50,10 @@ const DEFAULT_SONG_INFO_PROMPT = [
 // Custom prompts must also request the complete result in the same lookup.
 const CUSTOM_PROMPT_META_SUFFIX = [
   '',
-  '【附加输出要求】同一次任务必须联网核对歌名、演唱者、对应录音的发行专辑、封面、介绍和歌词。',
-  '最后只输出一行 JSON：{"found":true,"title":"","artist":"","album":"","coverUrl":"","intro":"","lyrics":"","lyricsBilingual":[],"reason":""}。',
+  '【输出要求】必须使用 web_search 联网核对歌名、演唱者、对应录音的发行专辑、封面和介绍。不要搜索、生成或返回歌词及翻译。',
+  '最后只输出一行 JSON：{"found":true,"title":"","artist":"","album":"","coverUrl":"","intro":"","reason":""}。',
   'coverUrl 仅填已查证的 HTTPS 图片直链：Cover Art Archive、Internet Archive、*.mzstatic.com 或 upload.wikimedia.org；切勿猜测。',
-  '双语歌词使用逐行对象 {"original":"原文","translated":"中文"}。确认歌曲即 found:true，缺失字段留空；无法确认歌曲才 found:false，并填写 reason。'
+  '确认歌曲即 found:true，缺失字段留空；无法确认歌曲才 found:false，并填写 reason。'
 ].join('\n')
 
 function piWebUnavailableError(base: string, detail: string): Error {
@@ -150,7 +147,6 @@ function promptArtist(prompt: string): string | null {
 
 export interface SongInfoResult {
   intro: string
-  lyrics: string | SongLyricsLine[]
   /** 模型确认的曲目字段，无法确认时留空。 */
   title: string
   artist: string
@@ -235,37 +231,14 @@ function normalizeResult(value: unknown): SongInfoResult {
   const raw = asRecord(value) ?? {}
   const intro = asText(raw.intro)
 
-  // 兼容 lyricsBilingual 和 lyrics 两个字段；空数组的 lyricsBilingual（如中文歌返回 []）不能吞掉 lyrics 原文，需回退到 lyrics
-  const bilingual = Array.isArray(raw.lyricsBilingual) && raw.lyricsBilingual.length > 0 ? raw.lyricsBilingual : undefined
-  const lyricsSource = bilingual ?? raw.lyrics
-
-  const lines: SongLyricsLine[] = Array.isArray(lyricsSource)
-    ? lyricsSource.flatMap(item => {
-        const entry = asRecord(item)
-        if (!entry) return []
-        const original = asText(entry.original)
-        const translated = asText(entry.translated)
-        return original || translated ? [{ original, translated }] : []
-      })
-    : []
-
-  const lyrics = typeof lyricsSource === 'string' ? lyricsSource.trim() : lines
+  // Provider responses never supply lyrics. Preserve any previously saved text in SQLite.
   const found = raw.found === true
   if (!found) {
-    return { intro: '', lyrics: '', title: '', artist: '', album: '', coverUrl: null, found: false, reason: asText(raw.reason) || '未找到可靠的歌曲信息或歌词。' }
+    return { intro: '', title: '', artist: '', album: '', coverUrl: null, found: false, reason: asText(raw.reason) || '未找到可靠的曲目资料。' }
   }
   const title = asText(raw.title)
-  return { intro, lyrics, title: title.length <= 500 && !title.includes('\0') ? title : '',
+  return { intro, title: title.length <= 500 && !title.includes('\0') ? title : '',
     artist: asText(raw.artist), album: asText(raw.album), coverUrl: trustedCoverUrl(raw.coverUrl), found: true }
-}
-
-function lyricsText(lyrics: string | SongLyricsLine[]): string {
-  if (typeof lyrics === 'string') return lyrics
-  return lyrics.map(line => line.original).filter(Boolean).join('\n')
-}
-
-function bilingualLines(lyrics: string | SongLyricsLine[]): SongLyricsLine[] {
-  return Array.isArray(lyrics) ? lyrics : []
 }
 
 interface SseEvent {
@@ -859,8 +832,8 @@ export class SongInfoService {
         album: result.album,
         coverUrl: result.coverUrl,
         intro: result.intro,
-        lyrics: lyricsText(result.lyrics),
-        lyricsBilingual: bilingualLines(result.lyrics),
+        lyrics: '',
+        lyricsBilingual: [],
         model,
         found: result.found,
         reason: result.reason
@@ -900,7 +873,7 @@ export class SongInfoService {
 
   private agentPrompt(prompt: string): string {
     const custom = this.getConfig().songInfoPrompt?.trim()
-    if (custom) {
+    if (custom && !/lyrics?|歌词|歌詞/i.test(custom)) {
       // 自定义提示词：支持 {query} 占位符；未提供时把用户请求追加到末尾。
       // 末尾再补固定的完整曲目信息输出要求，保证入库字段完整。
       const body = custom.includes('{query}')

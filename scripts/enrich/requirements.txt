@@ -1,0 +1,10 @@
+av==19.1.0
+httpx==0.29.0
+mutagen==1.48.1
+numpy==2.5.5
+onnxruntime==1.32.0
+opencc-python-reimplemented==0.1.7
+pillow==13.0.0
+rapidfuzz==4.0.1
+scipy==1.18.1
+soundfile==0.14.0

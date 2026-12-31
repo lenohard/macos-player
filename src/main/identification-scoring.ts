@@ -18,7 +18,7 @@ import type { MusicBrainzCandidate } from '../shared/ipc'
  * - 命中溯源（hitCount）：AcoustID 命中记录数——hit ≠ 独立提交，命中之间可能相关，
  *   仅作审计参考，不影响置信度。
  *
- * 自动写入门槛见 decideAutoApply：低置信度、incomplete、缺字段、provider 分不足 90、
+ * 桌面与 Web 可直接保存唯一有效候选。其余自动写入门槛见 decideAutoApply：低置信度、incomplete、缺字段、provider 分不足 90、
  * 信号不足（少于 2 项或无本地证据）、跨身份未显著领先、同身份录音难分高下、
  * 版本标记（live/remaster/remix 等）与本地不一致时一律不写入、回落待确认。
  */
@@ -403,18 +403,18 @@ export function scoreCandidates(
 }
 
 /**
- * 自动写入决策。全部满足才 apply：
+ * applySingle 允许合并后只有一个有效候选时直接应用。其余情况须全部满足：
  * 结果完整 + 候选题名/艺术家齐全 + provider 分 ≥ 90 + ≥2 项证据且含本地证据
  * （文件名/标签/时长，防「只有识别服务一家之言」）+ 置信度达标 + 跨身份显著领先
  * + 同身份录音未贴身难分 + 版本标记与本地一致（live/remaster 等）。
  * 同身份（同题名/艺术家）的不同录音只比「难分高下」，有明显高下时取最高置信者，
  * 不因相似录音存在而受罚；跨身份才比较 AUTO_APPLY_MARGIN 领先幅度。
- * 其余进待确认（pending）；incomplete 绝不 apply：有候选进待确认，
+ * 除启用的单候选策略外，incomplete 有候选进待确认，
  * 无候选 deferred（不落地、可重试）。
  */
 export function decideAutoApply(
   scores: CandidateScore[],
-  options: { incomplete: boolean }
+  options: { incomplete: boolean; applySingle?: boolean }
 ): ScoreDecision {
   if (!scores.length) {
     return options.incomplete
@@ -422,6 +422,9 @@ export function decideAutoApply(
       : { action: 'no-result', reason: 'no-candidates' }
   }
   const top = scores[0]
+  if (options.applySingle && scores.length === 1 && top.candidateId.trim() && top.title?.trim()) {
+    return { action: 'apply', candidateId: top.candidateId, reason: 'single-candidate' }
+  }
   if (options.incomplete) return { action: 'pending', reason: 'incomplete' }
   if (!top.title || !top.artist) return { action: 'pending', reason: 'missing-fields' }
   if (top.evidence.provider === null) return { action: 'pending', reason: 'no-provider-evidence' }

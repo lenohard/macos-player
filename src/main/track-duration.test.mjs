@@ -34,7 +34,7 @@ const { LibraryService } = await import('./library.ts')
 const { scanLocalLibrary } = await import('./local-library-scan.ts')
 const { TrackDurationService } = await import('./track-duration.ts')
 
-const FFPROBE_AVAILABLE = ['/opt/homebrew/bin/ffprobe', '/usr/local/bin/ffprobe'].some(existsSync)
+const FFPROBE_AVAILABLE = ['/opt/homebrew/bin/ffprobe', '/usr/local/bin/ffprobe', '/usr/bin/ffprobe'].some(existsSync)
 
 function createFixture() {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'corner-duration-')))
@@ -121,39 +121,39 @@ test('非白名单格式不探测（计入 unsupported），守卫写入不覆�
   const { base, root, db, library } = createFixture()
   t.after(() => { db.close(); rmSync(base, { recursive: true, force: true }) })
 
-  // .wma 不在扫描器音频扩展名内，直接插行模拟历史/异常数据。
+  // .ape 不在扫描器音频扩展名内，直接插行模拟历史/异常数据。
   db.prepare(`
     INSERT INTO tracks (id, source_id, remote_id, path, title, artist, duration_sec, size,
       modified_at, md5, is_deleted, last_seen_sync, created_at, updated_at)
-    VALUES ('wma-id', 'local', NULL, ?, 'wma', NULL, NULL, 0, 0, NULL, 0, NULL, 1, 1)
-  `).run(join(root, 'old.wma'))
+    VALUES ('ape-id', 'local', NULL, ?, 'ape', NULL, NULL, 0, 0, NULL, 0, NULL, 1, 1)
+  `).run(join(root, 'old.ape'))
 
   const durations = new TrackDurationService(library)
   const stats = await durations.backfillMissingDurations()
   assert.deepEqual(stats, { candidates: 0, unsupported: 1, filled: 0, unresolved: 0 })
-  assert.equal(durationOf(db, 'wma-id'), null)
+  assert.equal(durationOf(db, 'ape-id'), null)
 
   // 守卫：已有有效值不覆盖。
-  db.prepare("UPDATE tracks SET duration_sec = 9.5 WHERE id = 'wma-id'").run()
-  assert.equal(library.setLocalTrackDurationIfMissing('wma-id', 3), false)
-  assert.equal(durationOf(db, 'wma-id'), 9.5)
-  assert.equal(await durations.ensureTrackDuration('wma-id'), 9.5)
+  db.prepare("UPDATE tracks SET duration_sec = 9.5 WHERE id = 'ape-id'").run()
+  assert.equal(library.setLocalTrackDurationIfMissing('ape-id', 3), false)
+  assert.equal(durationOf(db, 'ape-id'), 9.5)
+  assert.equal(await durations.ensureTrackDuration('ape-id'), 9.5)
 
   // 非正值视为缺失（与网页触发条件一致）：允许重新写入。
-  db.prepare("UPDATE tracks SET duration_sec = 0 WHERE id = 'wma-id'").run()
-  assert.equal(library.setLocalTrackDurationIfMissing('wma-id', 12.25), true)
-  assert.equal(durationOf(db, 'wma-id'), 12.25)
+  db.prepare("UPDATE tracks SET duration_sec = 0 WHERE id = 'ape-id'").run()
+  assert.equal(library.setLocalTrackDurationIfMissing('ape-id', 12.25), true)
+  assert.equal(durationOf(db, 'ape-id'), 12.25)
 
   // 已删除行不写；按需返回 null。
-  db.prepare("UPDATE tracks SET is_deleted = 1, duration_sec = NULL WHERE id = 'wma-id'").run()
-  assert.equal(library.setLocalTrackDurationIfMissing('wma-id', 3), false)
-  assert.equal(await durations.ensureTrackDuration('wma-id'), null)
-  assert.equal(durationOf(db, 'wma-id'), null)
+  db.prepare("UPDATE tracks SET is_deleted = 1, duration_sec = NULL WHERE id = 'ape-id'").run()
+  assert.equal(library.setLocalTrackDurationIfMissing('ape-id', 3), false)
+  assert.equal(await durations.ensureTrackDuration('ape-id'), null)
+  assert.equal(durationOf(db, 'ape-id'), null)
 
   // 非法时长值拒绝写入。
-  assert.equal(library.setLocalTrackDurationIfMissing('wma-id', 0), false)
-  assert.equal(library.setLocalTrackDurationIfMissing('wma-id', -1), false)
-  assert.equal(library.setLocalTrackDurationIfMissing('wma-id', Number.NaN), false)
+  assert.equal(library.setLocalTrackDurationIfMissing('ape-id', 0), false)
+  assert.equal(library.setLocalTrackDurationIfMissing('ape-id', -1), false)
+  assert.equal(library.setLocalTrackDurationIfMissing('ape-id', Number.NaN), false)
 })
 
 test('同曲目并发按需请求去重为同一 Promise', async t => {

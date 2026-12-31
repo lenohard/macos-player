@@ -3,7 +3,7 @@ import type { BaiduService } from './baidu'
 import type { LibraryService } from './library'
 import type { BaiduImportResult, SyncProgress, SyncTrackDetail } from '../shared/ipc'
 
-const AUDIO_EXTENSIONS = new Set(['.aac', '.flac', '.m4a', '.mp3', '.ogg', '.wav'])
+const AUDIO_EXTENSIONS = new Set(['.aac', '.flac', '.m4a', '.mp3', '.ogg', '.opus', '.wav'])
 
 function isAudioFile(name: string): boolean {
   const dot = name.lastIndexOf('.')

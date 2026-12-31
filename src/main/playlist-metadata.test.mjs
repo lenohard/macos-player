@@ -48,6 +48,32 @@ globalThis.__dirname = join(REPO, 'src/main')
 const { openLibraryDatabase } = await import('./library-db.ts')
 const { LibraryService } = await import('./library.ts')
 const { startCliServer } = await import('./cli-server.ts')
+const { stageLinuxCli } = await import('./desktop-cli.ts')
+
+test('AppImage command survives unmount, follows updates and refuses a foreign symlink', { skip: process.platform === 'win32' }, t => {
+  const dir = mkdtempSync(join(tmpdir(), 'corner-cli-mount-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const mounted = join(dir, 'mounted')
+  const command = join(dir, 'persistent', 'corner-cli.mjs')
+  mkdirSync(mounted)
+  const script = join(mounted, 'corner-cli.mjs')
+  writeFileSync(script, 'v1')
+  assert.equal(stageLinuxCli(script, command), command)
+  assert.ok(statSync(command).mode & 0o100)
+  const first = statSync(command).ino
+  stageLinuxCli(script, command)
+  assert.equal(statSync(command).ino, first)
+  rmSync(mounted, { recursive: true })
+  assert.equal(readFileSync(command, 'utf8'), 'v1')
+  mkdirSync(mounted)
+  writeFileSync(script, 'v2')
+  stageLinuxCli(script, command)
+  assert.equal(readFileSync(command, 'utf8'), 'v2')
+  rmSync(command)
+  symlinkSync(script, command)
+  assert.throws(() => stageLinuxCli(script, command), /占用/)
+  assert.equal(readFileSync(script, 'utf8'), 'v2')
+})
 
 // v7（加 cover_url/description 之前的）完整 schema，用于迁移回归；不依赖 git 历史。
 const V7_SCHEMA = `
@@ -262,7 +288,7 @@ test('v7 旧库迁移到 v8：保留旧歌单与曲目关联，新列 NULL，旧
     fixture.close()
 
     const db = openDb(dataDir)
-    assert.equal(db.prepare('SELECT version FROM schema_meta LIMIT 1').get().version, 8)
+    assert.equal(db.prepare('SELECT version FROM schema_meta LIMIT 1').get().version, 9)
     assert.deepEqual(
       db.prepare('PRAGMA table_info(playlists)').all().map(c => c.name),
       ['id', 'name', 'created_at', 'updated_at', 'cover_url', 'description']

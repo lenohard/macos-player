@@ -3,6 +3,10 @@ import type {
   AutoIdentificationMutation,
   AutoIdentificationState,
   IPCApi,
+  EnrichmentStatus,
+  LyricRequest,
+  LyricResponse,
+  TrackKindFilter,
   LocalLibraryScanSummary,
   PlaylistMetadataInput,
   PlaylistSummary,
@@ -46,7 +50,10 @@ export type CornerWebApi = Pick<IPCApi,
   playlistList(): Promise<WebPlaylistSummary[]>
   playlistCreate(name: string, metadata?: PlaylistMetadataInput): Promise<WebPlaylistSummary>
   playlistUpdate(id: string, input: PlaylistUpdateInput): Promise<WebPlaylistSummary>
-  listRandomTracks(count: number): Promise<TracksPage>
+  listRandomTracks(count: number, search?: string, identified?: 'all' | 'identified' | 'unidentified', kind?: TrackKindFilter): Promise<TracksPage>
+  enrichment(action?: 'start' | 'retry' | 'pause'): Promise<EnrichmentStatus>
+  setAutoLyrics(enabled: boolean): Promise<EnrichmentStatus>
+  trackTranscribe(id: string, provider: LyricRequest, signal: AbortSignal): Promise<LyricResponse>
   trackDelete(id: string): Promise<{ ok: true }>
   trackIdentify(id: string, method?: TrackIdentificationMethod): Promise<TrackIdentificationResult>
   rescanLibrary(): Promise<LocalLibraryScanSummary>
@@ -137,12 +144,15 @@ export function createCornerWebApi(onConnection: ConnectionListener): CornerWebA
     getSongInfoModel: () => request<SongInfoModelConfig>('./api/settings/song-info-model'),
     listSongInfoModels: async () => decode<AiModelInfo[]>(await fetchApi('./api/settings/song-info-models', undefined, false)),
     setSongInfoModel: defaultModel => request<SongInfoModelConfig>('./api/settings/song-info-model', mutation('PATCH', { defaultModel })),
-    async listTracksPage(sourceId, offset, limit, search = '', identified = 'all') {
+    enrichment: action => request<EnrichmentStatus>('./api/library/enrichment',
+      action ? mutation('POST', { action }) : undefined),
+    async listTracksPage(sourceId, offset, limit, search = '', identified = 'all', kind = 'all') {
       const params = new URLSearchParams({
         sourceId,
         offset: String(offset),
         limit: String(limit),
         q: search,
+        kind,
         identified
       })
       const page = await request<TracksPage>(`./api/tracks?${params}`)
@@ -154,6 +164,12 @@ export function createCornerWebApi(onConnection: ConnectionListener): CornerWebA
       return track ? withAudio(track) : null
     },
 
+    setAutoLyrics: enabled => request<EnrichmentStatus>('./api/library/enrichment',
+      mutation('POST', { action: 'lyrics-auto', enabled })),
+    async trackTranscribe(id, provider, signal) {
+      return decode<LyricResponse>(await fetchApi(`./api/tracks/${encodeURIComponent(id)}/transcribe`,
+        { ...mutation('POST', { provider }), signal }, false))
+    },
     async trackEdit(id, input: TrackEditInput) {
       const track = await request<TrackDetail>(
         `./api/tracks/${encodeURIComponent(id)}`,
@@ -199,8 +215,9 @@ export function createCornerWebApi(onConnection: ConnectionListener): CornerWebA
       )
     },
 
-    async listRandomTracks(count) {
-      const page = await request<TracksPage>(`./api/tracks?sourceId=all&random=${count}`)
+    async listRandomTracks(count, search = '', identified = 'all', kind = 'all') {
+      const params = new URLSearchParams({ sourceId: 'all', random: String(count), q: search, identified, kind })
+      const page = await request<TracksPage>(`./api/tracks?${params}`)
       return { ...page, tracks: page.tracks.map(withAudio) }
     },
 

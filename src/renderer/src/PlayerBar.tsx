@@ -5,7 +5,7 @@ import MusicBrainzIdentify from './MusicBrainzIdentify'
 
 export interface PlayerBarHandle {
   /** Start a selected track synchronously in the user's click handler (iOS Safari). */
-  play(track: Track): void
+  play(track: Track, startSec?: number): void
   /** Desktop CLI transport command: toggle play/pause. */
   togglePlay(): void
   /** Desktop CLI transport command: set output volume (0..1). */
@@ -48,7 +48,7 @@ interface PlayerBarProps {
   identification?: {
     detail: TrackDetail | null
     onApplied(detail: TrackDetail): void
-    uncertain?: boolean
+    review?(): void
   }
 }
 
@@ -102,6 +102,17 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
 }: PlayerBarProps, ref) {
   const audioRef = useRef<HTMLAudioElement>(null)
   const explicitTrackRef = useRef<string | null>(null)
+  const pendingSeek = useRef<{ src: string; seconds: number } | null>(null)
+  function positionAudio(audio: HTMLAudioElement, seconds: number): void {
+    const target = Math.max(0, seconds)
+    // A freshly assigned source may ignore or reset a seek before HAVE_METADATA.
+    if (audio.readyState === 0) pendingSeek.current = { src: audio.src, seconds: target }
+    else {
+      pendingSeek.current = null
+      audio.currentTime = Number.isFinite(audio.duration) ? Math.min(target, audio.duration) : target
+    }
+    setCurrentTime(target)
+  }
   const [isPlaying, setIsPlaying] = useState(false)
   const [currentTime, setCurrentTime] = useState(0)
   const [duration, setDuration] = useState(0)
@@ -113,23 +124,26 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
   const identifyDetail = identification && identification.detail?.id === currentTrackId ? identification.detail : null
   const displayTrack = identifyDetail ?? currentTrack
   const identificationFeedback = autoIdentifyFeedback ??
-    (identification?.uncertain && !displayTrack?.identified ? '自动识别未能确定' : null)
+    (identification?.review && !displayTrack?.identified ? '自动识别未能确定' : null)
 
   useEffect(() => {
     setIdentifyOpen(false)
   }, [currentTrackId])
 
   useImperativeHandle(ref, () => ({
-    play(track) {
+    play(track, startSec) {
       const audio = audioRef.current
       if (!audio) return
       explicitTrackRef.current = track.id
       setPlaybackError(null)
       setCurrentTime(0)
       setDuration(0)
+      pendingSeek.current = null
       audio.src = track.playbackUrl
       audio.load()
-      void audio.play().catch(() => {
+      if (startSec && Number.isFinite(startSec) && startSec > 0) positionAudio(audio, startSec)
+      void audio.play().catch(error => {
+        if (error?.name === 'AbortError') return
         setIsPlaying(false)
         setPlaybackError('无法播放此文件')
       })
@@ -144,9 +158,7 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
     seek(positionSec) {
       const audio = audioRef.current
       if (!audio || !Number.isFinite(positionSec)) return
-      const target = Math.max(0, positionSec)
-      audio.currentTime = target
-      setCurrentTime(target)
+      positionAudio(audio, positionSec)
     }
   }), [])
 
@@ -155,6 +167,7 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
     if (!audio) return
 
     if (!currentTrack) {
+      pendingSeek.current = null
       audio.pause()
       audio.removeAttribute('src')
       audio.load()
@@ -168,6 +181,7 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
     explicitTrackRef.current = null
     setPlaybackError(null)
     if (!explicitlyStarted) {
+      pendingSeek.current = null
       setCurrentTime(0)
       setDuration(0)
       audio.src = currentTrack.playbackUrl
@@ -278,6 +292,8 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
         preload="metadata"
         onLoadedMetadata={event => {
           const audio = event.currentTarget
+          const pending = pendingSeek.current
+          if (pending && pending.src === audio.currentSrc) positionAudio(audio, pending.seconds)
           setDuration(audio.duration)
           onPositionChange(audio.currentTime, audio.duration)
           if (onTrackDuration && currentTrack && Number.isFinite(audio.duration) && audio.duration > 0 &&
@@ -445,9 +461,9 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
               type="button"
               className="player-identify-button"
               disabled={!currentTrack || !identifyDetail || identifyOpen}
-              aria-label="识别当前歌曲"
-              onClick={() => setIdentifyOpen(true)}
-            >识别</button>
+              aria-label={identification.review ? '查看当前歌曲的候选' : '识别当前歌曲'}
+              onClick={identification.review ?? (() => setIdentifyOpen(true))}
+            >{identification.review ? '待确认' : '识别'}</button>
           </div>
         )}
         <div className="volume-control">
@@ -466,6 +482,7 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
       {identification && identifyOpen && identifyDetail && (
         <MusicBrainzIdentify
           detail={identifyDetail}
+          applySingle
           initialOpen
           showHeader={false}
           onApplied={identification.onApplied}

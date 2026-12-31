@@ -71,7 +71,7 @@ export function formatUpdateError(error: unknown): string {
   let action = '自动更新失败，请稍后重试。'
 
   if (missingUpdateConfig) {
-    action = '缺少自动更新配置。请使用 macOS dmg 或 zip 目标重新打包；仅 dir 目标不会生成 app-update.yml。'
+    action = '缺少自动更新配置。请使用正式安装包（macOS dmg 或 zip、Linux AppImage 或 deb、Windows 安装程序）。仅 dir 目标不会生成 app-update.yml。'
   } else if (/\b(?:401|403)\b|unauthorized|forbidden/i.test(searchable)) {
     action = '更新服务器拒绝访问（401/403）。请检查仓库访问权限，或稍后重试。'
   } else if (/ERR_(?:PROXY|TUNNEL|INTERNET|CONNECTION)|net::|network|fetch failed|ECONN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ESOCKETTIMEDOUT|ENETUNREACH|EHOSTUNREACH|timeout|timed out|超时|网络/i.test(searchable)) {

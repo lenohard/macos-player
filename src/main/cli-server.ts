@@ -4,17 +4,19 @@ import { randomBytes, timingSafeEqual } from 'crypto'
 import { join } from 'path'
 import { rowToTrack, type LibraryService } from './library'
 import { LocalTrackFileError, validateLocalTrackFile } from './local-track-file'
+import type { EnrichmentService } from './enrichment'
+import type { TrackKindFilter } from '../shared/ipc'
 import type { LocalLibraryScanResult } from './local-library-scan'
 import { FingerprintError, acoustidKeySet, acoustidKeyStatus } from './acoustid'
 import { identifyMethod, identifyTrack } from './track-identification'
 import type { BaiduImportResult, PlaybackState, PlaylistMetadataInput, PlaylistUpdateInput, RemoteCommand, Track, TrackEditInput, TrackIdentification } from '../shared/ipc'
 import type { SongInfoService } from './song-info'
 import { downloadTrack, type DownloadTrackDeps } from './download'
-import { audioContentType, streamLocalAudio } from './track-stream'
+import { streamLocalAudio } from './track-stream'
 import { serveWebAsset, serveWebAudio } from './web-serving'
 import { SongInfoModelSettingError, type WebSongInfoSettings } from './web-song-info-settings'
 import { AutoIdentificationError, AutoIdentificationService } from './auto-identification'
-import { SHARED_IDENTIFICATION_ROUTE, type SharedIdentification, type SharedIdentificationWeb } from './shared-identification'
+import { MATCHED_AUDIO_ROUTE, SHARED_IDENTIFICATION_ROUTE, type SharedIdentification, type SharedIdentificationWeb } from './shared-identification'
 
 const RANDOM_PLAY_MAX = 500
 /** /queue/append 单次最多追加的随机曲目数量 */
@@ -29,6 +31,7 @@ interface CliServerContext extends DownloadTrackDeps {
   songInfoSettings?: WebSongInfoSettings
   /** 自动指纹识别（仅 Web 模式；桌面模式不提供）。 */
   autoIdentification?: AutoIdentificationService
+  enrichment?: EnrichmentService
   sharedIdentification?: SharedIdentification
   sharedWeb?: SharedIdentificationWeb
   desktop?: {
@@ -237,6 +240,22 @@ async function handleRequest(
     if (!isAuthorized(req)) {
       return jsonReply(res, 401, { error: 'Unauthorized' })
     }
+    if (ctx.sharedWeb && !desktop && read && path === MATCHED_AUDIO_ROUTE) {
+      const id = url.searchParams.get('id') ?? ''
+      const revision = Number(url.searchParams.get('v'))
+      const row = /^[a-f0-9-]{36}$/.test(id) && ctx.library.getTrackRow(id)
+      if (!row || row.source_id !== 'local' || row.is_alias || row.missing_file || !row.checked_at ||
+          revision !== row.web_revision) {
+        res.writeHead(404).end()
+        return
+      }
+      const file = await validateLocalTrackFile(row.path).catch(() => null)
+      if (!file || file.size !== row.size || Math.trunc(file.mtimeMs) !== row.modified_at) {
+        res.writeHead(409).end()
+        return
+      }
+      return await serveWebAudio(req, res, request => streamLocalAudio(file.path, request))
+    }
     if (ctx.sharedWeb && method === 'POST' && path === SHARED_IDENTIFICATION_ROUTE) {
       let body: unknown
       try { body = await readJsonBody(req, 8192) }
@@ -253,6 +272,84 @@ async function handleRequest(
     // Share Hub points only to Web; the desktop listener never serves the Web UI.
     if (!desktop && read && path.startsWith('/web/')) {
       return await serveWebAsset(path, req, res)
+    }
+    if (desktop && path === '/library/metadata-sync' && ctx.sharedIdentification?.metadata) {
+      const sync = ctx.sharedIdentification.metadata
+      if (method === 'PATCH') {
+        let body: { preferLocalPlayback?: unknown } | null
+        try { body = await readJsonBody(req, 1024) as typeof body }
+        catch { return jsonReply(res, 400, { error: '无效的播放偏好。' }) }
+        if (typeof body?.preferLocalPlayback !== 'boolean') return jsonReply(res, 400, { error: '无效的播放偏好。' })
+        return jsonReply(res, 200, sync.setLocalPlayback(body.preferLocalPlayback))
+      }
+      if (method === 'POST') void sync.sync(true)
+      if (method === 'GET' || method === 'POST') return jsonReply(res, 200, sync.status())
+    }
+    // Authenticated loopback administration only. Never add these paths to the public proxy.
+    if (!desktop && ctx.enrichment && method === 'POST' &&
+        (path === '/internal/soniox/configure' || path === '/internal/soniox/import')) {
+      res.setHeader('Cache-Control', 'private, no-store')
+      if (req.headers.origin || req.headers['x-forwarded-for'] || req.socket.remoteAddress !== '127.0.0.1') {
+        return jsonReply(res, 403, { error: '仅允许本机管理。' })
+      }
+      try {
+        const body = await readJsonBody(req, 1024) as Record<string, unknown> | null
+        if (path.endsWith('/configure') && typeof body?.key === 'string' &&
+            (body.since === undefined || body.since === null || typeof body.since === 'number')) {
+          ctx.enrichment.lyrics.configure(body.key, body.since)
+          return jsonReply(res, 200, ctx.enrichment.lyrics.status())
+        }
+        if (path.endsWith('/import') && typeof body?.id === 'string' && typeof body.sha === 'string') {
+          const state = await ctx.enrichment.lyrics.importCache(body.id, body.sha)
+          return jsonReply(res, 200, { state })
+        }
+      } catch { /* Never log credentials, local paths or lyrics. */ }
+      return jsonReply(res, 422, { error: '请核对本机设置、曲目版本和转录缓存。' })
+    }
+    if (!desktop && ctx.enrichment && path === '/library/enrichment') {
+      if (method === 'GET') return jsonReply(res, 200, ctx.enrichment.status())
+      if (method === 'POST') {
+        let body: { action?: unknown; enabled?: unknown } | null
+        try { body = await readJsonBody(req, 1024) as typeof body }
+        catch { return jsonReply(res, 400, { error: '请求格式无效。' }) }
+        if (body?.action === 'lyrics-auto' && typeof body.enabled === 'boolean') {
+          try { ctx.enrichment.lyrics.setAutomatic(body.enabled) }
+          catch { return jsonReply(res, 422, { error: '请先在 Web 主机配置 Soniox 并检查密钥存储。' }) }
+          return jsonReply(res, 200, ctx.enrichment.status())
+        }
+        if (body?.action === 'pause') {
+          ctx.enrichment.pause()
+          return jsonReply(res, 200, ctx.enrichment.status())
+        }
+        if (body?.action === 'start' || body?.action === 'retry') {
+          return jsonReply(res, 200, ctx.enrichment.start(body.action === 'retry'))
+        }
+        return jsonReply(res, 400, { error: '无效的整理操作。' })
+      }
+    }
+    const transcribeMatch = !desktop && method === 'POST' && /^\/tracks\/([0-9a-f-]{36})\/transcribe$/i.exec(path)
+    if (transcribeMatch && ctx.enrichment) {
+      res.setHeader('Cache-Control', 'private, no-store')
+      let body: { provider?: unknown } | null
+      try { body = await readJsonBody(req, 512) as typeof body }
+      catch { return jsonReply(res, 400, { error: '请求格式无效。' }) }
+      // Old clients expected a no-cost local preview. Never interpret that as a paid request.
+      if (body?.provider !== 'soniox' && body?.provider !== 'legacy') {
+        return jsonReply(res, 400, { error: '请更新页面后再选择转录方式。' })
+      }
+      const result = await ctx.enrichment.lyrics.request(transcribeMatch[1], body.provider)
+      return jsonReply(res, 'error' in result ? 422 : result.status === 'legacy' ? 200 : 202, result)
+    }
+    const coverMatch = !desktop && read && /^\/tracks\/([0-9a-f-]{36})\/cover$/i.exec(path)
+    if (coverMatch && ctx.enrichment) {
+      const bytes = await ctx.enrichment.thumbnail(coverMatch[1], url.searchParams.get('v'))
+      if (!bytes) return jsonReply(res, 404, { error: '封面不存在。' })
+      res.writeHead(200, {
+        'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=86400, immutable',
+        'X-Content-Type-Options': 'nosniff', 'Content-Length': bytes.length
+      })
+      res.end(method === 'HEAD' ? undefined : bytes)
+      return
     }
     if (!desktop && path === '/settings/acoustid-key') {
       if (method === 'GET') return jsonReply(res, 200, acoustidKeyStatus())
@@ -296,11 +393,21 @@ async function handleRequest(
       }
       // The Web library exposes only local tracks, including random selections.
       const sourceId = desktop ? requestedSourceId : 'local'
+      const kind = (url.searchParams.get('kind') ?? 'all') as TrackKindFilter
+      const identified = (url.searchParams.get('identified') ?? 'all') as 'all' | 'identified' | 'unidentified'
+      if (!['song', 'instrumental', 'unknown', 'all'].includes(kind) ||
+          !['all', 'identified', 'unidentified'].includes(identified)) {
+        return jsonReply(res, 400, { error: '无效的曲目类型或识别状态。' })
+      }
+      const query = url.searchParams.get('q') ?? ''
       const randomParam = url.searchParams.get('random')
       if (randomParam !== null) {
         const count = Number(randomParam)
         if (!Number.isInteger(count) || count < 1 || count > RANDOM_PLAY_MAX) {
           return jsonReply(res, 400, { error: `无效的随机曲目数量（1-${RANDOM_PLAY_MAX}）。` })
+        }
+        if (!desktop || query || kind !== 'all' || identified !== 'all') {
+          return jsonReply(res, 200, ctx.library.listTracksPage(sourceId, 0, count, query, identified, 'random', kind))
         }
         const sample = randomLibrarySample(ctx.library, sourceId, count)
         return jsonReply(res, 200, { tracks: sample.tracks, total: sample.total, offset: 0, limit: count })
@@ -310,14 +417,8 @@ async function handleRequest(
       if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
         return jsonReply(res, 400, { error: '无效的曲目筛选条件。' })
       }
-      const identifiedParam = url.searchParams.get('identified') ?? 'all'
-      if (!['all', 'identified', 'unidentified'].includes(identifiedParam)) {
-        return jsonReply(res, 400, { error: '无效的识别状态筛选条件。' })
-      }
-      return jsonReply(res, 200, ctx.library.listTracksPage(sourceId, offset, limit,
-        url.searchParams.get('q') ?? '', identifiedParam as 'all' | 'identified' | 'unidentified',
-        // 网页「所有歌曲」按入库时间倒序（最新添加在前）；桌面/CLI 保持按标题排序。
-        desktop ? 'title' : 'newest'))
+      return jsonReply(res, 200, ctx.library.listTracksPage(sourceId, offset, limit, query,
+        identified, desktop ? 'title' : 'newest', kind))
     }
     const identifyMatch = /^\/tracks\/([0-9a-f-]{36})\/identify$/i.exec(path)
     if (identifyMatch && method === 'GET') {
@@ -342,19 +443,27 @@ async function handleRequest(
         if (method === 'GET' && !(track.durationSec != null && track.durationSec > 0)) {
           void ctx.ensureTrackDuration?.(track.id).catch(() => undefined)
         }
-        return await serveWebAudio(req, res, request => streamLocalAudio(track.path, request), audioContentType(track.path))
+        return await serveWebAudio(req, res, request => streamLocalAudio(track.path, request))
       }
       if (!trackMatch[2] && method === 'GET') {
         if (!desktop) {
           // Older rows can have a positive size but still carry the import time.
           const file = await validateLocalTrackFile(track.path, false).catch(() => null)
-          if (file) return jsonReply(res, 200, { ...track, size: file.size, modifiedAt: Math.trunc(file.mtimeMs) })
+          if (file) {
+            const modifiedAt = Math.trunc(file.mtimeMs)
+            return jsonReply(res, 200, { ...track, size: file.size, modifiedAt,
+              hasLyricDraft: ctx.enrichment?.lyrics.hasDraft(track.id, file.size, modifiedAt),
+              canTranscribe: !!ctx.enrichment?.lyrics.status().configured &&
+                !!ctx.library.transcriptionTargets(0, track.id).length && track.size === file.size && track.modifiedAt === modifiedAt,
+              transcribing: ctx.enrichment?.lyrics.busy(track.id),
+              transcriptionError: ctx.enrichment?.lyrics.error(track.id) })
+          }
         }
         return jsonReply(res, 200, track)
       }
       if (!trackMatch[2] && method === 'PATCH') {
         try {
-          const body = (await readJsonBody(req, 16 * 1024)) as (TrackEditInput & { identification?: unknown }) | null
+          const body = (await readJsonBody(req, 80 * 1024)) as (TrackEditInput & { identification?: unknown }) | null
           const identification = parseIdentification(body?.identification)
           if (identification) {
             const saved = ctx.library.applyIdentification(track.id, identification)
@@ -363,10 +472,11 @@ async function handleRequest(
           }
           if (!body) return jsonReply(res, 400, { error: '缺少歌曲信息。' })
           const updated = await ctx.library.editTrack(track.id, body, !desktop)
+          if (!desktop && body.kind !== undefined) ctx.enrichment?.lyrics.afterCheck(track.id)
           return jsonReply(res, 200, updated)
         } catch (error) {
           if (error instanceof RequestBodyTooLargeError) {
-            return jsonReply(res, 413, { error: '歌曲资料请求不能超过 16 KiB。' })
+            return jsonReply(res, 413, { error: '歌曲资料请求不能超过 80 KiB。' })
           }
           if (error instanceof Error && error.message === 'Invalid JSON body') {
             return jsonReply(res, 400, { error: 'Invalid JSON body' })
@@ -432,7 +542,9 @@ async function handleRequest(
           if (!body || typeof body.enabled !== 'boolean') {
             return jsonReply(res, 400, { error: 'enabled 必须是布尔值。' })
           }
-          return jsonReply(res, 200, autoIdent.setEnabled(body.enabled))
+          const state = autoIdent.setEnabled(body.enabled)
+          ctx.enrichment?.setAutomatic(state.enabled)
+          return jsonReply(res, 200, state)
         } catch (error) {
           if (error instanceof RequestBodyTooLargeError) return jsonReply(res, 413, { error: '请求体过大。' })
           if (error instanceof Error && error.message === 'Invalid JSON body') {

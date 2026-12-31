@@ -42,6 +42,7 @@ interface BaiduListEntry {
   isdir: number
   size: number
   server_mtime: number
+  md5?: string
 }
 
 interface BaiduListResponse {
@@ -162,7 +163,8 @@ export class BaiduService {
         path: entry.path,
         isDirectory: entry.isdir === 1,
         size: entry.size,
-        modifiedAt: entry.server_mtime * 1000
+        modifiedAt: entry.server_mtime * 1000,
+        md5: entry.md5 && /^[a-f0-9]{32}$/i.test(entry.md5) ? entry.md5.toLowerCase() : undefined
       })))
 
       if (payload.list.length < limit) break

@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { createWriteStream, existsSync } from 'node:fs'
+import { createReadStream, createWriteStream, existsSync } from 'node:fs'
 import { lstat, mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { extname, isAbsolute, join } from 'node:path'
@@ -8,6 +8,7 @@ import { pipeline } from 'node:stream/promises'
 import type { ReadableStream } from 'node:stream/web'
 import { aborted, promisify } from 'node:util'
 import type { TrackDetail, TrackIdentificationMethod, TrackIdentificationResult } from '../shared/ipc'
+import { probePayload } from './audio-payload'
 import { FingerprintError, fingerprintTool, matchFingerprint } from './acoustid'
 import type { DownloadTrackDeps } from './download'
 import { validateLocalTrackFile } from './local-track-file'
@@ -16,11 +17,11 @@ import { lookupMatchingRecordings, lookupMusicBrainz } from './musicbrainz'
 const exec = promisify(execFile)
 const FFMPEG_FORMAT: ReadonlyMap<string, string> = new Map([
   ['.aac', 'aac'], ['.flac', 'flac'], ['.m4a', 'mov'], ['.mp3', 'mp3'],
-  ['.ogg', 'ogg'], ['.opus', 'ogg'], ['.wav', 'wav']
+  ['.ogg', 'ogg'], ['.opus', 'ogg'], ['.wav', 'wav'], ['.wma', 'asf']
 ])
 const MAX_CLOUD_BYTES = 256 * 1024 * 1024
 const CLOUD_TIMEOUT = 120_000
-const FFPROBE_PATHS = ['/opt/homebrew/bin/ffprobe', '/usr/local/bin/ffprobe']
+const FFPROBE_PATHS = ['/opt/homebrew/bin/ffprobe', '/usr/local/bin/ffprobe', '/usr/bin/ffprobe']
 const activeFingerprint = new Map<string, Promise<TrackIdentificationResult>>()
 const activeProbes = new Map<string, Promise<Probe>>()
 let nextFingerprintAt = 0
@@ -61,10 +62,12 @@ function relevantTag(value: unknown): string | null {
 /** 只读 ffprobe 元数据探测：固定 8s 超时 + SIGKILL、禁网络协议、禁外部引用；失败返回 noTags。 */
 export async function probeTags(path: string, format: string): Promise<Probe> {
   try {
+    const payload = await probePayload(path, format)
     const { stdout } = await exec(FFPROBE_PATHS.find(existsSync) ?? 'ffprobe', [
-      '-v', 'error', '-protocol_whitelist', 'file', '-f', format,
-      ...(format === 'mov' ? ['-enable_drefs', '0'] : []),
-      '-show_entries', 'format=duration:format_tags=title,artist:stream_tags=title,artist', '-of', 'json', path
+      '-v', 'error', '-protocol_whitelist', 'file,subfile', '-f', payload.format,
+      ...(payload.format === 'mov' ? ['-enable_drefs', '0'] : []),
+      '-show_entries', 'format=duration:format_tags=title,artist:stream_tags=title,artist', '-of', 'json',
+      payload.skip ? `subfile,,start,${payload.skip},,:${path}` : path
     ], { timeout: 8_000, maxBuffer: 128 * 1024, windowsHide: true, killSignal: 'SIGKILL' })
     const out = JSON.parse(stdout)
     const tagSets = [out.format?.tags, ...(Array.isArray(out.streams) ? out.streams.map((s: { tags?: unknown }) => s?.tags) : [])]
@@ -131,6 +134,27 @@ async function withCloudFile<T>(
   }
 }
 
+/** fpcalc's bundled decoder lacks FFmpeg's subfile protocol. Only an M4A
+ * wrapped in an extra ID3 tag needs a temporary, seekable copy. */
+export async function withFingerprintPayload<T>(path: string, format: string,
+  use: (file: string, inputFormat: string) => Promise<T>): Promise<T> {
+  const payload = await probePayload(path, format)
+  if (!payload.skip) return use(path, payload.format)
+  const info = await lstat(path)
+  if (!info.isFile() || info.size <= payload.skip || info.size > MAX_CLOUD_BYTES) {
+    throw new FingerprintError('带有外层标签的音频无法安全提取，或已超过 256 MiB。', 422)
+  }
+  const dir = await mkdtemp(join(tmpdir(), 'corner-payload-'))
+  try {
+    const file = join(dir, 'payload.m4a')
+    await pipeline(createReadStream(path, { start: payload.skip, end: info.size - 1 }),
+      createWriteStream(file, { mode: 0o600, flags: 'wx' }), { signal: AbortSignal.timeout(30_000) })
+    return await use(file, payload.format)
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 })
+  }
+}
+
 function identifyFingerprint(track: TrackDetail, path: string | null, format: string | undefined, cloud: CloudProviders | undefined) {
   if (!format) throw new FingerprintError('当前音频格式不支持指纹识别。')
   if (!path && !cloud) throw new FingerprintError('本地音频文件不可用。')
@@ -140,7 +164,7 @@ function identifyFingerprint(track: TrackDetail, path: string | null, format: st
   if (running) return running
   if (activeFingerprint.size || Date.now() < nextFingerprintAt) throw new FingerprintError('已有音频识别正在处理，请稍后重试。', 429)
   const task = (async (): Promise<TrackIdentificationResult> => {
-    const read = (file: string) => matchFingerprint(tool, file, format)
+    const read = (file: string) => withFingerprintPayload(file, format, (source, fmt) => matchFingerprint(tool, source, fmt))
     const { duration, matches } = path ? await read(path) : await withCloudFile(track, cloud!, read)
     try {
       const { candidates, incomplete } = await lookupMatchingRecordings(matches)
