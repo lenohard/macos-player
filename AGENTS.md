@@ -36,7 +36,7 @@ Do not commit `node_modules/`, `out/`, or `*.tsbuildinfo`.
 | Shared | `src/shared/ipc.ts` | **Single source of truth** for channel names and DTOs |
 | Web | `src/renderer/web.html`, `src/renderer/src/web/` | Phone/desktop browser entry; reuses player and AI UI and consumes the same Corner library over HTTP |
 
-**Share Hub**: `/hub/corner/` proxies allowlisted browser routes to **Corner Web**, a separately built background-only app (`com.lenohard.corner.web`, launchd `com.user.corner-web`; `npm run dist:web`). The desktop app (`com.lenohard.corner.desktop`) works independently and uses local files + cloud providers. The sole sharing interface is the authenticated loopback Web shared-identification API; do not add it to the Share Hub allowlist. Do not share runtime packages or playback databases. Keep the existing `local-library` and `server-library` data paths. See the [README](./README.md#share-hub-网页版).
+**Share Hub**: `/hub/corner/` proxies allowlisted browser routes to **Corner Web**, a separately built background-only app (`com.lenohard.corner.web`, launchd `com.user.corner-web`; `npm run dist:web`). The desktop app (`com.lenohard.corner.desktop`) works independently and uses local files + cloud providers. The only Web → Desktop interface is the authenticated loopback Web shared-identification API. Never add it to the Share Hub allowlist. The optional [Corner catalog](./agent-docs/corner-catalog.md) is a separate read-only publisher for Desktop → Desktop over Tailscale. Only `CatalogLibrary` may read the host Desktop DB (read-only, no migrations). Do not relay Web routes, tokens, audio or SQLite files. The host keeps its same-machine connection. Do not share runtime packages or playback databases. Keep the existing `local-library` and `server-library` data paths. See the [README](./README.md#share-hub-网页版).
 
 **Security (do not weaken):**
 
@@ -50,6 +50,7 @@ Do not commit `node_modules/`, `out/`, or `*.tsbuildinfo`.
 - `index.ts` — IPC wiring, `app-media` handler, local file dialog.
 - `library-db.ts` — SQLite schema v9, migrations, WAL. Desktop and Web each own a `library.sqlite` in their respective data directories. See [Corner Web 整理与同步](./agent-docs/corner-web-enrichment.md).
 - `library.ts` — `LibraryService`: paginated tracks, playlists, `resolveMedia(id)`.
+- `metadata-mirror.ts`, `catalog-client.ts` — Desktop selects same-machine Web or a Tailscale catalog. `scripts/catalog-host.mjs` and `src/main/catalog-{library,owner,service}.ts` form the optional Mac host. Never use remote mirror IDs for local playback. Keep the app and standalone host builds separate.
 - `baidu.ts` — OAuth popup, directory listing, streaming proxy (Range for seek).
 - `baidu-sync.ts` — BFS recursive scan, bulk upsert, soft-delete unseen tracks, playlist link per import root.
 - `ai.ts` — `AiService`: LLM provider config + model list. Non-secret config in `userData/ai-config.json`; API key encrypted via `safeStorage` → `userData/credentials/ai-key.bin` (same as Baidu token). Models endpoint `{baseUrl}/models`; `message` protocol uses `x-api-key` + `anthropic-version`, others use `Bearer`.

@@ -1,3 +1,4 @@
+import { CATALOG_PREFIX } from './catalog-protocol'
 import { trustedCoverUrl } from '../shared/cover-url'
 import type { Track } from '../shared/ipc'
 import type { TrackRow } from './library'
@@ -33,6 +34,7 @@ export function rowToTrack(row: TrackRow): Track {
       : row.audio_issue ? { audioIssue: row.audio_issue } : {}),
     sourceId: row.source_id,
     ...(row.mirror_id ? { fromWeb: true } : {}),
+    ...(row.mirror_id?.startsWith(CATALOG_PREFIX) ? { viaTailscale: true } : {}),
     playbackUrl: trackPlaybackUrl(row.id),
     identified: hasIdentification(row),
     album: row.album ?? null,

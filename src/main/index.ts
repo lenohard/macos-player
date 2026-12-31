@@ -237,6 +237,8 @@ ipcMain.handle(IPC_CHANNELS.syncWebMetadata, (_event, start?: boolean) => {
   if (start === true) void sync.sync(true)
   return sync.status()
 })
+ipcMain.handle(IPC_CHANNELS.setMetadataHost, (_event, host: string | null) =>
+  getSharedIdentification().metadata!.setMetadataHost(host))
 ipcMain.handle(IPC_CHANNELS.setLocalPlayback, (_event, preferLocal: boolean) =>
   getSharedIdentification().metadata!.setLocalPlayback(preferLocal))
 ipcMain.handle(IPC_CHANNELS.trackGetDetail, (_event, id: string) => getLibrary().getTrackDetail(id))

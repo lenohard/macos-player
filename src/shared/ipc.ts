@@ -66,6 +66,7 @@ export const IPC_CHANNELS = {
   musicBrainzLookup: 'musicBrainz:lookup',
   trackApplyIdentification: 'track:applyIdentification',
   syncWebMetadata: 'library:syncWebMetadata',
+  setMetadataHost: 'library:setMetadataHost',
   setLocalPlayback: 'library:setLocalPlayback',
   trackDownload: 'track:download',
   aiGetConfig: 'ai:getConfig',
@@ -121,6 +122,10 @@ export type AudioReason = 'header' | 'fixed' | 'named' | 'folder' | 'waveform' |
 export type MetadataSource = 'tags' | 'catalog' | 'fingerprint' | 'luna'
 export type KindEvidence = 'audio' | 'audio-web' | 'audio-lyrics' | 'audio-transcript' | 'web' | 'manual'
 export interface MetadataSyncStatus {
+  /** Bare Tailscale DNS name. Null keeps the existing same-machine link. */
+  catalogHost: string | null
+  publisherHost: string | null
+  connectionError?: string
   preferLocalPlayback: boolean
   running: boolean
   connected: boolean
@@ -194,6 +199,7 @@ export interface Track {
   audioIssue?: AudioIssue
   /** 与 Corner Web 本机录音匹配，由桌面音乐库保存。 */
   fromWeb?: boolean
+  viaTailscale?: boolean
   /** 已通过录音、曲库目录或联网检索确认。 */
   identified?: boolean
   /** 曲库中已保存的受信任封面地址。 */
@@ -606,6 +612,7 @@ export interface IPCApi {
   listTracksPage(sourceId: string, offset: number, limit: number, search?: string,
     identified?: 'all' | 'identified' | 'unidentified', kind?: TrackKindFilter): Promise<TracksPage>
   syncWebMetadata(start?: boolean): Promise<MetadataSyncStatus>
+  setMetadataHost(host: string | null): Promise<MetadataSyncStatus>
   setLocalPlayback(preferLocal: boolean): Promise<MetadataSyncStatus>
   trackGetDetail(id: string): Promise<TrackDetail | null>
   trackEdit(id: string, input: TrackEditInput): Promise<TrackDetail>

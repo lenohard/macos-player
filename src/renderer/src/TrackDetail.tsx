@@ -583,7 +583,7 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
             {detail && <dl className="record-facts">
               <div><dt>音乐类型</dt><dd>{KIND_NAMES[kind]}<small>{classification}</small></dd></div>
               {detail.identifiedAt && <div><dt>识别时间</dt><dd>{new Date(detail.identifiedAt).toLocaleString('zh-CN', { dateStyle: 'medium', timeStyle: 'short', hour12: false })}</dd></div>}
-              {detail.fromWeb && <div><dt>资料同步</dt><dd>Corner Web <small>按录音匹配</small></dd></div>}
+              {detail.fromWeb && <div><dt>资料同步</dt><dd>{detail.viaTailscale ? 'Tailscale' : 'Corner Web'} <small>{detail.viaTailscale ? '按网盘文件版本匹配' : '按录音匹配'}</small></dd></div>}
               {canSeeLyrics && <div><dt>歌词</dt><dd>
                 <button type="button" className="music-link" onClick={() => setSection('lyrics')}>
                   {lyricsState}<MusicGlyph name="next" size={14} /></button>
@@ -606,7 +606,7 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
                 {!readingMeta && <p className="music-note">{busy ? '完成后会自动保存，你可以离开这一页。'
                   : unchecked ? '保留为空，避免重复计费。可以手动补充歌词。'
                   : issue ? '问题音频已跳过自动转录。' : canSubmit ? '将向 Soniox 上传去掉文件信息的音频，按时长计费。'
-                  : kind === 'unknown' ? '确认是歌曲后才能转录。' : detail?.fromWeb ? '歌词会随本机 Corner Web 的资料一起更新。'
+                  : kind === 'unknown' ? '确认是歌曲后才能转录。' : detail?.fromWeb ? '歌词会随曲目资料自动更新。'
                   : '可以在编辑器里添加歌词。'}</p>}
                 {displayError && draftLyrics === null && <ActionNotice title="未能完成转录" message={displayError} />}
                 <div className="record-actions">

@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
+import MetadataSync from './MetadataSync'
 import ActionNotice from './ActionNotice'
 import AppDialog from './AppDialog'
-import type { BaiduAuthStatus, MetadataSyncStatus, UpdateSnapshot, WebDAVStatus } from '@shared/ipc'
+import type { BaiduAuthStatus, UpdateSnapshot, WebDAVStatus } from '@shared/ipc'
 import AboutPanel from './AboutPanel'
 import AiSettings from './AiSettings'
 import BackupSettings from './BackupSettings'
@@ -38,78 +39,6 @@ function StatusBadge({ connected, pending = false }: { connected: boolean; pendi
     <span className={`settings-status ${connected ? 'connected' : ''}`}>
       {pending ? '检查中' : connected ? '已连接' : '未连接'}
     </span>
-  )
-}
-
-function MetadataSync() {
-  const [status, setStatus] = useState<MetadataSyncStatus | null>(null)
-  const [saving, setSaving] = useState(false)
-  const [preferenceError, setPreferenceError] = useState(false)
-  async function changePlayback(value: boolean): Promise<void> {
-    setSaving(true)
-    setPreferenceError(false)
-    try { setStatus(await window.api.setLocalPlayback(value)) }
-    catch { setPreferenceError(true) }
-    finally { setSaving(false) }
-  }
-  const [request, setRequest] = useState(0)
-  const [failed, setFailed] = useState(false)
-  useEffect(() => {
-    let closed = false
-    let timer: ReturnType<typeof setTimeout>
-    const refresh = async (start: boolean): Promise<void> => {
-      try {
-        const current = await window.api.syncWebMetadata(start)
-        if (closed) return
-        setStatus(current)
-        setFailed(false)
-        timer = setTimeout(() => { void refresh(false) }, current.running ? 750 : 10000)
-      } catch {
-        if (!closed) setFailed(true)
-      }
-    }
-    void refresh(request > 0)
-    return () => { closed = true; clearTimeout(timer) }
-  }, [request])
-  const busy = !failed && (status?.running || !status)
-  const connected = status?.connected && !failed
-  const label = busy ? '同步中' : connected ? '已连接' : '暂未连接'
-  return (
-    <section className="settings-section" aria-labelledby="web-metadata-title">
-      <div className="settings-section-header">
-        <div>
-          <h2 id="web-metadata-title">从 Corner Web 同步</h2>
-          <p>按录音匹配百度网盘曲目，补充封面、音乐类型、歌词和时间轴。转录由 Web 主机处理，桌面端不会重复提交。</p>
-        </div>
-        <span className={`settings-status${connected ? ' connected' : ''}`} role="status">{label}</span>
-      </div>
-      <div className="metadata-summary">
-        <div role="status">
-          {busy ? `正在核对网盘曲目${status?.applied ? ' · 已更新 ' + status.applied.toLocaleString() + ' 首' : '…'}`
-            : !connected || !status ? '等待本机 Corner Web 恢复连接，已同步的资料仍可使用。'
-            : status.total === 0 ? '尚未导入百度网盘音乐。'
-            : `已匹配 ${status.matched.toLocaleString()} / ${status.total.toLocaleString()} 首`}
-          {connected && !busy && status && status.retained > 0 && <small>
-            另有 {status.retained.toLocaleString()} 首仅保留上次同步的资料，仍从网盘播放。
-          </small>}
-          {connected && !busy && status?.lastSyncAt && <small>
-            上次核对 {new Date(status.lastSyncAt).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
-            {status.errors > 0 && ` · ${status.errors} 首待重试`}
-          </small>}
-        </div>
-        <button type="button" className="quiet-button" disabled={busy} onClick={() => { setStatus(null); setFailed(false); setRequest(n => n + 1) }}>
-          {busy ? '正在同步…' : '立即同步'}
-        </button>
-      </div>
-      <p className="settings-hint">启动、导入或本地资料更新后自动同步。保留桌面端的手动编辑，网盘文件和歌单保持原样。</p>
-      <label className="playback-preference">
-        <input type="checkbox" disabled={!status || saving} checked={status?.preferLocalPlayback ?? false}
-          onChange={event => void changePlayback(event.currentTarget.checked)} />
-        优先播放本机已匹配的音频
-      </label>
-      <p className="settings-hint">桌面端默认从百度网盘播放。勾选后从下一首起优先用本机文件，文件或 Corner Web 不可用时回到网盘。</p>
-      {preferenceError && <p className="settings-hint" role="alert">播放偏好未能保存，请重试。</p>}
-    </section>
   )
 }
 

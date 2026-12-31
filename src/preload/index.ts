@@ -55,6 +55,7 @@ const api: IPCApi = {
     identified?: 'all' | 'identified' | 'unidentified', kind?: TrackKindFilter): Promise<TracksPage> =>
     ipcRenderer.invoke(IPC_CHANNELS.listTracksPage, sourceId, offset, limit, search, identified, kind),
   syncWebMetadata: (start = false) => ipcRenderer.invoke(IPC_CHANNELS.syncWebMetadata, start),
+  setMetadataHost: host => ipcRenderer.invoke(IPC_CHANNELS.setMetadataHost, host),
   setLocalPlayback: preferLocal => ipcRenderer.invoke(IPC_CHANNELS.setLocalPlayback, preferLocal),
   trackGetDetail: (id: string): Promise<TrackDetail | null> =>
     ipcRenderer.invoke(IPC_CHANNELS.trackGetDetail, id),

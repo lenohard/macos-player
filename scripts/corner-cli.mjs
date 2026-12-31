@@ -454,6 +454,8 @@ Both targets (desktop by default; add --web for the Web library):
   corner sources                          list sources
   corner search [query] [--kind song|instrumental|unknown|all]  search titles, artists, albums and filenames
   corner library sync [status|start|prefer-local|prefer-cloud]  desktop Baidu metadata and playback preference
+  corner library sync connect <host.ts.net>  read metadata from your Tailscale host
+  corner library sync disconnect             return to same-machine Corner Web
   corner --web enrich [status|start|retry|pause]  organize local tracks and inspect coverage
   corner favorites                        list favorite tracks
   corner favorite <trackId>               add to favorites
@@ -576,8 +578,14 @@ async function main() {
         const [sub, ...subArgs] = flags
         switch (sub) {
           case 'sync': {
-            if (leadingWeb || subArgs.length > 1 || !['status', 'start', 'prefer-local', 'prefer-cloud'].includes(subArgs[0] ?? 'status')) {
-              throw new Error('Usage: corner library sync [status|start|prefer-local|prefer-cloud]')
+            const action = subArgs[0] ?? 'status'
+            if (leadingWeb || (action === 'connect' ? subArgs.length !== 2 : subArgs.length > 1) ||
+                !['status', 'start', 'prefer-local', 'prefer-cloud', 'connect', 'disconnect'].includes(action)) {
+              throw new Error('Usage: corner library sync [status|start|connect <host.ts.net>|disconnect|prefer-local|prefer-cloud]')
+            }
+            if (action === 'connect' || action === 'disconnect') {
+              print(await request('/library/metadata-sync', 'PATCH', { catalogHost: action === 'connect' ? subArgs[1] : null }), useJson)
+              break
             }
             if (subArgs[0]?.startsWith('prefer-')) {
               print(await request('/library/metadata-sync', 'PATCH', { preferLocalPlayback: subArgs[0] === 'prefer-local' }), useJson)

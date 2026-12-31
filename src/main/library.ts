@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto'
+import { CATALOG_PREFIX } from './catalog-protocol'
 import { MAX_TRANSCRIPT, parseTiming, validTiming, type Transcript } from './soniox-lyrics'
 import { basename, extname } from 'path'
 import { shell } from 'electron'
@@ -1083,7 +1084,8 @@ export class LibraryService {
     if (!row || row.source_id !== 'baidu' || !row.remote_id || row.remote_id !== target.remoteId ||
         row.path !== target.path || row.size <= 0 || row.size !== target.size || row.modified_at !== target.modifiedAt ||
         row.md5 !== target.md5 || (mirror && row.mirror_id === mirror.webId &&
-        (row.mirror_revision ?? 0) >= mirror.revision)) return false
+        (mirror.webId.startsWith(CATALOG_PREFIX) ? row.mirror_revision === mirror.revision
+          : (row.mirror_revision ?? 0) >= mirror.revision))) return false
     const targetSnapshot = { ...rowToTrackDetail(row), identifiedAt: row.mb_identified_at ?? row.ai_identified_at }
     return this.writeEnrichment(row, targetSnapshot, input, mirror)
   }
@@ -1103,7 +1105,9 @@ export class LibraryService {
     const priorId = row.mb_recording_id || row.ai_identified_at != null
     // Mirror only values still owned by the preceding sync. Desktop edits and other
     // identification results always take priority, even if the Web copy is newer.
-    const prior = (mirror && !priorId && row.mirror_id === mirror.webId && row.mirrored_values
+    const sameSource = mirror && (row.mirror_id === mirror.webId ||
+      (row.mirror_id && row.mirror_id.startsWith(CATALOG_PREFIX) !== mirror.webId.startsWith(CATALOG_PREFIX)))
+    const prior = (sameSource && !priorId && row.mirrored_values
       ? JSON.parse(row.mirrored_values) : {}) as Partial<Record<number, string | null>>
     const owned: Record<number, string | null> = {}
     const locked = (flag: number): boolean => Boolean(row.manual_song_fields & flag)

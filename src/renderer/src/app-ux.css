@@ -291,7 +291,36 @@
 .app-shell .web-detail-kind .origin-label { padding-left: 7px; border-left: 1px solid var(--border); }
 .app-shell .web-clear-cover { display: flex; align-items: center; gap: 6px; }
 .app-shell .web-source-link { color: var(--accent); margin-left: 8px; }
+.metadata-source {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+.metadata-source > div:first-child { flex: 1 1 180px; min-width: 0; }
+.metadata-source strong { display: block; font-size: 13px; font-weight: 600; }
+.metadata-source span {
+  display: block;
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.metadata-sync .quiet-button, .metadata-sync .primary-button { min-height: 31px; white-space: nowrap; padding-inline: 11px; }
+.metadata-sync .metadata-publisher, .metadata-sync .metadata-note, .metadata-sync .metadata-error { margin-top: 9px; }
+.metadata-sync .metadata-error { color: var(--danger, #b6473d); overflow-wrap: anywhere; }
+.metadata-sync .settings-hint { margin-top: 5px; }
+.metadata-sync .metadata-connect { gap: 7px; }
+.metadata-connect > label { font-size: 12px; color: var(--text); font-weight: 550; }
+.metadata-connect input { flex: 1 1 200px; min-width: 0; min-height: 32px; font-size: 13px; user-select: text; }
+.metadata-connect input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.metadata-sync .settings-actions { max-width: 100%; }
+.metadata-sync .metadata-summary > div { flex: 1 1 155px; min-width: 0; overflow-wrap: anywhere; }
 .metadata-summary {
+  margin-top: 12px;
+  flex-wrap: wrap;
   display: flex;
   justify-content: space-between;
   align-items: center;

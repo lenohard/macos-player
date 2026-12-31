@@ -1,6 +1,8 @@
 import { parseTiming } from './soniox-lyrics'
 import { createHash } from 'node:crypto'
-import { existsSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { CatalogClient, CatalogError } from './catalog-client'
+import { CATALOG_BATCH, CATALOG_PREFIX, catalogHost, catalogKey } from './catalog-protocol'
 import { basename, dirname, join } from 'node:path'
 import { readCachedCover, validImage } from './cover-cache'
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises'
@@ -40,7 +42,7 @@ export function fileHint(t: MetadataTarget): FileHint {
   const listed = !content && t.listedMd5 && /^[a-f0-9]{32}$/.test(t.listedMd5)
     ? digest('bytes', t.listedMd5, t.size) : undefined
   const equivalent = content && t.equivalentContent && HASH.test(t.equivalentContent) ? t.equivalentContent : undefined
-  const previous = t.mirrorId && t.mirroredContent && HASH.test(t.mirroredContent)
+  const previous = t.mirrorId && !t.mirrorId.startsWith(CATALOG_PREFIX) && t.mirroredContent && HASH.test(t.mirroredContent)
     ? { id: t.mirrorId, content: t.mirroredContent } : undefined
   return { id: t.id, revision: t.revision, name: digest('name', name, t.size),
     folder: digest('folder', folder, t.size), ...(content ? { content } : {}),
@@ -161,7 +163,9 @@ function validHint(item: FileHint): boolean {
     && (item.content === undefined || HASH.test(item.content))
 }
 
-function validMetadata(item: WebMetadata, match: FileHint): boolean {
+type Match = Pick<FileHint, 'id' | 'revision' | 'content'>
+
+function validMetadata(item: WebMetadata | null, match: Match): item is WebMetadata {
   return !!item && item.webId === match.id && item.revision === match.revision &&
     ['song', 'instrumental', 'unknown'].includes(item.kind) && item.kindSource === 'web' &&
     ['tags', 'catalog', 'fingerprint', 'luna'].includes(item.source ?? '') &&
@@ -173,9 +177,24 @@ function validMetadata(item: WebMetadata, match: FileHint): boolean {
     !item.hasDraft && !item.retry
 }
 
+function loadHost(path: string): string | null {
+  if (!existsSync(path)) return null
+  try { return catalogHost(readFileSync(path, 'utf8')) } catch { return null }
+}
+
+function remoteMatches(entries: Map<string, number>, targets: MetadataTarget[]): Map<string, Match> {
+  const matches = new Map<string, Match>()
+  for (const target of targets) {
+    const key = catalogKey(target)
+    const revision = key && entries.get(key)
+    if (revision) matches.set(target.id, { id: CATALOG_PREFIX + key, revision })
+  }
+  return matches
+}
+
 /** The desktop owns its database and a small, on-demand cover cache. */
 export class MetadataMirror {
-  private state: MetadataSyncStatus = { running: false, connected: false, total: 0, preferLocalPlayback: false,
+  private state: MetadataSyncStatus = { catalogHost: null, publisherHost: null, running: false, connected: false, total: 0, preferLocalPlayback: false,
     matched: 0, retained: 0, applied: 0, errors: 0, lastSyncAt: null }
   private desktopRevision = ''
   private webRevision = ''
@@ -186,21 +205,62 @@ export class MetadataMirror {
   private readonly request: Request
   private readonly cache: string
   private readonly localOptIn: string
+  private readonly hostFile: string
+  private remote?: CatalogClient
+  private switching = false
   private readonly changed: () => void
 
-  constructor(library: LibraryService, request: Request, directory: string, changed: () => void) {
+  constructor(library: LibraryService, request: Request, directory: string, changed: () => void,
+    private readonly createClient = (host: string): CatalogClient => new CatalogClient(host)) {
     this.library = library
     this.request = request
     this.cache = join(directory, 'covers')
     this.localOptIn = join(directory, 'prefer-local-playback')
-    this.state.preferLocalPlayback = existsSync(this.localOptIn)
+    this.hostFile = join(directory, 'catalog-client')
+    this.state.publisherHost = loadHost(join(directory, 'catalog-publisher'))
+    this.state.catalogHost = this.state.publisherHost ? null : loadHost(this.hostFile)
+    if (this.state.catalogHost) this.remote = this.createClient(this.state.catalogHost)
+    this.state.preferLocalPlayback = !this.remote && existsSync(this.localOptIn)
     this.changed = changed
   }
 
-  close(): void { this.closed = true }
+  close(): void { this.closed = true; this.remote?.close() }
   status(): MetadataSyncStatus { return { ...this.state } }
 
+  async setMetadataHost(value: string | null): Promise<MetadataSyncStatus> {
+    const host = value === null ? null : catalogHost(value)
+    if (host && this.state.publisherHost) throw new Error('本机正在共享资料，请在其他电脑连接。')
+    if (this.switching || this.closed) throw new Error('正在切换资料来源，请稍后再试。')
+    if (host === this.state.catalogHost) { void this.sync(true); return this.status() }
+    this.switching = true
+    const next = host ? this.createClient(host) : undefined
+    const temp = this.hostFile + '.' + process.pid + '.tmp'
+    try {
+      // Validate the identity and index header first. A full index can take minutes on a slow relay.
+      await next?.probe()
+      if (this.closed) throw new Error('closed')
+      if (next) {
+        writeFileSync(temp, next.host, { flag: 'wx', mode: 0o600 })
+        renameSync(temp, this.hostFile)
+      } else rmSync(this.hostFile, { force: true })
+      this.remote?.close()
+      this.remote = next
+      try { rmSync(this.hostFile + '.index', { force: true }) } catch { /* cache is also keyed by host */ }
+      this.desktopRevision = this.webRevision = ''
+      Object.assign(this.state, { catalogHost: host, connected: !!next, connectionError: undefined,
+        total: 0, matched: 0, retained: 0, errors: 0, applied: 0, lastSyncAt: null,
+        preferLocalPlayback: !next && existsSync(this.localOptIn) })
+      void this.sync(true)
+      return this.status()
+    } catch (error) {
+      next?.close()
+      rmSync(temp, { force: true })
+      throw error instanceof CatalogError ? error : new Error('无法保存资料来源，原设置已保留。')
+    } finally { this.switching = false }
+  }
+
   setLocalPlayback(preferLocal: boolean): MetadataSyncStatus {
+    if (preferLocal && this.remote) throw new Error('跨电脑同步时音频从百度网盘播放。')
     if (typeof preferLocal !== 'boolean') throw new TypeError('无效的播放偏好。')
     if (this.state.preferLocalPlayback !== preferLocal) {
       if (preferLocal) writeFileSync(this.localOptIn, '1', { mode: 0o600, flag: 'wx' })
@@ -215,49 +275,72 @@ export class MetadataMirror {
     if (this.state.running) { this.again ||= force; return }
     this.state.running = true
     let applied = 0
+    const remote = this.remote
+    const stale = (): boolean => this.closed || remote !== this.remote
     try {
       const local = this.library.metadataRevision('desktop')
       const revision = force || local !== this.desktopRevision ? undefined : this.webRevision
-      const data = await this.request({ op: 'manifest', revision }) as Manifest
-      if (this.closed) return
-      if (!data || typeof data.revision !== 'string') throw new Error('Invalid inventory')
-      this.state.connected = true
-      if (data.revision === revision && !data.files) return
-      if (!Array.isArray(data.files) || !data.files.every(validHint)) throw new Error('Invalid inventory')
-      const targets = this.library.metadataTargets('desktop')
-      const matches = matchFiles(data.files, targets.map(fileHint))
+      let targets: MetadataTarget[]
+      let matches: Map<string, Match>
+      let received: string
+      if (remote) {
+        const data = await remote.index(revision, this.hostFile + '.index')
+        if (stale()) return
+        this.state.connected = true
+        this.state.connectionError = undefined
+        if (!data.entries) return
+        targets = this.library.metadataTargets('desktop')
+        matches = remoteMatches(data.entries, targets)
+        received = data.revision
+      } else {
+        const data = await this.request({ op: 'manifest', revision }) as Manifest
+        if (stale()) return
+        if (!data || typeof data.revision !== 'string') throw new Error('Invalid inventory')
+        this.state.connected = true
+        this.state.connectionError = undefined
+        if (data.revision === revision && !data.files) return
+        if (!Array.isArray(data.files) || !data.files.every(validHint)) throw new Error('Invalid inventory')
+        targets = this.library.metadataTargets('desktop')
+        matches = matchFiles(data.files, targets.map(fileHint))
+        received = data.revision
+      }
       const pending = targets.filter(t => {
         const m = matches.get(t.id)
-        return m && (t.mirrorId !== m.id || t.revision < m.revision)
+        return m && (t.mirrorId !== m.id || (remote ? t.revision !== m.revision : t.revision < m.revision))
       })
       // A local cleanup does not remove metadata from the corresponding cloud entry.
       const retained = targets.filter(t => t.mirrorId && !matches.has(t.id)).length
       Object.assign(this.state, { total: targets.length, matched: matches.size, retained, applied: 0, errors: 0 })
-      for (let i = 0; i < pending.length && !this.closed; i += BATCH) {
-        const page = pending.slice(i, i + BATCH)
+      const batch = remote ? CATALOG_BATCH : BATCH
+      for (let i = 0; i < pending.length && !stale(); i += batch) {
+        const page = pending.slice(i, i + batch)
         const ids = page.map(t => matches.get(t.id)!.id)
-        const rows = await this.request({ op: 'metadata', ids }) as WebMetadata[]
-        if (this.closed) return
+        const rows = remote ? await remote.metadata(ids.map(id => id.slice(CATALOG_PREFIX.length)))
+          : await this.request({ op: 'metadata', ids }) as WebMetadata[]
+        if (stale()) return
         if (!Array.isArray(rows) || rows.length !== page.length) throw new Error('Incomplete page')
         for (const [index, target] of page.entries()) {
           const row = rows[index]
           if (!validMetadata(row, matches.get(target.id)!)) { this.state.errors++; continue }
           const content = matches.get(target.id)?.content
           const hint = fileHint(target)
-          const sameAudio = !!content && [hint.content, hint.equivalent, hint.listed].includes(content)
+          const sameAudio = !!remote || !!content && [hint.content, hint.equivalent, hint.listed].includes(content)
           const unchangedPair = !!content && hint.previous?.id === row.webId && hint.previous.content === content
           const evidence = { ...row.evidence, mirroredContent: content, sameAudio, unchangedPair }
           if (this.library.applyCloudMetadata(target, { ...row, evidence }, row)) this.state.applied = ++applied
           else this.state.errors++
         }
       }
-      if (!this.closed && !this.state.errors) {
+      if (!stale() && !this.state.errors) {
         this.desktopRevision = this.library.metadataRevision('desktop')
-        this.webRevision = data.revision
+        this.webRevision = received
       }
-      this.state.lastSyncAt = Date.now()
-    } catch {
-      this.state.connected = false
+      if (!stale()) this.state.lastSyncAt = Date.now()
+    } catch (error) {
+      if (!stale()) {
+        this.state.connected = false
+        this.state.connectionError = error instanceof CatalogError ? error.message : undefined
+      }
     } finally {
       this.state.running = false
       if (!this.closed && applied) this.changed()
@@ -281,12 +364,18 @@ export class MetadataMirror {
     const file = join(this.cache, key + '.jpg')
     const cached = await readCachedCover(file)
     if (cached) return cached
-    if (this.closed || !id || !ID.test(id)) return null
+    if (this.closed || !id) return null
     try {
-      const response = await this.request({ op: 'thumbnail', id, version }) as { jpeg?: string }
-      if (typeof response?.jpeg !== 'string' || response.jpeg.length > 1_100_000) return null
-      const bytes = Buffer.from(response.jpeg, 'base64')
-      if (!validImage(bytes)) return null
+      let bytes: Buffer | null
+      if (id.startsWith(CATALOG_PREFIX)) {
+        bytes = await this.remote?.thumbnail(id.slice(CATALOG_PREFIX.length), version) ?? null
+      } else {
+        if (!ID.test(id)) return null
+        const response = await this.request({ op: 'thumbnail', id, version }) as { jpeg?: string }
+        if (typeof response?.jpeg !== 'string' || response.jpeg.length > 1_100_000) return null
+        bytes = Buffer.from(response.jpeg, 'base64')
+      }
+      if (!bytes || !validImage(bytes)) return null
       const temp = file + '.' + process.pid + '.tmp'
       try {
         await mkdir(this.cache, { recursive: true, mode: 0o700 })

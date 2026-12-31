@@ -276,11 +276,21 @@ async function handleRequest(
     if (desktop && path === '/library/metadata-sync' && ctx.sharedIdentification?.metadata) {
       const sync = ctx.sharedIdentification.metadata
       if (method === 'PATCH') {
-        let body: { preferLocalPlayback?: unknown } | null
+        let body: { preferLocalPlayback?: unknown; catalogHost?: unknown } | null
         try { body = await readJsonBody(req, 1024) as typeof body }
         catch { return jsonReply(res, 400, { error: '无效的播放偏好。' }) }
-        if (typeof body?.preferLocalPlayback !== 'boolean') return jsonReply(res, 400, { error: '无效的播放偏好。' })
-        return jsonReply(res, 200, sync.setLocalPlayback(body.preferLocalPlayback))
+        try {
+          if (body && Object.hasOwn(body, 'catalogHost') && Object.keys(body).length === 1 &&
+              (typeof body.catalogHost === 'string' || body.catalogHost === null)) {
+            return jsonReply(res, 200, await sync.setMetadataHost(body.catalogHost))
+          }
+          if (typeof body?.preferLocalPlayback !== 'boolean' || Object.keys(body).length !== 1) {
+            return jsonReply(res, 400, { error: '无效的同步设置。' })
+          }
+          return jsonReply(res, 200, sync.setLocalPlayback(body.preferLocalPlayback))
+        } catch (error) {
+          return jsonReply(res, 400, { error: error instanceof Error ? error.message : '无法更新同步设置。' })
+        }
       }
       if (method === 'POST') void sync.sync(true)
       if (method === 'GET' || method === 'POST') return jsonReply(res, 200, sync.status())
