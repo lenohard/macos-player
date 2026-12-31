@@ -27,7 +27,8 @@ mac:
   entitlementsInherit: build/entitlements.mac.plist
   hardenedRuntime: true
   gatekeeperAssess: false
-  notarize: true
+  # Developer ID signing remains mandatory for the release build.
+  notarize: false
   target:
     - target: dmg
     - target: zip

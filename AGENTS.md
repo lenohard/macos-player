@@ -24,7 +24,7 @@ Do not commit `node_modules/`, `out/`, or `*.tsbuildinfo`.
 
 ## 发布到 ShareHub
 
-桌面 DMG 要同步到 ShareHub 资源 tab：构建/发版完成后在本机运行 `~/projects/share-hub/scripts/publish-corner.sh`（脚本内会跑 `npm run dist`；已构建过用 `--no-build`）。脚本自动把 `dist/corner-<ver>-mac-arm64.dmg` 改名为 `corner-<ver>-desktop-arm64.dmg` 拷入 `files/software/corner/`（server.mjs 的 `latest.dmg` 只认这个名字）、更新 `info.json` 并删除旧版（只保留最新版本，不保留历史版本）。仅改 Corner Web 不需要这步。
+桌面 DMG 要同步到 ShareHub 资源 tab：构建/发版完成后在本机运行 `~/projects/share-hub/scripts/publish-corner.sh`（脚本内会跑 `npm run dist`；已构建过用 `--no-build`）。优先下载并校验同版 CI 产物，运行脚本时使用 `--no-build`，完成后核对并按实际来源修正 `info.json`，注明验签及未公证限制。脚本自动把 `dist/corner-<ver>-mac-arm64.dmg` 改名为 `corner-<ver>-desktop-arm64.dmg` 拷入 `files/software/corner/`（server.mjs 的 `latest.dmg` 只认这个名字）、更新 `info.json` 并删除旧版（只保留最新版本，不保留历史版本）。仅改 Corner Web 不需要这步。
 
 ## Architecture
 
@@ -48,7 +48,7 @@ Do not commit `node_modules/`, `out/`, or `*.tsbuildinfo`.
 ## Key main-process modules
 
 - `index.ts` — IPC wiring, `app-media` handler, local file dialog.
-- `library-db.ts` — SQLite schema v1, migrations, WAL; file: `userData/library.sqlite`.
+- `library-db.ts` — SQLite schema v9, migrations, WAL. Desktop and Web each own a `library.sqlite` in their respective data directories. See [Corner Web 整理与同步](./agent-docs/corner-web-enrichment.md).
 - `library.ts` — `LibraryService`: paginated tracks, playlists, `resolveMedia(id)`.
 - `baidu.ts` — OAuth popup, directory listing, streaming proxy (Range for seek).
 - `baidu-sync.ts` — BFS recursive scan, bulk upsert, soft-delete unseen tracks, playlist link per import root.
@@ -134,7 +134,7 @@ Transport and cloud library sync are desktop-only. `desktop-cli.ts` waits for th
 - Static assets: `src/renderer/public/`; use **relative** `./…` URLs in production (`file://`).
 - Branding: the desktop icon is hand-made — `src/renderer/public/corner-logo.png` is the source of truth and `npm run icon` re-derives `build/icon.icns` from it. The web service has its own logo: `build/corner-web.svg` → `npm run icon:web` rewrites `build/corner-web.icns` and `src/renderer/web-public/corner-logo.png`. Keep the desktop runtime name `corner` despite the bundle ID change to preserve the existing app data and credentials.
 - Large libraries (~10k tracks): use `listTracksPage` (UI page size 100), not loading full lists into React state.
-- MusicBrainz 识别（桌面与网页共用 `MusicBrainzIdentify.tsx`）：桌面 IPC 和回环 REST（`GET /tracks/:id/identify?method=auto|text|fingerprint`）共用主进程实现，CLI `track identify` 只预览，`track apply-identification` 和界面确认候选才写入曲库，不改原文件。网页始终只处理其专用音乐根目录下的本地曲目。默认使用 AcoustID 指纹，也可选 MusicBrainz 文字搜索；桌面网盘指纹识别会限时、限量地临时下载，不能把原音频或路径发给识别服务。详细配置见 [README](./README.md#曲目识别)。AI 联网检索同样计为已识别，但不生成 MusicBrainz 编号；它一次检索标题、演唱者、专辑、封面、介绍与歌词。手动编辑优先于自动识别，只更新曲库；网页、桌面与 `corner track edit` 共用逻辑。远端封面由 renderer 直接加载，来源白名单统一定义在 `src/shared/cover-url.ts`，缺图时显示占位。
+- MusicBrainz 识别（桌面与网页共用 `MusicBrainzIdentify.tsx`）：桌面 IPC 和回环 REST（`GET /tracks/:id/identify?method=auto|text|fingerprint`）共用主进程实现，CLI `track identify` 只预览，`track apply-identification` 写入曲库，桌面及 Web 的手动与自动识别直接采用唯一有效候选。多个候选由用户选择或按自动评分处理。识别保留原文件。网页始终只处理其专用音乐根目录下的本地曲目。默认使用 AcoustID 指纹，也可选 MusicBrainz 文字搜索；桌面网盘指纹识别会限时、限量地临时下载，不能把原音频或路径发给识别服务。详细配置见 [README](./README.md#曲目识别)。AI 联网检索同样计为已识别，结果只含标题、演唱者、专辑、封面和介绍。歌词转录单独使用 Soniox，上传去标签后的音频会计费。新歌开关和本机凭据由 Web 主进程管理。旧的本地草稿和手动歌词须保留。不要把 `/internal/soniox/*` 暴露到 Share Hub。手动编辑优先于自动识别，只更新曲库；网页、桌面与 `corner track edit` 共用逻辑。封面优先使用校验过的本地缩略图，远端图片来源白名单见 `src/shared/cover-url.ts`。批量整理依赖、隐私边界、版本校验与部署见 [整理与同步说明](./agent-docs/corner-web-enrichment.md)。
 
 ## Build / native deps
 
@@ -185,7 +185,7 @@ Detailed checklist and decisions: `local/task/progress.md` (may be gitignored by
 
 ### Packaging & hot update (M6)
 
-- 日常修复默认只改代码和做针对性验证，需要时用开发版验收。等用户明确确认发版后，再集中升版本、打包、走发布 CI、公证和发 Release。
+- 日常修复默认只改代码和做针对性验证，需要时用开发版验收。等用户明确确认发版后，再集中升版本、打包、走发布 CI、验签和发 Release。
 - **本地验收版默认直接安装并启动**（2026-12-05 用户明确）：用户要求打本地开发版验收时，构建成功后无需再次询问，安装为独立应用 `~/Applications/Corner UI Test.app` 并用 `open -n` 启动；绝不覆盖或替换 `/Applications/Corner.app`，也不要关闭正在运行的正式版。已有同名验收版时可更新该测试应用，但不要动正式版。
 - **备份只留一份**（2026-12-19 用户要求）：本机磁盘空间紧张，减少不必要的备份；确实需要备份时**只保留最新一份**，旧的先删再备份，不要累积历史快照（如 `~/opt/corner-web` 下部署产生的 `rollback-*` 目录和 `.corner-web-backup-*.app`，每个约 280MB）。
 
@@ -198,16 +198,16 @@ Detailed checklist and decisions: `local/task/progress.md` (may be gitignored by
 - **⚠️ 版本号同步（血泪教训）**：打 tag 前确认 `package.json#version` 已更新为对应版本号。若 `package.json` 版本号滞后，electron-builder 会构建旧版本并尝试发到旧 release，导致新 release 无 assets → auto-update 404。**打 tag 前必检**：`node -e "console.log(require('./package.json').version)"` 与 tag 后缀一致。
 - **BAIDU define 注入坑**：注入逻辑必须用 `process.env[key]?.trim() || fileEnv[key]?.trim() || ''`——若环境变量是**空字符串**，`??` 不回退 .env 文件，产物会注入空值（现象：播放正常但 UI 显示「请先配置 Client ID」）。
 - **百度「请先配置」误判**：若 `IPC_CHANNELS.baiduGetStatus` 未在主进程 `ipcMain.handle` 注册，renderer 的 `baiduGetStatus()` 会 reject，`.catch()` 会把状态设成 `configured: false`，文案与真未配置相同；播放仍可用（token 在 safeStorage）。新增/改 IPC 时按 `src/shared/ipc.ts` → main → preload → renderer 全链路核对。
-- **本地**：`npm run dist`（当前平台，不上传）；**发布**：`npm run release` 或 push `v*.*.*` tag 触发 `.github/workflows/release.yml`（`GH_TOKEN` = `GITHUB_TOKEN`，三平台 matrix：macOS + Windows + Linux）。
-- **签名/公证（已配好）**：Developer ID 签名 + notarize 已打通。本地 keychain 有 `Developer ID Application: denghui wang (285P3M6846)`（签名凭据保存在仓库外）；`electron-builder.yml` `mac.notarize: true`；CI 用 secrets：`CSC_LINK`（p12 base64）+ `CSC_KEY_PASSWORD` + `APPLE_API_KEY`/`APPLE_API_KEY_ID`/`APPLE_API_ISSUER`（见 apple-cli-build skill）。本地打包不设 API key env 时会跳过公证（正常）。
-- **electron-builder 默认把 GitHub Release 打成 draft**：`npm run release`（`--publish always`）成功后 Release 仍是 draft，而 electron-updater 不会提供 draft 更新 → 每次发版后需 `env -u GH_TOKEN gh release edit <tag> --draft=false`（GH_TOKEN 环境变量会遮蔽 gh，见全局 memory）。
-- **⚠️ 已有 release 会拦截重发（同版本回移 tag 时）**：若该 tag 的 release 已存在且为**非 draft**，electron-builder 会报 `existing type not compatible with publishing type (existingType=release publishingType=draft)` 并**跳过全部资产上传**，workflow 显示 success 但资产仍是旧的。修复流程：`env -u GH_TOKEN gh release delete <tag> --yes`（保留 tag）→ `git push origin :refs/tags/<tag>` 再 `git push origin <tag>`（重推制造 push 事件触发 CI）→ 等新 run 完成后 `gh release edit <tag> --draft=false`。判断产物是否更新：看资产 `updatedAt` 是否为新构建时间，别只看 workflow conclusion。
+- **macOS 默认发布方式（用户于 2026-12-31 确认）**。Apple 开发者账号已失效，过去公证返回协议错误 403。Corner 默认使用有效的 Developer ID Application 签名，跳过 Apple 公证（`mac.notarize: false`）。不再逐次询问公证例外，不在 CI 准备 Apple API 私钥。账号恢复且用户确认切换后再启用公证。密钥只通过系统钥匙串或 CI 的 `CSC_LINK`、`CSC_KEY_PASSWORD` 提供。
+- **验签不可省略**。检查 DMG 与更新 ZIP 内的应用，执行 `codesign --verify --deep --strict`，确认 Developer ID、同一 Team ID、包标识、版本和 `Contents/Resources/app-update.yml`。无签名、临时签名、验签失败或更新配置缺失时不得分发 Mac 包。只打 `dir` 的本地构建常缺更新配置，不要覆盖需要热更新的正式应用。
+- **明确标注**。GitHub Release 与 ShareHub 都要写明“macOS 已通过 Developer ID 签名验证，未经过 Apple 公证，首次安装或更新可能被系统拦截”。不得称其为已公证。只有用户明确授权发版后才对外发布。
+- **构建与发布**。本机 `npm run dist` 只构建当前平台。推送版本标签触发三平台 CI，各平台分别构建，所有产物通过后汇总到同一草稿。核对发布说明和文件后将草稿正式发布为 Latest。若 CI 环境不可用，可用同一提交和锁文件在有签名身份的 Mac 上构建，经过同样验签后补入草稿。避免重推已公开标签或覆盖已发布的安装包。
 
 ### Agent / workflow pitfalls
 
 - 多个 pi/Cursor 会话 **共用同一 repo cwd** 时，主任务 commit 后 **陈旧 subagent 仍可能改工作树** 或留下未跟踪文件；大改后尽快 typecheck + commit，或 subagent 用 **git worktree**。
 - **发布版本必须在任何 dist 之前锁定**：先同步 `package.json`、`package-lock.json` 的版本并检查 package root 版本，再运行 `typecheck`/`build`/`dist`；不要在 electron-builder 运行期间修改版本。提交和 tag 后缀必须与版本一致。
-- 推荐发布顺序：完成代码 → 更新并校验版本 → `typecheck`/`build` → commit → 创建 tag → 本地 dist 仅作 sanity check → push tag 交给 CI 正式签名、公证和发布。不要把本地“已签名但未公证”的产物手动上传为正式 Release。
+- 推荐发布顺序为完成代码 → 更新并校验版本 → `typecheck` / `build` / 测试 → commit → 创建 tag → push tag → CI 构建、验签、生成草稿 → 复核并发布 → 验证更新和 ShareHub 下载。
 - Tag workflow 成功不代表 Release 已正式可见：发布后检查 `isDraft`/`isPrerelease`，并核对每个平台的安装包、`latest*.yml`、版本、文件名、size 和 sha512；electron-builder 若留下 draft，需要显式设为非 draft。
 - electron-builder 若在 macOS 报 `Electron.app/Contents/MacOS/Electron` 缺失，先用 `unzip -t` 验证对应 `~/Library/Caches/electron/electron-*.zip`；若归档损坏，只删除该缓存和本次不完整的 `dist/<arch>` 后重试一次，勿无限重试或把未完成 app 的 codesign 失败误判为证书问题。
 - GitHub Actions 当前会提示 `actions/checkout@v4`/`setup-node@v4` 被强制使用 Node.js 24；不影响本次发布，但后续应升级 action 版本或 workflow 运行时以消除弃用警告。
