@@ -2,6 +2,11 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { registerHooks } from 'node:module'
+import { createHash } from 'node:crypto'
+import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { VerifiedDeb, needsDebInstaller } from './deb-install.ts'
 
 // 运行：node --experimental-transform-types --test src/main/updater.test.mjs
 const app = { getVersion: () => '1.2.3', isPackaged: true }
@@ -14,8 +19,16 @@ globalThis[Symbol.for('corner.test.autoUpdater')] = autoUpdater
 
 registerHooks({
   resolve(specifier, _context, nextResolve) {
+    if (specifier === './deb-install') {
+      const src = new URL('./deb-install.ts', import.meta.url).href
+      const stub = `export * from "${src}"
+        const mock = globalThis[Symbol.for("corner.test.app")]
+        export const restrictedDebSession = () => !!mock.restricted
+        export const isDebInstalled = async version => mock.installed === version`
+      return { url: `data:text/javascript,${encodeURIComponent(stub)}`, shortCircuit: true }
+    }
     if (specifier === 'electron') {
-      const stub = 'export const app = globalThis[Symbol.for("corner.test.app")]'
+      const stub = 'export const app = globalThis[Symbol.for("corner.test.app")]; export const shell = app'
       return { url: `data:text/javascript,${encodeURIComponent(stub)}`, shortCircuit: true }
     }
     if (specifier === 'electron-updater') {
@@ -122,4 +135,113 @@ test('已是最新版本仍是不含错误的 not-available，较新版本仍可
   assert.equal(updater.getSnapshot().status, 'available')
   assert.equal(updater.getSnapshot().info.version, '1.3.0')
   assert.ok(published.length >= 3)
+})
+
+test('DEB 授权受限、状态不可读及 pkexec 127 提供安装操作', () => {
+  assert.equal(needsDebInstaller('NoNewPrivs:\t1\nSeccomp:\t0\n'), true)
+  assert.equal(needsDebInstaller('NoNewPrivs:\t0\nSeccomp:\t2\n'), false)
+  assert.equal(needsDebInstaller(''), true)
+  assert.match(formatUpdateError(new Error('Command pkexec exited with code 127')), /系统安装器/)
+  assert.match(formatUpdateError(new Error('pkexec must be setuid root')), /终端/)
+})
+
+async function debFixture(t) {
+  const dir = await mkdtemp(join(tmpdir(), "Corner's update "))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const filename = 'corner-1.3.0-linux-amd64.deb'
+  const bytes = Buffer.from('test package bytes')
+  const file = join(dir, filename)
+  await writeFile(file, bytes)
+  const sha512 = createHash('sha512').update(bytes).digest('base64')
+  const files = [{ url: 'other.AppImage' }, { url: filename, size: bytes.length, sha512 }]
+  return { dir, bytes, info: { version: '1.3.0', files, downloadedFile: file } }
+}
+
+test('按发布版本和 SHA-512 验包，不复用链接、篡改文件或不明来源路径', async t => {
+  const { dir, bytes, info } = await debFixture(t)
+  const deb = VerifiedDeb.from(info)
+  assert.equal(deb.command, "sudo apt install '" + info.downloadedFile.replaceAll("'", "'\\''") + "'")
+  assert.throws(() => VerifiedDeb.from({ ...info, version: '1.3.1' }))
+  assert.throws(() => VerifiedDeb.from({ ...info, files: [...info.files, info.files[1]] }))
+  assert.throws(() => VerifiedDeb.from({ ...info, downloadedFile: '../' + info.files[1].url }))
+  assert.throws(() => VerifiedDeb.from({ ...info, downloadedFile: join(dir, 'corner.exe') }))
+  const copy = await deb.forDesktop(dir)
+  assert.equal(await deb.forDesktop(dir), copy)
+  assert.deepEqual(await readFile(copy), bytes)
+  await writeFile(copy, Buffer.alloc(bytes.length))
+  const next = await deb.forDesktop(dir)
+  assert.notEqual(next, copy)
+  assert.deepEqual(await readFile(copy), Buffer.alloc(bytes.length))
+  await writeFile(info.downloadedFile, Buffer.alloc(bytes.length))
+  await assert.rejects(deb.forDesktop(dir), /校验失败/)
+  if (process.platform !== 'win32') {
+    await rm(info.downloadedFile)
+    await symlink(next, info.downloadedFile)
+    await assert.rejects(deb.verify())
+  }
+})
+
+test('受限的 DEB 版通过桌面安装器更新，确认安装后才可重启', async t => {
+  const { dir, info } = await debFixture(t)
+  autoUpdater.removeAllListeners()
+  let relaunch = 0, quit = 0, legacy = 0
+  let path
+  app.restricted = true
+  app.installed = '1.2.3'
+  app.quit = () => quit++
+  app.relaunch = () => relaunch++
+  app.getPath = key => { assert.equal(key, 'downloads'); return dir }
+  app.openPath = async file => { path = file; return '' }
+  autoUpdater.quitAndInstall = () => legacy++
+  const updater = new AppUpdater(() => {}, true)
+  assert.equal(autoUpdater.autoInstallOnAppQuit, false)
+  autoUpdater.emit('update-downloaded', info)
+  assert.equal(updater.getSnapshot().debInstall.step, 'ready')
+  assert.deepEqual(await Promise.all([updater.quitAndInstall(), updater.quitAndInstall()]), [true, false])
+  assert.equal(legacy, 0)
+  assert.equal(quit, 0)
+  assert.notEqual(path, info.downloadedFile)
+  assert.equal(updater.getSnapshot().debInstall.step, 'opened')
+  app.openPath = async () => 'No handler'
+  assert.equal(await updater.quitAndInstall(), false)
+  assert.equal(updater.getSnapshot().debInstall.step, 'ready')
+  assert.match(updater.getSnapshot().debInstall.message, /终端/)
+  app.installed = '1.3.0'
+  assert.equal(await updater.quitAndInstall(), true)
+  assert.equal(updater.getSnapshot().debInstall.step, 'installed')
+  assert.equal(relaunch, 0)
+  await updater.quitAndInstall()
+  assert.equal(relaunch, 1)
+  assert.equal(quit, 1)
+  assert.equal(legacy, 0)
+  autoUpdater.emit('checking-for-update')
+})
+
+test('普通 DEB 版授权失败可重用已下载文件，损坏则停止，其他平台保持原更新路径', async t => {
+  const { info } = await debFixture(t)
+  autoUpdater.removeAllListeners()
+  let calls = 0
+  app.restricted = false
+  app.installed = '1.2.3'
+  autoUpdater.quitAndInstall = () => { calls++; autoUpdater.emit('error', new Error('Command pkexec exited with code 127')) }
+  const deb = new AppUpdater(() => {}, true)
+  autoUpdater.emit('update-downloaded', info)
+  assert.equal(deb.getSnapshot().debInstall, undefined)
+  await deb.quitAndInstall()
+  assert.equal(calls, 1)
+  assert.equal(deb.getSnapshot().debInstall.step, 'ready')
+  await writeFile(info.downloadedFile, 'altered')
+  assert.equal(await deb.quitAndInstall(), false)
+  assert.equal(deb.getSnapshot().status, 'error')
+  assert.equal(deb.getSnapshot().debInstall, undefined)
+  assert.equal(calls, 1)
+  autoUpdater.emit('checking-for-update')
+  autoUpdater.removeAllListeners()
+  autoUpdater.quitAndInstall = () => calls++
+  const normal = new AppUpdater(() => {}, false)
+  autoUpdater.emit('update-downloaded', { version: '1.3.0' })
+  assert.equal(normal.getSnapshot().debInstall, undefined)
+  assert.equal(autoUpdater.autoInstallOnAppQuit, true)
+  await normal.quitAndInstall()
+  assert.equal(calls, 2)
 })

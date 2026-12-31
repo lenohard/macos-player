@@ -622,6 +622,10 @@ input:focus-visible {
 }
 
 .about-update {
+  margin-top: 20px;
+  padding: 18px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -630,6 +634,46 @@ input:focus-visible {
 .about-status {
   margin: 0;
   color: var(--text);
+}
+
+.about-deb-hint {
+  margin: 0;
+  color: var(--muted);
+  line-height: 1.6;
+  font-size: 13px;
+}
+
+.about-terminal, .about-release {
+  min-width: 0;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+
+.about-update summary {
+  padding: 10px 0 2px;
+  cursor: pointer;
+  color: var(--muted);
+}
+
+.about-update details[open] summary {
+  padding-bottom: 10px;
+}
+
+.about-terminal code {
+  display: block;
+  padding: 10px;
+  margin: 10px 0;
+  border-radius: 8px;
+  background: var(--surface-elevated);
+  user-select: text;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+
+.about-terminal span {
+  display: block;
+  padding-top: 6px;
 }
 
 .about-progress {
@@ -646,6 +690,7 @@ input:focus-visible {
 }
 
 .about-release-notes {
+  overflow-wrap: anywhere;
   margin: 0;
   padding: 12px;
   border-radius: 8px;

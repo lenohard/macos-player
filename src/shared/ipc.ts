@@ -499,7 +499,14 @@ export interface UpdateReleaseInfo {
   releaseNotes: string
 }
 
+export interface DebInstallState {
+  step: 'ready' | 'opening' | 'opened' | 'installed'
+  command: string
+  message?: string
+}
+
 export interface UpdateSnapshot {
+  debInstall?: DebInstallState
   appVersion: string
   enabled: boolean
   status: UpdateStatus

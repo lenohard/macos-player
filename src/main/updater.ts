@@ -1,4 +1,5 @@
-import { app } from 'electron'
+import { app, shell } from 'electron'
+import { isDebInstalled, isDebPermissionError, restrictedDebSession, VerifiedDeb } from './deb-install'
 import electronUpdater from 'electron-updater'
 import type { UpdateInfo } from 'electron-updater'
 import { compare } from 'compare-versions'
@@ -70,7 +71,9 @@ export function formatUpdateError(error: unknown): string {
   const missingUpdateConfig = mentionsUpdateConfig && /\bENOENT\b|no such file/i.test(searchable)
   let action = '自动更新失败，请稍后重试。'
 
-  if (missingUpdateConfig) {
+  if (isDebPermissionError(error)) {
+    action = '系统未能授权安装。请用系统安装器打开已下载的 DEB，或在独立终端使用 apt 安装。'
+  } else if (missingUpdateConfig) {
     action = '缺少自动更新配置。请使用正式安装包（macOS dmg 或 zip、Linux AppImage 或 deb、Windows 安装程序）。仅 dir 目标不会生成 app-update.yml。'
   } else if (/\b(?:401|403)\b|unauthorized|forbidden/i.test(searchable)) {
     action = '更新服务器拒绝访问（401/403）。请检查仓库访问权限，或稍后重试。'
@@ -104,17 +107,30 @@ export class AppUpdater {
 
   private busy = false
 
-  constructor(private readonly publish: (snapshot: UpdateSnapshot) => void) {
+  private deb?: VerifiedDeb
+  private installWatch?: NodeJS.Timeout
+
+  constructor(private readonly publish: (snapshot: UpdateSnapshot) => void,
+    private readonly isDeb = process.platform === 'linux' && !!electronUpdater.DebUpdater &&
+      autoUpdater instanceof electronUpdater.DebUpdater) {
     autoUpdater.autoDownload = false
-    autoUpdater.autoInstallOnAppQuit = true
+    // A DEB always requires an explicit install click. Never retry an unsuccessful
+    // system authorization in the background when the user closes the player.
+    autoUpdater.autoInstallOnAppQuit = !this.isDeb
 
     autoUpdater.on('error', error => {
       this.busy = false
-      this.patch({ status: 'error', error: formatUpdateError(error), progress: null })
+      if (this.deb && isDebPermissionError(error)) {
+        this.offerInstaller('系统未能授权安装，可改用系统安装器或终端。')
+        return
+      }
+      this.patch({ status: 'error', error: formatUpdateError(error), progress: null, debInstall: undefined })
     })
 
     autoUpdater.on('checking-for-update', () => {
-      this.patch({ status: 'checking', error: null, progress: null })
+      this.deb = undefined
+      clearTimeout(this.installWatch)
+      this.patch({ status: 'checking', error: null, progress: null, debInstall: undefined })
     })
 
     autoUpdater.on('update-not-available', () => {
@@ -147,6 +163,19 @@ export class AppUpdater {
 
     autoUpdater.on('update-downloaded', info => {
       this.busy = false
+      if (this.isDeb) {
+        try {
+          this.deb = VerifiedDeb.from(info)
+        } catch {
+          this.deb = undefined
+          this.patch({ status: 'error', error: 'DEB 安装包与发布清单不匹配，请重新检查更新。', progress: null, debInstall: undefined })
+          return
+        }
+        if (restrictedDebSession()) {
+          this.offerInstaller(undefined, info)
+          return
+        }
+      }
       this.patch({
         status: 'downloaded',
         error: null,
@@ -173,7 +202,7 @@ export class AppUpdater {
 
   async checkForUpdates(): Promise<UpdateSnapshot> {
     if (!this.isEnabled()) return this.toSnapshot()
-    if (this.busy) return this.toSnapshot()
+    if (this.busy || this.snapshot.debInstall?.step === 'installed') return this.toSnapshot()
     this.busy = true
     try {
       await autoUpdater.checkForUpdates()
@@ -205,10 +234,68 @@ export class AppUpdater {
     return this.toSnapshot()
   }
 
-  quitAndInstall(): boolean {
-    if (this.snapshot.status !== 'downloaded') return false
-    autoUpdater.quitAndInstall(false, true)
-    return true
+  private offerInstaller(message?: string, info?: UpdateInfo): void {
+    if (!this.deb) return
+    this.patch({ status: 'downloaded', error: null, progress: 100, info: info ? toUpdateInfo(info) : this.snapshot.info,
+      debInstall: { step: 'ready', command: this.deb.command, message } })
+    this.watchInstall(this.deb, Date.now() + 15 * 60_000)
+  }
+
+  private watchInstall(deb: VerifiedDeb, deadline: number): void {
+    clearTimeout(this.installWatch)
+    this.installWatch = setTimeout(async () => {
+      const installed = await isDebInstalled(deb.version)
+      if (this.deb !== deb || !this.snapshot.debInstall || this.snapshot.debInstall.step === 'installed') return
+      if (installed) this.patch({ debInstall: { step: 'installed', command: '' } })
+      else if (Date.now() < deadline) this.watchInstall(deb, deadline)
+    }, 5000)
+    this.installWatch.unref()
+  }
+
+  async quitAndInstall(): Promise<boolean> {
+    if (this.busy || this.snapshot.status !== 'downloaded') return false
+    const deb = this.deb
+    if (!this.isDeb) {
+      autoUpdater.quitAndInstall(false, true)
+      return true
+    }
+    if (!deb) return false
+    this.busy = true
+    try {
+      if (await isDebInstalled(deb.version)) {
+        if (this.snapshot.debInstall?.step !== 'installed') {
+          this.patch({ debInstall: { step: 'installed', command: '' } })
+          return true
+        }
+        app.relaunch()
+        app.quit()
+        return true
+      }
+      if (!this.snapshot.debInstall && !restrictedDebSession()) {
+        await deb.verify()
+        autoUpdater.quitAndInstall(false, true)
+        return true
+      }
+      this.patch({ debInstall: { step: 'opening', command: deb.command } })
+      const file = await deb.forDesktop(app.getPath('downloads'))
+      const error = await shell.openPath(file)
+      if (this.deb === deb && this.snapshot.debInstall?.step !== 'installed') {
+        this.patch({ debInstall: { step: error ? 'ready' : 'opened', command: deb.command,
+          message: error ? '未找到可用的系统安装器。请复制命令到终端安装。' : undefined } })
+        this.watchInstall(deb, Date.now() + 15 * 60_000)
+      }
+      return !error
+    } catch {
+      try {
+        await deb.verify()
+        this.offerInstaller('无法打开系统安装器。请在终端使用下方命令安装已校验的缓存包。')
+      } catch {
+        this.deb = undefined
+        this.patch({ status: 'error', debInstall: undefined, progress: null,
+          error: '安装包已丢失或校验失败，请重新检查并下载更新。' })
+      }
+      return false
+    } finally { this.busy = false }
   }
 
   private toSnapshot(): UpdateSnapshot {

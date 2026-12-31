@@ -15,6 +15,15 @@ function statusLabel(snapshot: UpdateSnapshot): string {
     case 'downloading':
       return `正在下载… ${Math.round(snapshot.progress ?? 0)}%`
     case 'downloaded':
+      if (snapshot.debInstall) {
+        const version = snapshot.info?.version ?? ''
+        switch (snapshot.debInstall.step) {
+          case 'ready': return `已下载 ${version}，等待系统安装`
+          case 'opening': return '正在校验 DEB 并打开系统安装器…'
+          case 'opened': return `等待系统完成 ${version} 的安装`
+          case 'installed': return `已安装 ${version}，重启后生效`
+        }
+      }
       return `已下载 ${snapshot.info?.version ?? ''}，可重启安装`
     case 'error':
       return '更新不可用'
@@ -57,6 +66,10 @@ export default function AboutPanel({
   onInstall
 }: AboutPanelProps) {
   const [dismissedUpdate, setDismissedUpdate] = useState<UpdateSnapshot | null>(null)
+  const [copied, setCopied] = useState('')
+  const deb = snapshot.debInstall
+  const installing = deb?.step === 'opening'
+  const installed = deb?.step === 'installed'
   const [cliBusy, setCliBusy] = useState(false)
   const [cliInstalled, setCliInstalled] = useState(false)
   const [cliNotice, setCliNotice] = useState<
@@ -91,6 +104,61 @@ export default function AboutPanel({
         <span className="about-version">{window.api.platform === 'win32' ? 'Windows' : window.api.platform === 'linux' ? 'Linux' : 'macOS'}</span>
       </div>
 
+      <div className="about-update">
+        {snapshot.status === 'error' ? (
+          dismissedUpdate !== snapshot && <ActionNotice title="暂时无法更新" message={snapshot.error ?? '请稍后重试。'}
+            onDismiss={() => setDismissedUpdate(snapshot)} />
+        ) : <p className="about-status" role="status">{statusLabel(snapshot)}</p>}
+        {snapshot.status === 'downloading' && snapshot.progress != null && (
+          <div className="about-progress" aria-hidden="true">
+            <div className="about-progress-fill" style={{ width: `${Math.min(100, snapshot.progress)}%` }} />
+          </div>
+        )}
+        {deb && !installed && (
+          <p className="about-deb-hint" role={deb.message ? 'alert' : undefined}>
+            {deb.message ?? (deb.step === 'opened'
+              ? '在系统安装器中确认更新。若没有弹窗，请使用下方终端命令。'
+              : '在系统安装器中确认管理员授权。安装时可继续使用 Corner。')}
+          </p>
+        )}
+        <div className="about-actions">
+          {snapshot.status === 'available' && (
+            <button className="primary-button" onClick={onDownload} disabled={busy}>
+              下载更新
+            </button>
+          )}
+          {snapshot.status === 'downloaded' && (
+            <button className="primary-button" onClick={onInstall} disabled={busy || installing}>
+              {deb ? installed ? '重启 Corner' : installing ? '正在打开…' : deb.step === 'opened'
+                ? '重新打开安装器' : '打开系统安装器' : '重启并安装'}
+            </button>
+          )}
+          {!installed && <button className="quiet-button" onClick={onCheck} disabled={busy || installing || !snapshot.enabled}>
+            检查更新
+          </button>}
+        </div>
+        {deb && !installed && (
+          <details className="about-terminal" open={!!deb.message}>
+            <summary>使用终端安装</summary>
+            <p className="about-deb-hint">在独立的终端中运行以下命令，使用已下载的安装包。密码只在系统提示时输入。</p>
+            <code>{deb.command}</code>
+            <button className="quiet-button" disabled={installing} onClick={async () => {
+              try {
+                await navigator.clipboard.writeText(deb.command)
+                setCopied(deb.command)
+              } catch { setCopied('failed') }
+            }}>{copied === deb.command ? '已复制' : '复制安装命令'}</button>
+            {copied === 'failed' && <span role="alert">请选中上方命令手动复制。</span>}
+          </details>
+        )}
+        {snapshot.info?.releaseNotes && (
+          <details key={snapshot.info.version} className="about-release" open={!deb}>
+            <summary>版本说明 · {snapshot.info.version}</summary>
+            <pre className="about-release-notes">{displayReleaseNotes(snapshot.info.releaseNotes)}</pre>
+          </details>
+        )}
+      </div>
+
       <section className="about-cli" aria-labelledby="about-cli-title">
         <div className="about-cli-header">
           <div>
@@ -120,36 +188,6 @@ export default function AboutPanel({
           <span className="about-cli-hint">无需 sudo，安装到当前用户目录</span>
         </div>
       </section>
-
-      <div className="about-update">
-        {snapshot.status === 'error' ? (
-          dismissedUpdate !== snapshot && <ActionNotice title="暂时无法更新" message={snapshot.error ?? '请稍后重试。'}
-            onDismiss={() => setDismissedUpdate(snapshot)} />
-        ) : <p className="about-status" role="status">{statusLabel(snapshot)}</p>}
-        {snapshot.status === 'downloading' && snapshot.progress != null && (
-          <div className="about-progress" aria-hidden="true">
-            <div className="about-progress-fill" style={{ width: `${Math.min(100, snapshot.progress)}%` }} />
-          </div>
-        )}
-        {snapshot.info?.releaseNotes && (
-          <pre className="about-release-notes">{displayReleaseNotes(snapshot.info.releaseNotes)}</pre>
-        )}
-        <div className="about-actions">
-          <button className="quiet-button" onClick={onCheck} disabled={busy || !snapshot.enabled}>
-            检查更新
-          </button>
-          {snapshot.status === 'available' && (
-            <button className="primary-button" onClick={onDownload} disabled={busy}>
-              下载更新
-            </button>
-          )}
-          {snapshot.status === 'downloaded' && (
-            <button className="primary-button" onClick={onInstall} disabled={busy}>
-              重启并安装
-            </button>
-          )}
-        </div>
-      </div>
     </div>
   )
 }
