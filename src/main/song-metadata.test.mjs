@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -27,6 +28,7 @@ export const shell = new Proxy({}, { get: () => () => Promise.resolve('') })
 
 const { openLibraryDatabase } = await import('./library-db.ts')
 const { LibraryService } = await import('./library.ts')
+const { scanLocalLibrary } = await import('./local-library-scan.ts')
 const cover = 'https://coverartarchive.org/release/example/front'
 
 function fixture(t) {
@@ -846,6 +848,101 @@ test('Automatic enrollment skips older, unclassified, instrumental, problematic 
   assert.equal(reopened.busy(later.id), false)
   assert.deepEqual(calls, [fresh.id])
 })
+test('a full song at a deleted preview path enters the automatic queue once, even after a restart', async t => {
+  const f = localFixture(t)
+  const original = makeSong(f, 'purchase', { durationSec: 32, audioIssue: 'preview' })
+  f.db.prepare('UPDATE tracks SET created_at=1, is_deleted=1 WHERE id=?').run(original.id)
+  const since = Date.now()
+  const copy = f.add('purchase', '')
+  assert.equal(copy.id, original.id)
+  const placed = f.add('purchase', 'the longer recording')
+  assert.equal(placed.id, original.id)
+  assert.equal(placed.durationSec, null)
+  assert.deepEqual(f.library.transcriptionTargets(since), [])
+  assert.equal(f.db.prepare('SELECT created_at FROM tracks WHERE id=?').get(original.id).created_at, 1)
+  const version = f.library.enrichmentTargets(false, true).find(r => r.id === placed.id)
+  assert(f.library.applyEnrichment(version, { ...checkSong, durationSec: 220, evidence: { decoded: true } }))
+  const arrival = f.db.prepare("SELECT json_extract(evidence_json,'$.clipReplacement.at') as ts FROM track_enrichment WHERE track_id=?").get(original.id).ts
+  assert(arrival >= since)
+  assert.deepEqual(f.library.transcriptionTargets(arrival + 1), [], 'turning on later never backfills a replacement')
+  assert.deepEqual(f.library.transcriptionTargets(since).map(r => r.id), [placed.id])
+  const calls = []
+  const directory = dirnameFor(f)
+  const options = { directory, music: f.music, config: { read: () => ({ key: 'test-provider-key', since }) },
+    worker: async ({ track }) => { calls.push(track.id); return cacheFor(directory, track) } }
+  const jobs = new SonioxJobs(f.library, options)
+  jobs.scan()
+  jobs.afterCheck(original.id)
+  await waitIdle(jobs)
+  assert.equal(f.library.getTrackDetail(placed.id).soniox.status, 'ready')
+  const reopened = new SonioxJobs(f.library, options)
+  reopened.scan()
+  await waitIdle(reopened)
+  assert.deepEqual(calls, [original.id])
+})
+
+test('a restored file keeps its timed transcript only when the bytes still match', async t => {
+  const f = localFixture(t)
+  const md5 = createHash('md5').update('local metadata test').digest('hex')
+  const original = makeSong(f, 'Archived', { contentMd5: md5 })
+  const target = f.library.transcriptionTargets(0, original.id)[0]
+  const transcript = fromTokens(syntheticTokens(), 13_000, 3)
+  assert(f.library.applyTranscription(target, transcript))
+  const before = f.library.getTrackDetail(original.id)
+  for (const deleted of [0, 1]) {
+    f.db.prepare('UPDATE tracks SET is_deleted=? WHERE id=?').run(deleted, original.id)
+    utimesSync(original.path, 1640000000, 1640000000 + deleted)
+    const scan = await scanLocalLibrary(f.library, f.music)
+    assert.deepEqual(scan.issues, [])
+    assert.equal(scan.restoredTracks.length, deleted)
+    const next = f.library.getTrackDetail(original.id)
+    assert.equal(next.modifiedAt, (1640000000 + deleted) * 1000)
+    assert.equal(next.md5, md5)
+    assert.equal(next.album, before.album)
+    assert.equal(next.localLyrics, transcript.text)
+    assert.deepEqual(next.soniox, before.soniox)
+    assert.deepEqual(f.library.transcriptionTargets(0), [])
+    assert.deepEqual(f.library.enrichmentTargets(false, true), [])
+  }
+  // A different file of equal length must not inherit lyrics, timing, or duration.
+  writeFileSync(original.path, 'x'.repeat(original.size))
+  utimesSync(original.path, 1640000002, 1640000002)
+  assert.deepEqual((await scanLocalLibrary(f.library, f.music)).issues, [])
+  const other = f.library.getTrackDetail(original.id)
+  assert.equal(other.size, original.size)
+  assert.equal(other.md5, null)
+  assert.equal(other.soniox, undefined)
+  assert(!other.localLyrics)
+  assert.equal(other.durationSec, null)
+  assert.equal(f.library.enrichmentTargets(false, true).length, 1)
+})
+
+test('same-path clip replacement requires a longer decoded song and respects exclusions', async t => {
+  const f = localFixture(t)
+  const items = ['full', 'retag', 'same', 'manual', 'instrumental', 'unknown', 'damaged', 'saved', 'unchecked', 'cleared', 'other']
+  for (const name of items) {
+    const before = makeSong(f, name, { durationSec: 30,
+      audioIssue: name === 'other' ? undefined : name === 'full' ? 'shortened' : 'preview' })
+    if (name === 'manual') await f.library.editTrack(before.id, { title: name, artist: 'Test', kind: 'instrumental' })
+    if (name === 'cleared') await f.library.editTrack(before.id, { title: name, artist: 'Test', lyrics: null })
+    f.db.prepare('UPDATE tracks SET created_at=1 WHERE id=?').run(before.id)
+    if (name === 'same') {
+      f.db.prepare('UPDATE tracks SET is_deleted=1 WHERE id=?').run(before.id)
+      f.library.upsertLocalTracksBatch([{ path: before.path, size: before.size, modifiedAt: before.modifiedAt }])
+      continue
+    }
+    f.add(name, 'new version of ' + name + ' with different bytes')
+    const target = f.library.enrichmentTargets(false).find(r => r.id === before.id)
+    assert(f.library.applyEnrichment(target, { ...checkSong, durationSec: name === 'retag' ? 30.1 : 190,
+      evidence: { decoded: name !== 'unchecked', clipReplacement: { at: Date.now(), seconds: 1 } },
+      kind: ['instrumental','unknown'].includes(name) ? name : 'song',
+      audioIssue: name === 'damaged' ? 'damaged' : undefined,
+      lyrics: name === 'saved' ? 'already present' : undefined }))
+    if (name === 'manual') assert.equal(f.library.getTrackDetail(before.id).kind, 'instrumental')
+  }
+  assert.deepEqual(f.library.transcriptionTargets(2).map(r => r.path), [join(f.music, 'full.mp3')])
+})
+
 function dirnameFor(f) { return realpathSync(join(f.music, '..')) }
 
 test('Only private receipts for the expected bytes can be attached, and old drafts remain separate', async t => {

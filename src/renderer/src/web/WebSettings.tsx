@@ -144,7 +144,7 @@ export default function WebSettings({ api, auto }: {
       <section className="web-settings-section" aria-labelledby="web-lyric-setting-title">
         <div className="web-settings-section-heading">
           <div><h2 id="web-lyric-setting-title">新歌自动转录歌词</h2>
-            <p>仅用 Soniox 处理新入库、音频正常且没有歌词的歌曲。跳过纯音乐和待判断的曲目。</p></div>
+            <p>Soniox 只转录缺歌词、音频正常的新歌。用长版替换同路径的试听或残缺片段后，也会自动检查。</p></div>
           <button type="button" role="switch" className="web-auto-toggle" data-testid="soniox-toggle"
             aria-label="新歌自动转录歌词" aria-checked={!!lyrics?.automatic}
             disabled={lyricBusy || !lyrics?.configured} onClick={() => void updateLyrics(!lyrics?.automatic)}>

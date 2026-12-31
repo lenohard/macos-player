@@ -189,6 +189,13 @@ export interface LocalTracksBatchResult {
   restored: Track[]
 }
 
+export interface ScannedLocalFile {
+  path: string
+  size: number
+  modifiedAt: number
+  verifiedMd5?: string
+}
+
 /** 曲目列表排序：默认按标题；`newest` 按入库时间倒序（网页「所有歌曲」）。 */
 export type TrackListOrder = 'title' | 'newest' | 'random'
 
@@ -751,7 +758,14 @@ export class LibraryService {
     return rows.map(rowToTrack)
   }
 
-  upsertLocalTracksBatch(files: { path: string; size: number; modifiedAt: number }[]): LocalTracksBatchResult {
+  /** Previous versions are hints only. The transaction rechecks the actual row. */
+  localScanVersions(): Map<string, { size: number; modifiedAt: number }> {
+    const rows = this.db.prepare(`SELECT path, size, modified_at AS modifiedAt FROM tracks
+      WHERE source_id = 'local' AND size > 0 AND length(md5) = 32`).all() as unknown as ScannedLocalFile[]
+    return new Map(rows.map(row => [row.path, row]))
+  }
+
+  upsertLocalTracksBatch(files: ScannedLocalFile[]): LocalTracksBatchResult {
     const result: LocalTracksBatchResult = { added: [], restored: [] }
     runInTransaction(this.db, () => {
       for (const file of files) {
@@ -767,7 +781,7 @@ export class LibraryService {
     return this.writeLocalTrack(filePath).track
   }
 
-  private writeLocalTrack(filePath: string, file?: { size: number; modifiedAt: number }): LocalTrackWriteResult {
+  private writeLocalTrack(filePath: string, file?: ScannedLocalFile): LocalTrackWriteResult {
     const now = Date.now()
     const title = basename(filePath, extname(filePath))
     const existing = this.db.prepare(`
@@ -788,10 +802,39 @@ export class LibraryService {
       if (file && file.size === existing.size && file.modifiedAt === existing.modified_at && existing.is_deleted === 0) {
         return { track: rowToTrack(existing), status: 'unchanged' }
       }
+      // Restoring the exact same bytes may give a file a new timestamp. Move both
+      // sides of the version join together, keeping annotations and paid lyrics.
+      if (file?.verifiedMd5 && file.size === existing.size && file.verifiedMd5 === existing.md5 &&
+          file.modifiedAt !== existing.modified_at) {
+        this.db.prepare(`UPDATE track_enrichment SET modified_at = ?, has_draft = 0
+          WHERE track_id = ? AND size = ? AND modified_at = ?`)
+          .run(file.modifiedAt, existing.id, existing.size, existing.modified_at)
+        this.db.prepare('UPDATE tracks SET updated_at = ?, is_deleted = 0, modified_at = ? WHERE id = ?')
+          .run(now, file.modifiedAt, existing.id)
+        return { track: rowToTrack(this.getTrackRow(existing.id)!), status: existing.is_deleted ? 'restored' : 'unchanged' }
+      }
       // A replacement at the same path must not inherit automatic fields from the
       // old audio. Restore the pre-analysis values and keep independent user edits.
       if (file && (file.size !== existing.size || file.modifiedAt !== existing.modified_at)) {
+        // A purchased recording may replace a deleted preview under its original
+        // name. Keep the row's creation date, and date the new file separately.
+        // Carry the clip length across incomplete copies until analysis finishes.
+        const clip = this.db.prepare(`
+          SELECT manual_kind, CASE
+            WHEN audio_issue IN ('preview','shortened') THEN COALESCE(actual_duration, ?)
+            WHEN checked_at IS NULL OR audio_issue IS NOT NULL THEN json_extract(evidence_json, '$.clipReplacement.seconds')
+          END AS seconds FROM track_enrichment WHERE track_id = ? AND size = ? AND modified_at = ?
+        `).get(existing.duration_sec, existing.id, existing.size, existing.modified_at) as
+          { manual_kind: TrackKind | null; seconds: number | null } | undefined
         this.invalidateFileAnalysis(existing.id)
+        // Duration also belongs to the previous bytes, even for two full-length versions.
+        this.db.prepare('UPDATE tracks SET duration_sec = NULL WHERE id = ?').run(existing.id)
+        if (clip?.seconds && clip.seconds > 0) {
+          this.db.prepare(`INSERT INTO track_enrichment
+            (track_id, size, modified_at, manual_kind, evidence_json) VALUES (?, ?, ?, ?, ?)`)
+            .run(existing.id, file.size, file.modifiedAt, clip.manual_kind,
+              JSON.stringify({ clipReplacement: { at: now, seconds: clip.seconds } }))
+        }
       }
       this.db.prepare(`
         UPDATE tracks SET updated_at = ?, is_deleted = 0, size = ?, modified_at = ?, md5 = NULL WHERE id = ?
@@ -939,8 +982,12 @@ export class LibraryService {
       AND t.checked_at IS NOT NULL AND t.manual_lyrics IS NULL AND t.audio_issue IS NULL
       AND t.is_alias IS NOT 1 AND t.missing_file IS NOT 1 AND NOT COALESCE((${SAVED_LYRICS}),0)
       AND json_extract(t.evidence_json,'$.soniox') IS NULL
-      AND t.created_at >= ? ${id === undefined ? '' : 'AND t.id = ?'}
-      ORDER BY t.created_at, t.id`).all(after, ...(id === undefined ? [] : [id])) as unknown as TranscriptionTarget[]
+      AND (t.created_at >= ? OR (
+        json_extract(t.evidence_json, '$.clipReplacement.at') >= ?
+        AND json_extract(t.evidence_json, '$.decoded') = 1
+        AND COALESCE(t.actual_duration, t.duration_sec) > json_extract(t.evidence_json, '$.clipReplacement.seconds') + 3
+      )) ${id === undefined ? '' : 'AND t.id = ?'}
+      ORDER BY t.created_at, t.id`).all(after, after, ...(id === undefined ? [] : [id])) as unknown as TranscriptionTarget[]
   }
 
   /** Recheck the precise file version, overrides and competing lyrics in the commit transaction. */
@@ -1099,6 +1146,8 @@ export class LibraryService {
       !!duration && !!row.duration_sec && Math.abs(row.duration_sec - duration) < 1)
     const omitLyrics = hasOwnLyrics || (conflict && !sameRecording)
     const evidence = { ...input.evidence }
+    // Only the local scanner may authorize a replacement for automatic billing.
+    delete evidence.clipReplacement
     if (omitLyrics) delete evidence.soniox
     if (conflict && !sameRecording) delete evidence.sharedInfo
     const known = !mirror && row.enriched_source && row.enriched_source !== 'tags'
@@ -1142,7 +1191,8 @@ export class LibraryService {
           evidence_json = json_set(CASE WHEN excluded.mirror_id IS NULL AND excluded.local_lyrics IS NULL
             AND json_extract(evidence_json, '$.soniox') IS NOT NULL
             THEN json_set(excluded.evidence_json, '$.soniox', json_extract(evidence_json, '$.soniox'))
-            ELSE excluded.evidence_json END, '$.manualTiming', json_extract(evidence_json, '$.manualTiming'))`)
+            ELSE excluded.evidence_json END, '$.manualTiming', json_extract(evidence_json, '$.manualTiming'),
+              '$.clipReplacement', json_extract(evidence_json, '$.clipReplacement'))`)
         .run(row.id, row.size, row.modified_at, now, source ?? null, link, key,
           omitLyrics ? null : cleanIdentificationText(input.lyrics, mirror ? MAX_TRANSCRIPT : MAX_MANUAL_LYRICS), input.kind, input.kindSource ?? null,
           Math.max(0, Math.min(1000, Math.trunc(input.sampleCount || 0))), input.retry ? 1 : 0,

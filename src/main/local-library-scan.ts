@@ -1,8 +1,10 @@
-import { lstat, readdir, realpath } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { constants, type Stats } from 'node:fs'
+import { lstat, open, readdir, realpath } from 'node:fs/promises'
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises'
 import { canPlayWma } from './wma-playback'
-import type { LibraryService } from './library'
+import type { LibraryService, ScannedLocalFile } from './library'
 import type { LocalLibraryScanTrack } from '../shared/ipc'
 
 const AUDIO_EXTENSIONS = new Set(['.aac', '.flac', '.m4a', '.mp3', '.ogg', '.opus', '.wav'])
@@ -55,6 +57,33 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** A timestamp-only change is common after restoring a backup. Compare the
+ * actual bytes outside the SQLite transaction, and reject a concurrent copy. */
+async function checkRestoredFile(path: string, expected: Stats): Promise<string> {
+  const verify = (stat: Stats): void => {
+    if (!stat.isFile() || stat.dev !== expected.dev || stat.ino !== expected.ino ||
+        stat.size !== expected.size || stat.mtimeMs !== expected.mtimeMs || stat.ctimeMs !== expected.ctimeMs) {
+      throw new Error('核对文件时内容已改变，稍后重新扫描。')
+    }
+  }
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    verify(await file.stat())
+    const hash = createHash('md5')
+    let bytes = 0
+    for await (const chunk of file.createReadStream({ autoClose: false, end: expected.size - 1 })) {
+      hash.update(chunk)
+      bytes += chunk.length
+    }
+    if (bytes !== expected.size) throw new Error('未能完整读取文件，稍后重新扫描。')
+    verify(await file.stat())
+    verify(await lstat(path))
+    return hash.digest('hex')
+  } finally {
+    await file.close()
+  }
+}
+
 /**
  * Indexes existing audio files only; it never copies audio and never removes,
  * clears, or soft-deletes library rows. Missing/unreadable roots throw before
@@ -94,7 +123,8 @@ export async function scanLocalLibrary(
     issues: []
   }
   const queue = [rootPath]
-  const pendingTracks: { path: string; size: number; modifiedAt: number }[] = []
+  const versions = library.localScanVersions()
+  const pendingTracks: ScannedLocalFile[] = []
   let queueIndex = 0
 
   const flushTracks = (): void => {
@@ -170,9 +200,14 @@ export async function scanLocalLibrary(
             result.issues.push({ path: entryPath, operation: 'scan', message: '文件实际路径超出音乐根目录，已跳过。' })
             continue
           }
+          const file: ScannedLocalFile = { path: realFile, size: fileStat.size, modifiedAt: Math.trunc(fileStat.mtimeMs) }
+          const previous = versions.get(realFile)
+          if (previous && previous.size === file.size && previous.modifiedAt !== file.modifiedAt) {
+            file.verifiedMd5 = await checkRestoredFile(realFile, fileStat)
+          }
           result.audioFilesFound += 1
           seen.add(realFile)
-          pendingTracks.push({ path: realFile, size: fileStat.size, modifiedAt: Math.trunc(fileStat.mtimeMs) })
+          pendingTracks.push(file)
           if (pendingTracks.length === UPSERT_BATCH_SIZE) flushTracks()
         } catch (error) {
           result.issues.push({ path: entryPath, operation: 'scan', message: messageOf(error) })
