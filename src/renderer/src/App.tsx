@@ -4,6 +4,8 @@ import type {
   EnrichmentStatus,
   BaiduAuthStatus,
   BaiduImportResult,
+  CloudDeletePreview,
+  CloudDeleteRef,
   CloudEntry,
   CloudSourceId,
   LibraryRootInfo,
@@ -26,6 +28,8 @@ import AutoIdentificationReview, { UnmatchedTracks } from './web/AutoIdentificat
 import AiSearchCenter from './AiSearchCenter'
 import AiTrackPicker from './AiTrackPicker'
 import AppDialog from './AppDialog'
+import { CloudDeleteDialog, CloudFileManager, isCloud, type CloudScope } from './CloudFiles'
+import { survivingQueuePositions } from '../../shared/queue-positions'
 import useSongInfoTasks from './useSongInfoTasks'
 import PlayerBar, { type PlayerBarHandle } from './PlayerBar'
 import SearchField from './SearchField'
@@ -133,6 +137,10 @@ type CloudPanel = 'browse' | 'index'
 export default function App() {
   const [sources, setSources] = useState<LibrarySource[]>([])
   const [mainView, setMainView] = useState<MainView>({ kind: 'source', sourceId: 'all' })
+  const [management, setManagement] = useState<CloudScope | null>(null)
+  const [cloudPreview, setCloudPreview] = useState<CloudDeletePreview | null>(null)
+  const [deletedCount, setDeletedCount] = useState(0)
+  const preparingDelete = useRef(false)
   const [localTracks, setLocalTracks] = useState<Track[]>([])
   const [libraryTracks, setLibraryTracks] = useState<Track[]>([])
   const [libraryTotal, setLibraryTotal] = useState(0)
@@ -758,12 +766,74 @@ export default function App() {
     }
   }
 
+  useEffect(() => { setManagement(null) }, [mainView])
+  useEffect(() => {
+    if (!deletedCount) return
+    const timer = window.setTimeout(() => setDeletedCount(0), 4500)
+    return () => window.clearTimeout(timer)
+  }, [deletedCount])
+
+  // Both the CLI and Desktop publish only the files that the provider acknowledged.
+  useEffect(() => window.api.onCloudDeleted(files => {
+    const ids = new Set(files.map(file => file.trackId))
+    const paths = new Map(files.map(file => [file.sourceId + file.path, file]))
+    const remaining = (source: CloudSourceId) => (entry: CloudEntry) => {
+      const file = paths.get(source + entry.path)
+      return !file || file.remoteId !== entry.id || file.modifiedAt !== entry.modifiedAt || file.size !== entry.size
+    }
+    setBaiduEntries(entries => entries.filter(remaining('baidu')))
+    setWebdavEntries(entries => entries.filter(remaining('quark')))
+    setManagement(null)
+    const keep = (track: Track) => !ids.has(track.id)
+    setLibraryTracks(rows => rows.filter(keep))
+    setFavoriteTracks(rows => rows.filter(keep))
+    setPlaylistTracks(rows => rows.filter(keep))
+    if (detailTrack && !keep(detailTrack)) {
+      setDetailTrack(null)
+      setMainView(view => view.kind === 'trackDetail' ? view.returnTo : view)
+    }
+    const active = temporaryTrack ?? tracks[currentIndex]
+    if (active && !keep(active)) {
+      setPlaybackRequest(0)
+      setPlayingTrack(null)
+      setTemporaryTrack(null)
+    }
+    const positions = tracks.flatMap((track, index) => keep(track) ? [index] : [])
+    if (positions.length === tracks.length) return
+    const next = survivingQueuePositions(positions, currentIndex, playOrder)
+    setTracks(positions.map(i => tracks[i]))
+    setCurrentIndex(next.currentIndex)
+    setPlayOrder(next.playOrder)
+    if (!positions.length) {
+      queueSaveChain.current = queueSaveChain.current.catch(() => undefined)
+        .then(() => window.api.queueSave({ ...next, tracks: [], shuffle, repeatMode }))
+        .catch(() => undefined)
+    }
+  }), [tracks, currentIndex, playOrder, shuffle, repeatMode, temporaryTrack, detailTrack])
+
+  async function reviewCloudFiles(refs: CloudDeleteRef[]): Promise<void> {
+    if (preparingDelete.current || cloudPreview) return
+    preparingDelete.current = true
+    setDeletedCount(0)
+    setError(null)
+    try {
+      setCloudPreview(await window.api.cloudDeletePreview(refs))
+    } catch (reason) {
+      const detail = reason instanceof Error && reason.message.split('Error: ').pop()
+      setError({ title: '无法核对网盘文件', message: detail && /^(请|文件|只能|正在|WebDAV)/.test(detail)
+        ? detail : '请检查网盘连接并刷新当前列表后再试。' })
+    } finally {
+      preparingDelete.current = false
+    }
+  }
+
   async function showTrackContextMenu(
     track: Track,
     options: { queueIndex?: number; playlistId?: string } = {}
   ): Promise<void> {
     const action = await window.api.trackContextMenu({
       playlists: playlists.map(({ id, name }) => ({ id, name })),
+      cloudSource: isCloud(track.sourceId) ? track.sourceId : undefined,
       canRemoveFromQueue: options.queueIndex !== undefined,
       canRemoveFromPlaylist: options.playlistId !== undefined
     })
@@ -785,6 +855,8 @@ export default function App() {
       addTrackToQueue(track)
     } else if (action.type === 'showDetails') {
       openTrackDetail(track)
+    } else if (action.type === 'deleteCloudFile' && isCloud(track.sourceId)) {
+      void reviewCloudFiles([{ trackId: track.id }])
     } else if (action.type === 'removeFromQueue' && options.queueIndex !== undefined) {
       removeTrackFromQueue(options.queueIndex)
     } else if (action.type === 'removeFromPlaylist' && options.playlistId) {
@@ -1005,6 +1077,7 @@ export default function App() {
     try {
       const action = await window.api.cloudEntryContextMenu({ sourceId, entry })
       if (action?.type === 'download') await downloadCloudEntry(sourceId, entry)
+      if (action?.type === 'deleteCloudFile' && entry.deleteKey) await reviewCloudFiles([{ entryKey: entry.deleteKey }])
     } catch (reason) {
       setError(messageFrom(reason, '无法打开文件菜单'))
     }
@@ -1213,6 +1286,20 @@ export default function App() {
   const isAll = mainView.kind === 'source' && activeSourceId === 'all'
   const isPlaylistView = mainView.kind === 'playlist'
   const isFavoritesView = mainView.kind === 'favorites'
+  const managedTracks = isPlaylistView ? playlistTracks : isFavoritesView ? favoriteTracks : mainView.kind === 'queue' ? tracks : []
+  const canManage = isAll || (isBaidu && baiduStatus?.connected) || (isQuark && webdavStatus?.connected)
+    || managedTracks.some(track => isCloud(track.sourceId))
+  function startManagement(): void {
+    if (isAll || (isBaidu && baiduPanel === 'index') || (isQuark && webdavPanel === 'index')) {
+      setManagement({ kind: 'library', source: isAll ? 'cloud' : isBaidu ? 'baidu' : 'quark',
+        search: librarySearch, offset: libraryOffset, filter: isAll ? identifiedFilter : 'all', type: isAll ? kindFilter : 'all' })
+    } else if (isBaidu || isQuark) {
+      setManagement({ kind: 'directory', source: isBaidu ? 'baidu' : 'quark', path: isBaidu ? baiduPath : webdavPath,
+        entries: isBaidu ? visibleBaiduEntries : visibleWebdavEntries })
+    } else {
+      setManagement({ kind: 'tracks', tracks: managedTracks, search: isPlaylistView ? playlistSearch : '' })
+    }
+  }
   const currentTrack = temporaryTrack ?? tracks[currentIndex]
   const currentTrackId = currentTrack?.id ?? null
   const detailReturnView = mainView.kind === 'trackDetail' ? mainView.returnTo : null
@@ -1401,7 +1488,7 @@ export default function App() {
         {!detailReturnView && <header className="content-header">
           <div>
             <p className="eyebrow">
-              {mainView.kind === 'settings'
+              {management ? '网盘文件管理' : mainView.kind === 'settings'
                 ? '偏好设置'
                 : mainView.kind === 'ai' ? '发现'
                 : mainView.kind === 'queue'
@@ -1433,14 +1520,26 @@ export default function App() {
               <button type="button" className="primary-button" onClick={() => setShowTrackPicker(true)}>检索曲目</button>
             </div>
           )}
-          {isAll && (
+          {management ? (
+            <button type="button" className="quiet-button" onClick={() => setManagement(null)}>退出管理</button>
+          ) : (canManage || isBaidu || isQuark) && (
             <div className="header-actions">
-              <button className="primary-button" onClick={() => void playLibrarySelection()} disabled={!libraryTotal}>
-                {kindFilter !== 'all' || identifiedFilter !== 'all' || librarySearch.trim() ? '播放结果' : '全部播放'}
-              </button>
-              <button className="quiet-button" onClick={() => void playLibrarySelection(true)} disabled={!libraryTotal}>
-                {libraryTotal > 20 ? '随机 20 首' : '随机播放'}
-              </button>
+              {isAll && <>
+                <button className="primary-button" onClick={() => void playLibrarySelection()} disabled={!libraryTotal}>
+                  {kindFilter !== 'all' || identifiedFilter !== 'all' || librarySearch.trim() ? '播放结果' : '全部播放'}
+                </button>
+                <button className="quiet-button" onClick={() => void playLibrarySelection(true)} disabled={!libraryTotal}>
+                  {libraryTotal > 20 ? '随机 20 首' : '随机播放'}
+                </button>
+              </>}
+              {canManage && <button type="button" className="quiet-button cloud-trigger" onClick={startManagement}
+                disabled={isBaiduBusy || isWebdavBusy || syncProgress?.phase === 'scanning'}>
+                <MusicGlyph name="select" size={16}/>管理网盘文件
+              </button>}
+              {(isBaidu || isQuark) && <button className="quiet-button" onClick={() => {
+                setSettingsSection('connections')
+                setMainView({ kind: 'settings' })
+              }}>连接设置</button>}
             </div>
           )}
           {isLocal && (
@@ -1448,18 +1547,6 @@ export default function App() {
               <span aria-hidden="true">＋</span>
               {isChoosing ? '正在选择…' : '选择音乐'}
             </button>
-          )}
-          {isBaidu && (
-            <button className="quiet-button" onClick={() => {
-              setSettingsSection('connections')
-              setMainView({ kind: 'settings' })
-            }}>连接设置</button>
-          )}
-          {isQuark && (
-            <button className="quiet-button" onClick={() => {
-              setSettingsSection('connections')
-              setMainView({ kind: 'settings' })
-            }}>连接设置</button>
           )}
         </header>}
 
@@ -1476,7 +1563,8 @@ export default function App() {
           </div>
         )}
 
-        <section className="library-content" key={mainView.kind === 'source' ? mainView.sourceId : mainView.kind === 'playlist' ? mainView.playlistId : mainView.kind}>
+        <section className="library-content" key={management ? 'cloud-manage' : mainView.kind === 'source' ? mainView.sourceId : mainView.kind === 'playlist' ? mainView.playlistId : mainView.kind}>
+          {management ? <CloudFileManager scope={management} review={reviewCloudFiles}/> : <>
           {mainView.kind === 'ai' && <section className="music-center">
             <MusicViews overview={overviewVisible} running={runningAiTasks.length} setOverview={value =>
               setMainView(value ? { kind: 'ai' } : { kind: 'ai', history: runningAiTasks.length === 0 })} />
@@ -1529,6 +1617,7 @@ export default function App() {
           {detailReturnView && detailTrack && (
             <TrackDetail key={detailTrack.id} navigation={browse.navigation}
               track={detailTrack}
+              onDelete={isCloud(detailTrack.sourceId) ? () => void reviewCloudFiles([{ trackId: detailTrack.id }]) : undefined}
               tasks={aiTasks}
               onRefreshTasks={refreshAiTasks}
               onReviewPending={!detailTrack.identified ? reviewTrack(detailTrack.id) : undefined}
@@ -1740,6 +1829,7 @@ export default function App() {
                 {favoriteTracks.map((track, rowIndex) => (
                   <div
                     key={track.id}
+                    onContextMenu={event => { event.preventDefault(); void showTrackContextMenu(track) }}
                     className={`track-row ${track.id === currentTrackId ? 'selected' : ''}`}
                     role="row"
                     tabIndex={0}
@@ -2243,8 +2333,16 @@ export default function App() {
               )}
             </div>
           )}
+          </>}
         </section>
       </main>
+
+      {cloudPreview && <CloudDeleteDialog preview={cloudPreview} close={count => {
+        setCloudPreview(null)
+        if (count) setDeletedCount(count)
+      }}/>}
+      {!!deletedCount && !error && <div className="notice-toast"><ActionNotice tone="success"
+        title={'已删除 ' + deletedCount + ' 个网盘文件'} onDismiss={() => setDeletedCount(0)}/></div>}
 
       {showSyncResult && lastSyncResult && (
         <AppDialog title="音乐库同步详情" onClose={() => setShowSyncResult(false)}>

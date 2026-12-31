@@ -9,14 +9,18 @@ import {
 } from 'electron'
 import { readFileSync, writeFileSync } from 'fs'
 import { basename, extname, join } from 'path'
+import { pathToFileURL } from 'node:url'
 import {
   IPC_CHANNELS,
+  CLOUD_DELETED_CHANNEL,
+  CLOUD_DELETE_PROGRESS_CHANNEL,
   LIBRARY_CHANGED_CHANNEL,
   OPEN_SETTINGS_CHANNEL,
   SONG_INFO_TASKS_CHANGED_CHANNEL,
   SYNC_PROGRESS_CHANNEL,
   UPDATE_STATUS_CHANNEL,
   type CloudDownloadRequest,
+  type CloudDeleteRef,
   type CloudEntry,
   type CloudEntryContextMenuAction,
   type LibraryExportData,
@@ -43,6 +47,7 @@ import { openLibraryDatabase } from './library-db'
 import { LibraryService, rowToTrack } from './library'
 import { streamTrack } from './track-stream'
 import { WebDAVService } from './webdav'
+import { CloudDeletion } from './cloud-delete'
 import { syncWebDAVDirectory, resyncWebDAVDirectory } from './webdav-sync'
 import { SongInfoService } from './song-info'
 import { downloadTrack } from './download'
@@ -96,6 +101,30 @@ const appUpdater = new AppUpdater(emitUpdateStatus)
 function getLibrary(): LibraryService {
   if (!library) library = new LibraryService(openLibraryDatabase())
   return library
+}
+
+let cloudDeletion: CloudDeletion | undefined
+function cloudFiles(): CloudDeletion {
+  return cloudDeletion ??= new CloudDeletion(getLibrary(), { baidu: baiduService, quark: webdavService }, {
+    progress: progress => {
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+        mainWindow.webContents.send(CLOUD_DELETE_PROGRESS_CHANNEL, progress)
+      }
+    },
+    deleted: files => {
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+        mainWindow.webContents.send(CLOUD_DELETED_CHANNEL, files)
+      }
+      notifyLibraryChanged()
+    }
+  })
+}
+
+function requireDesktop(event: Electron.IpcMainInvokeEvent): void {
+  const source = process.env.ELECTRON_RENDERER_URL || pathToFileURL(join(__dirname, '../renderer/index.html')).href
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents ||
+      event.senderFrame !== mainWindow.webContents.mainFrame ||
+      event.senderFrame.url.split('#')[0] !== new URL(source).href.split('#')[0]) throw new Error('请在 Corner 桌面端操作。')
 }
 
 let songInfoService: SongInfoService | null = null
@@ -265,17 +294,37 @@ ipcMain.handle(IPC_CHANNELS.openLocalTracks, async (): Promise<Track[]> => {
 
 ipcMain.handle(
   IPC_CHANNELS.cloudEntryContextMenu,
-  (event, _request: CloudDownloadRequest) =>
+  (event, request: CloudDownloadRequest) =>
     new Promise<CloudEntryContextMenuAction | null>(resolve => {
       let selected: CloudEntryContextMenuAction | null = null
       Menu.buildFromTemplate([
-        { label: '直接下载到本机', click: () => { selected = { type: 'download' } } }
+        { label: '直接下载到本机', click: () => { selected = { type: 'download' } } },
+        { type: 'separator' },
+        { label: '删除网盘文件…', enabled: !!request.entry.deleteKey && !request.entry.isDirectory,
+          click: () => { selected = { type: 'deleteCloudFile' } } }
       ]).popup({
         window: BrowserWindow.fromWebContents(event.sender) ?? undefined,
         callback: () => resolve(selected)
       })
     })
 )
+
+ipcMain.handle(IPC_CHANNELS.cloudFileRows, (event, ids: string[]) => {
+  requireDesktop(event)
+  return getLibrary().cloudFileRows(ids)
+})
+ipcMain.handle(IPC_CHANNELS.cloudDeletePreview, (event, refs: CloudDeleteRef[]) => {
+  requireDesktop(event)
+  return cloudFiles().preview(refs, 'desktop')
+})
+ipcMain.handle(IPC_CHANNELS.cloudDeleteConfirm, (event, ticket: string) => {
+  requireDesktop(event)
+  return cloudFiles().confirm(ticket, 'desktop')
+})
+ipcMain.handle(IPC_CHANNELS.cloudDeleteCancel, (event, ticket: string) => {
+  requireDesktop(event)
+  cloudFiles().cancel(ticket)
+})
 
 ipcMain.handle(IPC_CHANNELS.cloudDownload, async (event, request: CloudDownloadRequest): Promise<string | null> => {
   if (request.entry.isDirectory) throw new Error('文件夹不能下载。')
@@ -304,33 +353,38 @@ ipcMain.handle(IPC_CHANNELS.cloudDownload, async (event, request: CloudDownloadR
 ipcMain.handle(IPC_CHANNELS.webdavGetStatus, async () => {
   try { return await webdavService.testConnection() } catch { return webdavService.getStatus() }
 })
-ipcMain.handle(IPC_CHANNELS.webdavDisconnect, () => webdavService.disconnect())
+ipcMain.handle(IPC_CHANNELS.webdavDisconnect, () => cloudFiles().exclusive(() => webdavService.disconnect(), 'quark'))
 
 ipcMain.handle(IPC_CHANNELS.webdavSaveConfig, async (_event, config) => {
-  webdavService.saveConfig(config)
+  await cloudFiles().exclusive(() => webdavService.saveConfig(config), 'quark')
   try { return await webdavService.testConnection() } catch { return webdavService.getStatus() }
 })
-ipcMain.handle(IPC_CHANNELS.webdavListDirectory, (_event, path: string) => webdavService.listDirectory(path))
+ipcMain.handle(IPC_CHANNELS.webdavListDirectory, (_event, path: string) =>
+  cloudFiles().list('quark', () => webdavService.listDirectory(path)))
 ipcMain.handle(IPC_CHANNELS.webdavCreateTrack, (_event, entry: CloudEntry): Track => {
   if (entry.isDirectory) throw new Error('文件夹不能播放。')
+  cloudFiles().checkOpen('quark', entry)
   const { trackId } = getLibrary().upsertCloudTrack('quark', entry, Date.now()); const row = getLibrary().getTrackRow(trackId)
   if (!row) throw new Error('无法创建播放条目。')
   return rowToTrack(row)
 })
-ipcMain.handle(IPC_CHANNELS.webdavImportDirectory, (_event, root: string, name: string) => syncWebDAVDirectory(webdavService,getLibrary(),root,name,emitSyncProgress))
-ipcMain.handle(IPC_CHANNELS.webdavResyncDirectory, (_event, root: string) => resyncWebDAVDirectory(webdavService,getLibrary(),root,emitSyncProgress))
+ipcMain.handle(IPC_CHANNELS.webdavImportDirectory, (_event, root: string, name: string) =>
+  cloudFiles().exclusive(() => syncWebDAVDirectory(webdavService, getLibrary(), root, name, emitSyncProgress)))
+ipcMain.handle(IPC_CHANNELS.webdavResyncDirectory, (_event, root: string) =>
+  cloudFiles().exclusive(() => resyncWebDAVDirectory(webdavService, getLibrary(), root, emitSyncProgress)))
 ipcMain.handle(IPC_CHANNELS.webdavListRoots, () => getLibrary().listLibraryRoots('quark').map(root => ({id:root.id,sourceId:root.source_id,rootPath:root.root_path,playlistId:root.playlist_id,lastSyncAt:root.last_sync_at,lastSyncStatus:root.last_sync_status})))
 
 
-ipcMain.handle(IPC_CHANNELS.baiduLogin, () => baiduService.login(mainWindow))
-ipcMain.handle(IPC_CHANNELS.baiduLogout, () => baiduService.logout())
+ipcMain.handle(IPC_CHANNELS.baiduLogin, () => cloudFiles().exclusive(() => baiduService.login(mainWindow), 'baidu'))
+ipcMain.handle(IPC_CHANNELS.baiduLogout, () => cloudFiles().exclusive(() => baiduService.logout(), 'baidu'))
 ipcMain.handle(IPC_CHANNELS.baiduGetStatus, () => baiduService.getStatus())
 ipcMain.handle(
   IPC_CHANNELS.baiduListDirectory,
-  (_event, path: string) => baiduService.listDirectory(path)
+  (_event, path: string) => cloudFiles().list('baidu', () => baiduService.listDirectory(path))
 )
 ipcMain.handle(IPC_CHANNELS.baiduCreateTrack, (_event, entry: CloudEntry): Track => {
   if (entry.isDirectory) throw new Error('文件夹不能播放。')
+  cloudFiles().checkOpen('baidu', entry)
   const syncToken = Date.now()
   const { trackId } = getLibrary().upsertBaiduTrack(entry, syncToken)
   const row = getLibrary().getTrackRow(trackId)
@@ -341,14 +395,14 @@ ipcMain.handle(IPC_CHANNELS.baiduCreateTrack, (_event, entry: CloudEntry): Track
 ipcMain.handle(
   IPC_CHANNELS.baiduImportDirectory,
   async (_event, rootPath: string, playlistName: string) =>
-    syncBaiduDirectory(baiduService, getLibrary(), rootPath, playlistName, emitSyncProgress)
+    cloudFiles().exclusive(() => syncBaiduDirectory(baiduService, getLibrary(), rootPath, playlistName, emitSyncProgress))
       .then(result => { void getSharedIdentification().metadata?.sync(true); return result })
 )
 
 ipcMain.handle(
   IPC_CHANNELS.baiduResyncDirectory,
   async (_event, rootPath: string) =>
-    resyncBaiduDirectory(baiduService, getLibrary(), rootPath, emitSyncProgress)
+    cloudFiles().exclusive(() => resyncBaiduDirectory(baiduService, getLibrary(), rootPath, emitSyncProgress))
       .then(result => { void getSharedIdentification().metadata?.sync(true); return result })
 )
 
@@ -453,6 +507,9 @@ ipcMain.handle(IPC_CHANNELS.trackContextMenu, (event, request: TrackContextMenuR
         template.push({ label: '从此歌单移除', click: choose({ type: 'removeFromPlaylist' }) })
       }
     }
+    if (request.cloudSource === 'baidu' || request.cloudSource === 'quark') {
+      template.push({ type: 'separator' }, { label: '删除网盘文件…', click: choose({ type: 'deleteCloudFile' }) })
+    }
     Menu.buildFromTemplate(template).popup({
       window: BrowserWindow.fromWebContents(event.sender) ?? undefined,
       callback: () => resolve(selected)
@@ -544,15 +601,16 @@ app.whenReady().then(() => {
       webdav: webdavService,
       desktop: {
         sendCommand: command => desktopPlayback.send(command),
+        cloudDeletion: cloudFiles(),
         async resyncLibrary(rootPath) {
           const normalized = rootPath.replace(/\/+$/, '') || '/'
           if (desktopLibrary.listLibraryRoots('baidu').some(root => root.root_path === normalized)) {
-            const result = await resyncBaiduDirectory(baiduService, desktopLibrary, normalized, emitSyncProgress)
+            const result = await cloudFiles().exclusive(() => resyncBaiduDirectory(baiduService, desktopLibrary, normalized, emitSyncProgress))
             void getSharedIdentification().metadata?.sync(true)
             return result
           }
           if (desktopLibrary.listLibraryRoots('quark').some(root => root.root_path === normalized)) {
-            return resyncWebDAVDirectory(webdavService, desktopLibrary, normalized, emitSyncProgress)
+            return cloudFiles().exclusive(() => resyncWebDAVDirectory(webdavService, desktopLibrary, normalized, emitSyncProgress))
           }
           throw new Error('该目录尚未导入，请先执行导入。')
         },

@@ -1,7 +1,9 @@
 import { net, safeStorage } from 'electron'
 import { join } from 'path'
 import { readFileSync, writeFileSync, mkdirSync } from 'fs'
-import type { CloudEntry, WebDAVConfig, WebDAVStatus } from '../shared/ipc'
+import type { CloudDeleteFile, CloudEntry, WebDAVConfig, WebDAVStatus } from '../shared/ipc'
+import type { DeleteOutcome } from './cloud-delete'
+import { davEntries, davUrl, deleteDavFile } from './webdav-files'
 import { downloadResponseToFile } from './media-net'
 import { getDataDir } from './data-path'
 
@@ -20,31 +22,10 @@ function baseUrl(): string {
   const value = load()?.url.trim() || ''
   return value.replace(/\/+$/, '')
 }
-function basePath(): string {
-  try { return new URL(`${baseUrl()}/`).pathname.replace(/\/+$/, '') || '/' } catch { return '/' }
-}
-function hrefPath(href: string): string {
-  try {
-    const pathname = decodeURIComponent(new URL(href, `${baseUrl()}/`).pathname)
-    const prefix = basePath()
-    if (prefix !== '/' && (pathname === prefix || pathname.startsWith(`${prefix}/`))) {
-      return pathname.slice(prefix.length) || '/'
-    }
-    return pathname
-  } catch { return href }
-}
-function joinPath(path: string): string {
-  const clean = path.startsWith('/') ? path : `/${path}`
-  return `${baseUrl()}${clean === '/' ? '/' : clean}`
-}
 function headers(): Headers {
   const c = load(); const h = new Headers()
   if (c?.username) h.set('Authorization', `Basic ${Buffer.from(`${c.username}:${c.password}`).toString('base64')}`)
   return h
-}
-function xmlText(block: string, tag: string): string {
-  const match = block.match(new RegExp(`<[^>]*${tag}[^>]*>([\\s\\S]*?)</[^>]*${tag}>`, 'i'))
-  return match ? match[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').trim() : ''
 }
 export class WebDAVService {
   getStatus(): WebDAVStatus {
@@ -55,6 +36,7 @@ export class WebDAVService {
     let parsed: URL
     try { parsed = new URL(url) } catch { throw new Error('WebDAV URL 无效。') }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('WebDAV URL 必须使用 HTTP(S)。')
+    davUrl(url, '/')
     const previous = load()
     const password = next.password || previous?.password || ''
     config = { url, username: next.username.trim(), password }
@@ -72,7 +54,7 @@ export class WebDAVService {
     const h = headers()
     if (method === 'PROPFIND') h.set('Depth', '1')
     Object.entries(extra || {}).forEach(([k,v]) => h.set(k, String(v)))
-    const response = await net.fetch(joinPath(path), { method, headers: h, signal })
+    const response = await net.fetch(davUrl(baseUrl(), path), { method, headers: h, signal })
     // 207 = multistatus (PROPFIND), 416 = range not satisfiable (media seek); both are valid responses.
     if (!response.ok && response.status !== 207 && response.status !== 416) {
       throw new Error(`WebDAV 请求失败 (${response.status})`)
@@ -83,16 +65,26 @@ export class WebDAVService {
     await this.request('/', 'PROPFIND'); return { ...this.getStatus(), connected: true }
   }
   async listDirectory(path: string): Promise<CloudEntry[]> {
-    const response = await this.request(path || '/', 'PROPFIND'); const xml = await response.text(); const result: CloudEntry[] = []
-    for (const block of xml.match(/<[^>]*response[\s\S]*?<\/[^>]*response>/gi) || []) {
-      const href = xmlText(block, 'href'); const itemPath = hrefPath(href); if (itemPath.replace(/\/+$/, '') === (path || '/').replace(/\/+$/, '')) continue
-      const resource = xmlText(block, 'resourcetype'); const isDirectory = /collection/i.test(resource)
-      const name = decodeURIComponent(itemPath.split('/').filter(Boolean).pop() || '')
-      const size = Number(xmlText(block, 'getcontentlength')) || 0
-      const modified = Date.parse(xmlText(block, 'getlastmodified')) || 0
-      result.push({ id: itemPath, name, path: itemPath, isDirectory, size, modifiedAt: modified })
+    const base = baseUrl()
+    const username = load()?.username
+    const response = await this.request(path || '/', 'PROPFIND')
+    const parent = path.replace(/\/+$/, '') || '/'
+    const children = davEntries(base, await response.text(), username).filter(item => item.path !== parent)
+    if (children.some(item => (item.path.slice(0, item.path.lastIndexOf('/')) || '/') !== parent || !item.name)
+      || new Set(children.map(item => item.path)).size !== children.length) {
+      throw new Error('WebDAV 目录包含重复或越界的文件，请检查挂载路径。')
     }
-    return result
+    return children
+  }
+  deleteHost(): string {
+    if (!baseUrl()) throw new Error('请先连接 WebDAV。')
+    return new URL(davUrl(baseUrl(), '/')).host
+  }
+  async deleteFiles(files: CloudDeleteFile[]): Promise<DeleteOutcome[]> {
+    const base = baseUrl()
+    const auth = headers()
+    const username = load()?.username
+    return Promise.all(files.map(file => deleteDavFile(file, base, auth, (url, options) => net.fetch(url, options), username)))
   }
   async stream(path: string, request: Request): Promise<Response> {
     const range = request.headers.get('Range')

@@ -1,6 +1,8 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import {
   IPC_CHANNELS,
+  CLOUD_DELETED_CHANNEL,
+  CLOUD_DELETE_PROGRESS_CHANNEL,
   LIBRARY_CHANGED_CHANNEL,
   OPEN_SETTINGS_CHANNEL,
   PLAYBACK_REMOTE_COMMAND_CHANNEL,
@@ -13,6 +15,8 @@ import {
   type BaiduAuthStatus,
   type BaiduImportResult,
   type CloudDownloadRequest,
+  type CloudDeleteFile,
+  type CloudDeleteProgress,
   type CloudEntryContextMenuAction,
   type CloudEntry,
   type IPCApi,
@@ -70,6 +74,20 @@ const api: IPCApi = {
     ipcRenderer.invoke(IPC_CHANNELS.cloudEntryContextMenu, request),
   cloudDownload: (request: CloudDownloadRequest): Promise<string | null> =>
     ipcRenderer.invoke(IPC_CHANNELS.cloudDownload, request),
+  cloudFileRows: ids => ipcRenderer.invoke(IPC_CHANNELS.cloudFileRows, ids),
+  cloudDeletePreview: refs => ipcRenderer.invoke(IPC_CHANNELS.cloudDeletePreview, refs),
+  cloudDeleteConfirm: ticket => ipcRenderer.invoke(IPC_CHANNELS.cloudDeleteConfirm, ticket),
+  cloudDeleteCancel: ticket => ipcRenderer.invoke(IPC_CHANNELS.cloudDeleteCancel, ticket),
+  onCloudDeleted: listener => {
+    const handler = (_event: Electron.IpcRendererEvent, files: CloudDeleteFile[]) => listener(files)
+    ipcRenderer.on(CLOUD_DELETED_CHANNEL, handler)
+    return () => ipcRenderer.removeListener(CLOUD_DELETED_CHANNEL, handler)
+  },
+  onCloudDeleteProgress: listener => {
+    const handler = (_event: Electron.IpcRendererEvent, progress: CloudDeleteProgress) => listener(progress)
+    ipcRenderer.on(CLOUD_DELETE_PROGRESS_CHANNEL, handler)
+    return () => ipcRenderer.removeListener(CLOUD_DELETE_PROGRESS_CHANNEL, handler)
+  },
   baiduCreateTrack: (entry: CloudEntry): Promise<Track> =>
     ipcRenderer.invoke(IPC_CHANNELS.baiduCreateTrack, entry),
   baiduImportDirectory: (rootPath: string, playlistName: string): Promise<BaiduImportResult> =>

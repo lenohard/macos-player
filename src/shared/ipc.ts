@@ -15,6 +15,10 @@ export const IPC_CHANNELS = {
   baiduListDirectory: 'baidu:listDirectory',
   cloudEntryContextMenu: 'cloud:entryContextMenu',
   cloudDownload: 'cloud:download',
+  cloudFileRows: 'cloud:fileRows',
+  cloudDeletePreview: 'cloud:deletePreview',
+  cloudDeleteConfirm: 'cloud:deleteConfirm',
+  cloudDeleteCancel: 'cloud:deleteCancel',
   baiduCreateTrack: 'baidu:createTrack',
   baiduImportDirectory: 'baidu:importDirectory',
   baiduResyncDirectory: 'baidu:resyncDirectory',
@@ -81,6 +85,8 @@ export const OPEN_SETTINGS_CHANNEL = 'app:openSettings'
 export const SYNC_PROGRESS_CHANNEL = 'library:syncProgress'
 export const SONG_INFO_TASKS_CHANGED_CHANNEL = 'songInfo:tasksChanged'
 export const LIBRARY_CHANGED_CHANNEL = 'library:changed'
+export const CLOUD_DELETED_CHANNEL = 'cloud:deleted'
+export const CLOUD_DELETE_PROGRESS_CHANNEL = 'cloud:deleteProgress'
 export const UPDATE_STATUS_CHANNEL = 'update:status'
 
 export type RemoteCommand = (
@@ -372,6 +378,9 @@ export interface CloudEntry {
   size: number
   modifiedAt: number
   md5?: string
+  etag?: string
+  /** Only present on audio files from the current Desktop directory listing. */
+  deleteKey?: string
 }
 
 export type CloudSourceId = 'baidu' | 'quark'
@@ -381,7 +390,49 @@ export interface CloudDownloadRequest {
   entry: CloudEntry
 }
 
-export type CloudEntryContextMenuAction = { type: 'download' }
+export type CloudEntryContextMenuAction = { type: 'download' | 'deleteCloudFile' }
+
+export const CLOUD_DELETE_LIMIT = 500
+export interface CloudFileRow {
+  trackId: string
+  path: string
+  size: number
+}
+export type CloudDeleteRef = { trackId: string } | { entryKey: string }
+export interface CloudDeleteFile {
+  sourceId: CloudSourceId
+  trackId: string | null
+  remoteId: string
+  path: string
+  title: string
+  artist: string | null
+  size: number
+  modifiedAt: number
+  md5?: string
+  etag?: string
+}
+export interface CloudDeletePreview {
+  ticket: string
+  expiresAt: number
+  files: CloudDeleteFile[]
+  webdavHost?: string
+}
+export interface CloudDeleteProgress {
+  ticket: string
+  completed: number
+  total: number
+  canStop: boolean
+}
+export interface CloudDeleteFailure {
+  file: CloudDeleteFile
+  message: string
+  uncertain?: boolean
+}
+export interface CloudDeleteResult {
+  deleted: CloudDeleteFile[]
+  failed: CloudDeleteFailure[]
+  skipped: CloudDeleteFile[]
+}
 
 /** 备份文件中的曲目引用：跨机器稳定身份 = (sourceId, path)。 */
 export interface ExportedTrackRef {
@@ -519,9 +570,11 @@ export interface TrackContextMenuRequest {
   playlists: Array<Pick<PlaylistSummary, 'id' | 'name'>>
   canRemoveFromQueue: boolean
   canRemoveFromPlaylist: boolean
+  cloudSource?: CloudSourceId
 }
 
 export type TrackContextMenuAction =
+  | { type: 'deleteCloudFile' }
   | { type: 'play' | 'playNext' | 'addToQueue' | 'showDetails' | 'removeFromQueue' | 'removeFromPlaylist' }
   | { type: 'addToPlaylist'; playlistId: string }
 
@@ -630,6 +683,12 @@ export interface IPCApi {
   baiduListDirectory(path: string): Promise<CloudEntry[]>
   cloudEntryContextMenu(request: CloudDownloadRequest): Promise<CloudEntryContextMenuAction | null>
   cloudDownload(request: CloudDownloadRequest): Promise<string | null>
+  cloudFileRows(trackIds: string[]): Promise<CloudFileRow[]>
+  cloudDeletePreview(refs: CloudDeleteRef[]): Promise<CloudDeletePreview>
+  cloudDeleteConfirm(ticket: string): Promise<CloudDeleteResult>
+  cloudDeleteCancel(ticket: string): Promise<void>
+  onCloudDeleted(listener: (files: CloudDeleteFile[]) => void): () => void
+  onCloudDeleteProgress(listener: (progress: CloudDeleteProgress) => void): () => void
   baiduCreateTrack(entry: CloudEntry): Promise<Track>
   baiduImportDirectory(rootPath: string, playlistName: string): Promise<BaiduImportResult>
   baiduResyncDirectory(rootPath: string): Promise<BaiduImportResult>

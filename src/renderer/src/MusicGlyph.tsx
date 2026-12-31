@@ -1,4 +1,6 @@
 const glyphs = {
+  select: 'm3 6 2 2 4-4m3 2h9M3 13l2 2 4-4m3 2h9M3 20h5m4 0h9',
+  trash: 'M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7',
   back: 'M10 5l-7 7 7 7M3 12h18',
   next: 'M9 5l7 7-7 7',
   outside: 'M7 17 18 6M7 6h11v11',

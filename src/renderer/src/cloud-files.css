@@ -1,0 +1,109 @@
+.cloud-manage {
+  width: min(100%, 980px);
+  margin-inline: auto;
+  color: var(--text);
+  font-size: 13px;
+}
+.cloud-search, .cloud-tools, .cloud-pages, .cloud-review-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.cloud-search {
+  justify-content: space-between;
+  margin: 0 0 12px;
+}
+.cloud-search > span, .cloud-filename {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.cloud-search > span { color: var(--muted); }
+.cloud-search .search-field { width: min(300px, 58%); flex: none; }
+.cloud-tools {
+  position: sticky;
+  z-index: 2;
+  top: 0;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-solid);
+}
+.cloud-pages {
+  flex-wrap: wrap;
+  min-height: 50px;
+  padding: 8px 0;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.cloud-pages > span:first-child, .cloud-count { margin-right: auto; }
+.cloud-count { font-size: 12px; color: var(--muted); }
+.cloud-page-toggle, .cloud-picked, .cloud-clear, .cloud-danger, .cloud-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 550;
+  min-height: 32px;
+  white-space: nowrap;
+  border-radius: 7px;
+}
+.cloud-picked { padding: 0 10px; color: var(--accent); background: var(--accent-soft); }
+.cloud-picked[aria-pressed="true"] { color: white; background: var(--accent); }
+.cloud-clear, .cloud-page-toggle { color: var(--muted); background: transparent; padding: 0 3px; }
+.cloud-clear:hover, .cloud-page-toggle:hover { color: var(--text); }
+.cloud-danger { padding: 0 13px; background: #bb352e; color: #fff; }
+.cloud-danger:not(:disabled):hover { background: #a82822; }
+.cloud-danger:disabled { color: var(--muted); background: var(--content-bg); }
+.cloud-tools .cloud-danger { margin-left: auto; }
+.cloud-pick-row {
+  width: 100%;
+  display: grid;
+  align-items: center;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  gap: 15px;
+  padding: 8px 14px;
+  min-height: 52px;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  text-align: left;
+  color: inherit;
+  scroll-margin-top: 74px;
+}
+.cloud-pick-row > span:last-child { color: var(--muted); font-size: 12px; text-align: right; }
+.cloud-size { display: block; margin-top: 3px; font-variant-numeric: tabular-nums; }
+.cloud-manage button:not(:disabled), .cloud-danger:not(:disabled) { cursor: pointer; }
+.cloud-pick-row:not(:disabled)[aria-checked="false"]:hover { background: var(--surface); }
+.cloud-pick-row[aria-checked="true"] { background: var(--accent-soft); }
+.cloud-pick-row:not(:disabled):hover .cloud-check { border-color: var(--accent); }
+.cloud-check {
+  width: 17px;
+  height: 17px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--faint);
+  border-radius: 5px;
+}
+[aria-checked="true"] > .cloud-check, [aria-checked="mixed"] > .cloud-check {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: white;
+}
+.app-dialog:has(.cloud-review) { width: min(550px, calc(100vw - 40px)); height: fit-content; }
+.app-dialog:has(.cloud-review) .app-dialog-body { flex: 1 1 auto; }
+.cloud-review .cloud-warning { display: flex; align-items: flex-start; gap: 11px; }
+.cloud-warning > svg { flex: none; color: var(--danger-text); }
+.cloud-review p { margin: 5px 0; color: var(--muted); line-height: 1.55; overflow-wrap: anywhere; }
+.cloud-review ul { margin: 12px 0 0; list-style: none; padding: 0; }
+.cloud-review li { border-top: 1px solid var(--border); padding: 11px 0 4px; }
+.cloud-review li + li { margin-top: 7px; }
+.cloud-review-title { justify-content: space-between; align-items: baseline; }
+.cloud-review-title strong { overflow-wrap: anywhere; }
+.cloud-review-title span { flex: none; font-size: 12px; color: var(--muted); }
+.cloud-review bdi { display: block; font-size: 12px; color: var(--muted); margin-top: 5px; user-select: text; overflow-wrap: anywhere; }
+.cloud-review li p, .cloud-review p[role="alert"] { color: var(--danger-text); }
+.cloud-review progress { accent-color: var(--accent); width: 100%; margin-top: 10px; }

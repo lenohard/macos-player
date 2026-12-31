@@ -6,6 +6,7 @@ import { rowToTrack, type LibraryService } from './library'
 import { LocalTrackFileError, validateLocalTrackFile } from './local-track-file'
 import type { EnrichmentService } from './enrichment'
 import type { TrackKindFilter } from '../shared/ipc'
+import type { CloudDeletion } from './cloud-delete'
 import type { LocalLibraryScanResult } from './local-library-scan'
 import { FingerprintError, acoustidKeySet, acoustidKeyStatus } from './acoustid'
 import { identifyMethod, identifyTrack } from './track-identification'
@@ -35,6 +36,7 @@ interface CliServerContext extends DownloadTrackDeps {
   sharedIdentification?: SharedIdentification
   sharedWeb?: SharedIdentificationWeb
   desktop?: {
+    cloudDeletion?: Pick<CloudDeletion, 'preview' | 'confirm'>
     sendCommand: (command: RemoteCommand) => Promise<boolean>
     resyncLibrary: (rootPath: string) => Promise<BaiduImportResult>
     onLibraryChanged: () => void
@@ -239,6 +241,24 @@ async function handleRequest(
 
     if (!isAuthorized(req)) {
       return jsonReply(res, 401, { error: 'Unauthorized' })
+    }
+    if (desktop?.cloudDeletion && method === 'POST' &&
+        (path === '/cloud/delete/preview' || path === '/cloud/delete/confirm')) {
+      try {
+        const body = await readJsonBody(req, 32 * 1024) as { trackIds?: string[]; ticket?: string } | null
+        if (!body || Object.keys(body).length !== 1) return jsonReply(res, 400, { error: '无效的删除请求。' })
+        if (path === '/cloud/delete/preview' && Array.isArray(body.trackIds)) {
+          const refs = body.trackIds.map(trackId => ({ trackId }))
+          return jsonReply(res, 200, desktop.cloudDeletion.preview(refs, 'cli'))
+        }
+        if (path === '/cloud/delete/confirm' && typeof body.ticket === 'string') {
+          return jsonReply(res, 200, await desktop.cloudDeletion.confirm(body.ticket, 'cli'))
+        }
+        return jsonReply(res, 400, { error: '请先预览网盘文件，再用确认码执行。' })
+      } catch (error) {
+        if (error instanceof RequestBodyTooLargeError) return jsonReply(res, 413, { error: '删除清单过长。' })
+        return jsonReply(res, 409, { error: error instanceof Error ? error.message : '无法删除网盘文件。' })
+      }
     }
     if (ctx.sharedWeb && !desktop && read && path === MATCHED_AUDIO_ROUTE) {
       const id = url.searchParams.get('id') ?? ''

@@ -549,7 +549,9 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
               </dd>
             </div>
             </dl>
-            {onDelete && <button type="button" className="quiet-button danger" onClick={onDelete}>删除本地曲目</button>}
+            {onDelete && <button type="button" className="quiet-button danger" onClick={onDelete}>
+              {track.sourceId === 'local' ? '删除本地曲目' : '删除网盘文件…'}
+            </button>}
           </section>}
 
           {selected === 'info' && <section className="record-info" aria-label="曲目资料">

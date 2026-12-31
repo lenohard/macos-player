@@ -7,7 +7,9 @@ import {
   safeStorage,
   type WebContentsWillNavigateEventParams
 } from 'electron'
-import type { BaiduAuthStatus, CloudEntry } from '../shared/ipc'
+import type { BaiduAuthStatus, CloudDeleteFile, CloudEntry } from '../shared/ipc'
+import { deleteBaiduFiles, parseBaiduJson } from './baidu-delete'
+import type { DeleteOutcome } from './cloud-delete'
 import { downloadResponseToFile, fetchWithElectronNet, isAsciiHeaderValue } from './media-net'
 import { getDataDir } from './data-path'
 
@@ -36,7 +38,7 @@ interface BaiduTokenResponse {
 }
 
 interface BaiduListEntry {
-  fs_id: number
+  fs_id: string
   path: string
   server_filename: string
   isdir: number
@@ -151,7 +153,7 @@ export class BaiduService {
       }).toString()
 
       const response = await net.fetch(url.toString())
-      const payload = await response.json() as BaiduListResponse
+      const payload = parseBaiduJson(await response.text()) as BaiduListResponse
       if (!response.ok) throw new Error(`百度网盘请求失败（HTTP ${response.status}）`)
       if (payload.errno !== 0 || !Array.isArray(payload.list)) {
         throw new Error(`百度网盘接口错误（${payload.errno ?? '未知'}）`)
@@ -174,6 +176,14 @@ export class BaiduService {
       if (left.isDirectory !== right.isDirectory) return left.isDirectory ? -1 : 1
       return left.name.localeCompare(right.name, 'zh-CN', { sensitivity: 'base' })
     })
+  }
+
+  async deleteFiles(files: CloudDeleteFile[]): Promise<DeleteOutcome[]> {
+    let token: BaiduToken
+    try { token = await this.getValidToken() } catch {
+      return files.map(() => ({ status: 'failed', message: '请重新登录百度网盘。' }))
+    }
+    return deleteBaiduFiles(files, token.accessToken, (url, options) => net.fetch(url, options))
   }
 
   async stream(path: string, request: Request): Promise<Response> {

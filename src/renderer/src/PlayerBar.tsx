@@ -168,6 +168,7 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
 
     if (!currentTrack) {
       pendingSeek.current = null
+      setPlaybackError(null)
       audio.pause()
       audio.removeAttribute('src')
       audio.load()
@@ -319,7 +320,7 @@ const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar
         }}
         onPause={() => { setIsPlaying(false); onPlayingChange(false) }}
         onEnded={handleEnded}
-        onError={() => setPlaybackError('无法播放此文件')}
+        onError={() => { if (currentTrack) setPlaybackError('无法播放此文件') }}
       />
 
       <div className="now-playing-group">

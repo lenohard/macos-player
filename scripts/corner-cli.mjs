@@ -418,6 +418,7 @@ function formatHuman(data) {
 }
 
 const WEB_UNSUPPORTED = new Map([
+  ['cloud', '网盘文件管理只能在桌面版使用'],
   ['toggle', '播放控制由浏览器播放页负责'],
   ['next', '播放控制由浏览器播放页负责'],
   ['prev', '播放控制由浏览器播放页负责'],
@@ -495,6 +496,8 @@ Desktop only (rejected when --web is given):
   corner play --random [count]            play random tracks (default 20)
   corner queue append --random <count>    append random tracks to the queue (count: 1-10)
   corner events                           stream playback events (SSE)
+  corner cloud delete <trackId> [trackId...]  preview up to 500 original cloud files, no deletion
+  corner cloud delete --confirm <ticket>     delete exactly the previewed files (ticket expires in 5 min)
   corner libraries                        list imported cloud libraries
   corner library update <rootPath>        rescan one imported library
   corner library update --all [--json]    rescan all imported cloud libraries in order
@@ -572,6 +575,34 @@ async function main() {
       case 'libraries': {
         const data = await request('/libraries')
         print(data, useJson)
+        break
+      }
+      case 'cloud': {
+        const [action, ...values] = flags
+        const usage = 'Usage: corner cloud delete <trackId> [trackId...] | corner cloud delete --confirm <ticket>'
+        const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
+        if (action !== 'delete' || !values.length) throw new Error(usage)
+        if (values[0] === '--confirm') {
+          if (values.length !== 2 || !uuid.test(values[1])) throw new Error(usage)
+          const result = await request('/cloud/delete/confirm', 'POST', { ticket: values[1] })
+          if (useJson) print(result, true)
+          else {
+            console.log(`已删除 ${result.deleted.length} 个网盘文件，${result.failed.length} 个未确认删除。`)
+            for (const { file, message } of result.failed) console.log(`${file.path} — ${message}`)
+          }
+          if (result.failed.length) process.exitCode = 1
+        } else {
+          if (!values.every(id => uuid.test(id))) throw new Error(usage)
+          const preview = await request('/cloud/delete/preview', 'POST', { trackIds: values })
+          if (useJson) print(preview, true)
+          else {
+            console.log(`待删除 ${preview.files.length} 个网盘原文件，尚未执行。其他设备也会受到影响，WebDAV 文件可能无法恢复。`)
+            for (const file of preview.files) {
+              console.log(`[${file.sourceId === 'baidu' ? '百度网盘' : 'WebDAV ' + preview.webdavHost}] ${file.path} (${file.size} B)`)
+            }
+            console.log(`核对后在 5 分钟内执行 corner cloud delete --confirm ${preview.ticket}`)
+          }
+        }
         break
       }
       case 'library': {

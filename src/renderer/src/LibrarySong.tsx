@@ -21,7 +21,7 @@ export function songLabel(track: Track): string {
     .filter(Boolean).join('，')
 }
 
-export function LibrarySong({ track, duration }: { track: Track; duration?: string }) {
+export function LibrarySong({ track, duration, filePath }: { track: Track; duration?: string; filePath?: string }) {
   const credit = [track.artist, track.album].filter(Boolean).join(' · ')
   return (
     <span className="library-song">
@@ -32,9 +32,10 @@ export function LibrarySong({ track, duration }: { track: Track; duration?: stri
           {track.kind === 'instrumental' && <span className="track-flag instrumental">纯音乐</span>}
           {track.audioIssue && <span className="track-flag excerpt">{issueLabel[track.audioIssue]}</span>}
         </span>
-        <span className="track-artist" title={credit || undefined}>
+        {(credit || !filePath) && <span className="track-artist" title={credit || undefined}>
           {credit || trackSourceLabel(track.sourceId)}{duration && ' · ' + duration}
-        </span>
+        </span>}
+        {filePath && <bdi dir="ltr" className="track-artist" title={filePath}>{filePath}</bdi>}
       </span>
     </span>
   )

@@ -4,6 +4,7 @@ import { MAX_TRANSCRIPT, parseTiming, validTiming, type Transcript } from './son
 import { basename, extname } from 'path'
 import { shell } from 'electron'
 import { trustedCoverUrl } from '../shared/cover-url'
+import { survivingQueuePositions } from '../shared/queue-positions'
 import { KIND_CLUES } from '../shared/ipc'
 import { MANUAL_COVER, hasIdentification, libraryCover, rowToTrack } from './track-summary'
 export { rowToTrack, trackPlaybackUrl } from './track-summary'
@@ -17,7 +18,10 @@ import {
 import type {
   AudioProblem,
   AudioReason,
+  CloudDeleteFile,
+  CloudFileRow,
   CloudEntry,
+  CloudSourceId,
   ExportedTrackRef,
   LibraryExportData,
   LibraryImportResult,
@@ -660,7 +664,9 @@ export class LibraryService {
     const trimmed = search.trim()
     const params: Array<string | number> = []
     let where = 'is_deleted = 0'
-    if (sourceId !== 'all') {
+    if (sourceId === 'cloud') {
+      where += " AND source_id IN ('baidu','quark') AND remote_id IS NOT NULL"
+    } else if (sourceId !== 'all') {
       where = 'source_id = ? AND is_deleted = 0'
       params.push(sourceId)
     }
@@ -1227,6 +1233,45 @@ export class LibraryService {
     `).run(title, artist, album, cover, now, now, id)
   }
 
+  /** Show filenames and sizes on the current management page, including in mixed playlists. */
+  cloudFileRows(trackIds: string[]): CloudFileRow[] {
+    if (!Array.isArray(trackIds) || !trackIds.length || trackIds.length > 100 ||
+      trackIds.some(id => typeof id !== 'string' || id.length > 100)) return []
+    return this.db.prepare(`SELECT id AS trackId, path, size FROM tracks
+      WHERE source_id IN ('baidu', 'quark') AND is_deleted = 0 AND remote_id IS NOT NULL
+        AND id IN (${trackIds.map(() => '?').join(',')})`).all(...trackIds) as unknown as CloudFileRow[]
+  }
+
+  /** Resolve only live cloud rows. Keep local paths, tokens and lyrics out of delete previews. */
+  cloudFile(ref: { trackId: string } | { sourceId: CloudSourceId; path: string }): CloudDeleteFile | null {
+    const byId = 'trackId' in ref
+    const row = this.db.prepare(`SELECT id AS trackId, source_id AS sourceId, remote_id AS remoteId,
+        path, title, artist, size, modified_at AS modifiedAt, listed_md5 AS md5
+      FROM tracks WHERE source_id IN ('baidu', 'quark') AND remote_id IS NOT NULL AND is_deleted = 0
+      AND ${byId ? 'id = ?' : 'source_id = ? AND path = ?'}`)
+      .get(...(byId ? [ref.trackId] : [ref.sourceId, ref.path])) as (CloudDeleteFile & { md5: string | null }) | undefined
+    return row ? { ...row, md5: row.md5 ?? undefined } : null
+  }
+
+  /** Only tombstone the exact version acknowledged by the provider. Keep relationships for restores. */
+  markCloudDeleted(files: CloudDeleteFile[]): Set<string> {
+    const changed = new Set<string>()
+    const mark = this.db.prepare(`UPDATE tracks SET is_deleted = 1, updated_at = ?
+      WHERE is_deleted = 0 AND source_id IN ('baidu', 'quark') AND source_id = ?
+        AND remote_id = ? AND path = ? AND size = ? AND modified_at = ? AND id = ?
+        AND (? IS NULL OR listed_md5 IS NULL OR listed_md5 = ?)`)
+    runInTransaction(this.db, () => {
+      const now = Date.now()
+      for (const file of files) {
+        if (!file.trackId) continue
+        const result = mark.run(now, file.sourceId, file.remoteId, file.path, file.size, file.modifiedAt,
+          file.trackId, file.md5 ?? null, file.md5 ?? null)
+        if (!result.changes) changed.add(file.trackId)
+      }
+    })
+    return changed
+  }
+
   async deleteLocalTrack(id: string): Promise<TrackDetail> {
     const row = this.getTrackRow(id)
     if (!row || row.source_id !== 'local') throw new Error('本地曲目不存在或已被删除。')
@@ -1531,33 +1576,13 @@ export class LibraryService {
       ORDER BY qt.position ASC
     `).all() as unknown as Array<TrackRow & { position: number }>
     const tracks = rows.map(rowToTrack)
-    const activePositions = new Map(rows.map((row, index) => [row.position, index]))
-
-    let currentIndex = -1
-    if (rows.length > 0) {
-      currentIndex = rows.findIndex(row => row.position === stateRow.current_index)
-      if (currentIndex < 0) currentIndex = rows.findIndex(row => row.position > stateRow.current_index)
-      if (currentIndex < 0) currentIndex = rows.length - 1
-    }
-
     let savedOrder: unknown = []
     try {
       savedOrder = JSON.parse(stateRow.play_order)
     } catch {
       savedOrder = []
     }
-    const playOrder: number[] = []
-    if (Array.isArray(savedOrder)) {
-      for (const value of savedOrder) {
-        if (!Number.isInteger(value)) continue
-        const activeIndex = activePositions.get(value)
-        if (activeIndex !== undefined && !playOrder.includes(activeIndex)) playOrder.push(activeIndex)
-      }
-    }
-    for (let index = 0; index < tracks.length; index += 1) {
-      if (!playOrder.includes(index)) playOrder.push(index)
-    }
-
+    const { currentIndex, playOrder } = survivingQueuePositions(rows.map(row => row.position), stateRow.current_index, savedOrder)
     return {
       tracks,
       currentIndex,
@@ -1572,7 +1597,8 @@ export class LibraryService {
   listPlaylists(): PlaylistSummary[] {
     const rows = this.db.prepare(`
       SELECT p.id, p.name, p.cover_url AS coverUrl, p.description AS description, p.updated_at AS updatedAt,
-             (SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlist_id = p.id) AS trackCount
+             (SELECT COUNT(*) FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id
+                WHERE pt.playlist_id = p.id AND t.is_deleted = 0) AS trackCount
       FROM playlists p
       ORDER BY p.updated_at DESC
     `).all() as Array<{
