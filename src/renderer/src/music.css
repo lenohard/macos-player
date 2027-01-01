@@ -133,10 +133,6 @@ span.record-art:not([class*="sleeve-"]) {
 .record-operation p, .recognition-original p { margin: 4px 0 0; font-size: 13px; color: var(--muted); line-height: 1.55; }
 .record-operation a.music-link { margin-left: 9px; font-size: 12px; min-height: 0; vertical-align: baseline; }
 .record-operation button { min-height: 34px; white-space: nowrap; }
-.record-intro {
-  margin: 0; border-bottom: 1px solid var(--border); padding: 18px 0; white-space: pre-wrap;
-  font-size: 15px; line-height: 1.82; overflow-wrap: anywhere; -webkit-user-select: text; user-select: text;
-}
 .record-facts { margin: 20px 0 8px; display: grid; gap: 12px; }
 .record-facts > div { display: grid; grid-template-columns: 90px minmax(0, 1fr); font-size: 13px; line-height: 1.65; }
 .record-facts dt { color: var(--muted); }

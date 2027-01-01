@@ -390,3 +390,58 @@ test('switching away during a slow transfer discards its late response', async t
   assert.equal(library.getTrackDetail(primary.id).localLyrics, null)
   assert.equal(existsSync(join(dir, 'catalog-client.index')), false)
 })
+
+test('a v9 publisher sees verified research after a lookup, strips private fields and ignores stale versions', t => {
+  const { db, dir, library, add } = fixture(t)
+  const pair = add()
+  const web = { ...basic, webId, revision: 5 }
+  assert.ok(library.applyCloudMetadata(pair, web, web))
+  assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE name='song_research'").get(), undefined)
+  const publisher = new CatalogLibrary(join(dir, 'library.sqlite'), '/cloud', [])
+  t.after(() => publisher.close())
+  const old = publisher.current()
+  assert.equal(old.rows.get(key).evidence.sharedInfo.research, undefined)
+  const research = { language: 'Test', label: '/Users/private/token', meaning: 'About the song', lyricSearch: 'linked',
+    sources: [
+      { url: 'https://music.apple.com/us/song/studio/123?utm_source=hidden', topic: 'recording', title: 'Public', via: 'page' },
+      { url: 'http://127.0.0.1/internal', title: 'Secret', topic: 'lyrics', via: 'search' },
+      { url: 'https://genius.com/Artist-study-lyrics', title: 'Study', topic: 'lyrics', via: 'page' }
+    ] }
+  library.upsertSongMeta({ path: pair.path, title: 'Example', source: 'baidu', model: 'test', intro: 'Research',
+    lyrics: '', lyricsBilingual: [], found: true, research })
+  const next = publisher.current()
+  assert.notEqual(next.revision, old.revision)
+  const row = next.rows.get(key)
+  assert.equal(row.evidence.sharedInfo.research.meaning, 'About the song')
+  assert.equal(row.evidence.sharedInfo.research.sources.length, 2)
+  assert.doesNotMatch(JSON.stringify(row), /Users|hidden|Secret|127\.0\.0\.1/)
+  const remote = fixture(t)
+  const dest = remote.add()
+  const mirrored = { ...catalogData(row), webId: CATALOG_PREFIX + key, revision: catalogRevision(row) }
+  assert(remote.library.applyCloudMetadata(dest, mirrored, mirrored))
+  assert.deepEqual(remote.library.getSongMeta(dest.id).research, row.evidence.sharedInfo.research)
+  assert.equal(remote.library.getTrackDetail(dest.id).localLyrics, basic.lyrics)
+  db.prepare('UPDATE song_meta SET updated_at=updated_at+1 WHERE path=?').run(pair.path)
+  assert.equal(publisher.current().rows.get(key).evidence.sharedInfo.research, undefined)
+})
+
+test('manual hiding on the publisher withholds older text, translated lines and lyrics links', async t => {
+  const { dir, library, add } = fixture(t)
+  const pair = add()
+  const web = { ...basic, webId, revision: 17 }
+  assert(library.applyCloudMetadata(pair, web, web))
+  library.upsertSongMeta({ path: pair.path, title: 'Example', source: 'baidu', model: 'old', intro: 'Visible intro',
+    lyrics: 'old words', lyricsBilingual: [{ original: 'old words', translated: 'old translation' }], found: true,
+    research: { lyricSearch: 'linked', sources: [
+      { url: 'https://music.apple.com/us/song/example/123', topic: 'recording', title: 'Example', via: 'page' },
+      { url: 'https://genius.com/Artist-private-lyrics', title: 'Private', topic: 'lyrics', via: 'page' }
+    ] } })
+  await library.editTrack(pair.id, { title: 'Example', artist: 'Artist', lyrics: null })
+  const publisher = new CatalogLibrary(join(dir, 'library.sqlite'), '/cloud', [])
+  t.after(() => publisher.close())
+  const row = publisher.current().rows.get(key)
+  assert.equal(row.lyrics, undefined)
+  assert.equal(row.evidence.sharedInfo.intro, 'Visible intro')
+  assert.equal(row.evidence.sharedInfo.research.lyricSearch, 'hidden')
+  assert.doesNotMatch(JSON.stringify(row), /old words|old translation|genius\.com|Private|alpha|beta/)
+})

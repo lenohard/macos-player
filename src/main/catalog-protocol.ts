@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { trustedCoverUrl } from '../shared/cover-url'
+import { readResearch } from '../shared/song-research'
 import { KIND_CLUES } from '../shared/ipc'
 import type { MetadataTarget, WebMetadata } from './library'
 import { MAX_TRANSCRIPT, validTiming } from './soniox-lyrics'
@@ -51,7 +52,7 @@ function publicCover(raw: unknown): string | undefined {
 
 function sharedInfo(value: unknown): Record<string, unknown> | undefined {
   if (typeof value !== 'object' || !value) return
-  const { intro, lines, updatedAt } = value as Record<string, unknown>
+  const { intro, lines, updatedAt, research } = value as Record<string, unknown>
   if (!Number.isSafeInteger(updatedAt)) return
   const text = safeString(intro, 20000) ?? ''
   const clean: { original: string; translated: string }[] = []
@@ -65,7 +66,8 @@ function sharedInfo(value: unknown): Record<string, unknown> | undefined {
       if (original || translated) clean.push({ original, translated })
     }
   }
-  if (text || clean.length) return { intro: text, lines: clean, updatedAt }
+  const verified = readResearch(research)
+  if (text || clean.length || verified) return { intro: text, lines: clean, updatedAt, ...(verified ? { research: verified } : {}) }
 }
 
 /** Use the same projection on export and import. Never forward an evidence object wholesale. */

@@ -280,24 +280,45 @@ function formatHuman(data) {
   // song metadata
   if (typeof data.intro === 'string' && data.lyrics !== undefined && data.found !== undefined) {
     const lines = []
-    if (data.title) lines.push(`${data.title}${data.source ? ` [${data.source}]` : ''}`)
+    const origin = { local: '本地音乐', baidu: '百度网盘', quark: 'WebDAV' }[data.source] || data.source
+    if (data.title) lines.push(`${data.title}${origin ? ` [音源 · ${origin}]` : ''}`)
     if (data.artist) lines.push(`演唱者：${data.artist}`)
     if (data.album) lines.push(`专辑：${data.album}`)
     if (data.coverUrl) lines.push(`封面：${data.coverUrl}`)
     if (data.path) lines.push(`path: ${data.path}`)
+    const research = data.research
+    if (research) {
+      for (const [key, label] of Object.entries({ released: '发行', label: '厂牌', genre: '流派', language: '语言',
+        composer: '作曲', lyricist: '作词', arranger: '编曲' })) {
+        if (research[key]) lines.push(label + '  ' + research[key])
+      }
+    }
     lines.push('', '—— 介绍 ——', data.intro || (data.found ? '暂无介绍。' : `未找到：${data.reason || '未知原因'}`))
-    lines.push('', '—— 歌词 ——')
-    const lyrics = Array.isArray(data.lyricsBilingual) && data.lyricsBilingual.length > 0
-      ? data.lyricsBilingual
-      : data.lyrics
+    if (research?.version) lines.push('录音版本  ' + research.version)
+    if (research?.meaning) lines.push('歌曲含义  ' + research.meaning)
+    const current = data.libraryLyrics
+    const labels = { manual: '手动编辑', hidden: '已手动隐藏', soniox: 'Soniox 转录', review: 'Soniox 转录 · 待校对',
+      unclear: '未听清', synced: '曲库同步', local: '本地', saved: '已保存', instrumental: '纯音乐', missing: '曲库中暂无歌词' }
+    lines.push('', current ? '—— 当前歌词 · ' + labels[current.state] + ' ——' : '—— 歌词 ——')
+    const lyrics = current && current.state !== 'saved' ? current.text || ''
+      : Array.isArray(data.lyricsBilingual) && data.lyricsBilingual.length ? data.lyricsBilingual : current?.text || data.lyrics
     if (Array.isArray(lyrics)) {
       if (lyrics.length === 0) lines.push(data.found ? '暂无歌词。' : '未找到歌词。')
       for (const line of lyrics) {
         if (line.original) lines.push(line.original)
         if (line.translated) lines.push(line.translated)
       }
-    } else {
-      lines.push(data.lyrics || (data.found ? '暂无歌词。' : '未找到歌词。'))
+    } else if (lyrics || !current) {
+      lines.push(lyrics || (data.found ? '暂无歌词。' : '未找到歌词。'))
+    }
+    if (research?.sources?.length) {
+      lines.push('', '—— 资料来源 ——')
+      for (const item of research.sources) {
+        if (['instrumental', 'hidden'].includes(current?.state) && ['lyrics', 'translation'].includes(item.topic)) continue
+        const topic = { recording: '录音', background: '背景', lyrics: '歌词', translation: '译文' }[item.topic]
+        lines.push('[' + topic + '] ' + item.title + '  ' + item.url)
+      }
+      if (research.lyricSearch === 'unconfirmed') lines.push('未找到可核实的歌词网页。')
     }
     return lines.join('\n')
   }
@@ -477,7 +498,7 @@ Both targets (desktop by default; add --web for the Web library):
   corner song-info --prompt <text>        query and save complete song information
   corner song-info --get <id|path|title>  read saved song metadata
   corner song-info --tasks                list search tasks (running + recent history)
-  corner song-info --result <id>          read a task's result snapshot
+  corner song-info --result <id>          read a search snapshot and current library lyrics
   corner song-info --cancel <id>          cancel a running task
   corner song-info --retry <id>           re-run the original request (new task)
   corner song-info --delete <id>          delete a finished task

@@ -583,6 +583,28 @@ export interface SongLyricsLine {
   translated: string
 }
 
+export interface SongReference {
+  url: string
+  title: string
+  topic: 'recording' | 'background' | 'lyrics' | 'translation'
+  /** Set by Corner, never by a model's self-report. */
+  via: 'catalog' | 'search' | 'page'
+}
+
+export interface SongResearch {
+  released?: string
+  label?: string
+  genre?: string
+  language?: string
+  composer?: string
+  lyricist?: string
+  arranger?: string
+  version?: string
+  meaning?: string
+  sources: SongReference[]
+  lyricSearch: 'linked' | 'unconfirmed' | 'instrumental' | 'hidden'
+}
+
 export interface SongInfoMeta {
   id: string
   path: string
@@ -591,6 +613,13 @@ export interface SongInfoMeta {
   album?: string | null
   coverUrl?: string | null
   intro: string
+  research?: SongResearch
+  /** Computed on read, never part of a stored search snapshot or model input. */
+  libraryLyrics?: {
+    state: 'manual' | 'hidden' | 'soniox' | 'review' | 'unclear' | 'synced' | 'local' | 'saved' | 'instrumental' | 'missing'
+    text?: string
+    timedLines?: number
+  }
   lyrics: string | SongLyricsLine[]
   lyricsBilingual: SongLyricsLine[]
   source: string

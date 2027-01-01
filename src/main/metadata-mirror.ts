@@ -10,7 +10,9 @@ import type { MetadataSyncStatus } from '../shared/ipc'
 import type { LibraryService, MetadataTarget, WebMetadata } from './library'
 import { validateLocalTrackFile } from './local-track-file'
 import { trustedCoverUrl } from '../shared/cover-url'
+import { visibleResearch } from '../shared/song-research'
 import { MANUAL_COVER } from './track-summary'
+import { contentKey, loadRecordingGroups, lyricPeers, type RecordingGroups } from './recording-peers'
 
 /** Authenticated same-machine messages. No filesystem paths, tokens, cloud IDs or audio. */
 export interface FileHint {
@@ -38,9 +40,9 @@ function digest(label: string, key: string, size: number): string {
 export function fileHint(t: MetadataTarget): FileHint {
   const name = basename(t.path).normalize('NFC')
   const folder = basename(dirname(t.path)).normalize('NFC') + '/' + name
-  const content = t.md5 && /^[a-f0-9]{32}$/.test(t.md5) ? digest('bytes', t.md5, t.size) : undefined
+  const content = t.md5 && /^[a-f0-9]{32}$/.test(t.md5) ? contentKey(t.md5, t.size) : undefined
   const listed = !content && t.listedMd5 && /^[a-f0-9]{32}$/.test(t.listedMd5)
-    ? digest('bytes', t.listedMd5, t.size) : undefined
+    ? contentKey(t.listedMd5, t.size) : undefined
   const equivalent = content && t.equivalentContent && HASH.test(t.equivalentContent) ? t.equivalentContent : undefined
   const previous = t.mirrorId && !t.mirrorId.startsWith(CATALOG_PREFIX) && t.mirroredContent && HASH.test(t.mirroredContent)
     ? { id: t.mirrorId, content: t.mirroredContent } : undefined
@@ -127,7 +129,8 @@ async function exportMetadata(library: LibraryService, id: string): Promise<WebM
     url: row.metadata_url ?? undefined, searchAliases: row.search_aliases ?? undefined,
     lyrics: text || undefined,
     evidence: { soniox: parseTiming(row.soniox_json, text),
-      sharedInfo: saved?.found ? { intro: saved.intro, lines, updatedAt: saved.updatedAt } : undefined,
+      sharedInfo: saved?.found ? { intro: saved.intro, lines, updatedAt: saved.updatedAt,
+        research: visibleResearch(saved.research, row.manual_lyrics, row.track_kind) } : undefined,
       headerDuration: row.header_duration ?? undefined, classification: row.classification ?? undefined,
       measured: Boolean(row.actual_duration), issueReason: row.issue_reason ?? undefined,
       longerWebId: row.audio_issue && row.alternate_id || undefined,
@@ -209,9 +212,11 @@ export class MetadataMirror {
   private remote?: CatalogClient
   private switching = false
   private readonly changed: () => void
+  private recordingGroups?: RecordingGroups
 
   constructor(library: LibraryService, request: Request, directory: string, changed: () => void,
-    private readonly createClient = (host: string): CatalogClient => new CatalogClient(host)) {
+    private readonly createClient = (host: string): CatalogClient => new CatalogClient(host),
+    private readonly auditDirectory?: string) {
     this.library = library
     this.request = request
     this.cache = join(directory, 'covers')
@@ -282,6 +287,7 @@ export class MetadataMirror {
       const revision = force || local !== this.desktopRevision ? undefined : this.webRevision
       let targets: MetadataTarget[]
       let matches: Map<string, Match>
+      let peers = new Map<string, FileHint>()
       let received: string
       if (remote) {
         const data = await remote.index(revision, this.hostFile + '.index')
@@ -300,13 +306,19 @@ export class MetadataMirror {
         this.state.connectionError = undefined
         if (data.revision === revision && !data.files) return
         if (!Array.isArray(data.files) || !data.files.every(validHint)) throw new Error('Invalid inventory')
+        if (this.auditDirectory) this.recordingGroups ??= await loadRecordingGroups(this.auditDirectory)
+        if (stale()) return
         targets = this.library.metadataTargets('desktop')
-        matches = matchFiles(data.files, targets.map(fileHint))
+        const hints = targets.map(fileHint)
+        matches = matchFiles(data.files, hints)
+        if (this.recordingGroups?.length) peers = lyricPeers(this.recordingGroups, data.files, hints)
         received = data.revision
       }
       const pending = targets.filter(t => {
         const m = matches.get(t.id)
-        return m && (t.mirrorId !== m.id || (remote ? t.revision !== m.revision : t.revision < m.revision))
+        if (m) return t.mirrorId !== m.id || (remote ? t.revision !== m.revision : t.revision < m.revision)
+        const peer = peers.get(t.id)
+        return peer && this.library.needsPeerLyrics(t, peer.id, peer.revision)
       })
       // A local cleanup does not remove metadata from the corresponding cloud entry.
       const retained = targets.filter(t => t.mirrorId && !matches.has(t.id)).length
@@ -314,15 +326,20 @@ export class MetadataMirror {
       const batch = remote ? CATALOG_BATCH : BATCH
       for (let i = 0; i < pending.length && !stale(); i += batch) {
         const page = pending.slice(i, i + batch)
-        const ids = page.map(t => matches.get(t.id)!.id)
+        const ids = page.map(t => (matches.get(t.id) ?? peers.get(t.id)!).id)
         const rows = remote ? await remote.metadata(ids.map(id => id.slice(CATALOG_PREFIX.length)))
           : await this.request({ op: 'metadata', ids }) as WebMetadata[]
         if (stale()) return
         if (!Array.isArray(rows) || rows.length !== page.length) throw new Error('Incomplete page')
         for (const [index, target] of page.entries()) {
           const row = rows[index]
-          if (!validMetadata(row, matches.get(target.id)!)) { this.state.errors++; continue }
-          const content = matches.get(target.id)?.content
+          const match = matches.get(target.id)
+          if (!validMetadata(row, match ?? peers.get(target.id)!)) { this.state.errors++; continue }
+          if (!match) {
+            if (this.library.applyPeerLyrics(target, row)) this.state.applied = ++applied
+            continue
+          }
+          const content = match.content
           const hint = fileHint(target)
           const sameAudio = !!remote || !!content && [hint.content, hint.equivalent, hint.listed].includes(content)
           const unchangedPair = !!content && hint.previous?.id === row.webId && hint.previous.content === content

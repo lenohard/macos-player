@@ -1,11 +1,13 @@
 import { lstatSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { readResearch, visibleResearch } from '../shared/song-research'
 import { MANUAL_COVER } from './track-summary'
 import { readCachedCover } from './cover-cache'
 import { catalogData, catalogIndexRevision, catalogKey, catalogRevision, type CatalogData, type CatalogEntry } from './catalog-protocol'
 
 type Row = CatalogData & {
+  research?: string | null
   remoteId: string
   size: number
   modifiedAt: number
@@ -20,7 +22,8 @@ type Row = CatalogData & {
 // Only the publisher on the host uses this projection. No path or provider ID leaves it.
 // Restrict it to the configured Baidu root and to version-bound Web matches (including
 // retained ones). A remote client can never be republished as another source.
-const SELECT = `SELECT t.remote_id AS remoteId, t.size, t.modified_at AS modifiedAt,
+const selectTracks = (hasResearch: boolean): string => `SELECT t.remote_id AS remoteId, t.size, t.modified_at AS modifiedAt,
+    ${hasResearch ? 'r.data' : 'NULL'} AS research,
     t.title, t.artist, t.album, t.cover_url AS coverUrl,
     CASE WHEN t.cover_url IS e.cached_cover_url AND (t.manual_song_fields & ${MANUAL_COVER}) = 0 THEN e.cover_key END AS coverKey,
     t.manual_lyrics AS manualText, COALESCE(t.manual_lyrics, e.local_lyrics, NULLIF(s.lyrics, '')) AS lyrics,
@@ -31,6 +34,7 @@ const SELECT = `SELECT t.remote_id AS remoteId, t.size, t.modified_at AS modifie
     s.intro, s.lyrics_bilingual AS lines, s.updated_at AS infoUpdatedAt
   FROM tracks t JOIN track_enrichment e ON e.track_id = t.id AND e.size = t.size AND e.modified_at = t.modified_at
   LEFT JOIN song_meta s ON s.path = t.path AND s.source = 'baidu' AND s.found = 1
+  ${hasResearch ? 'LEFT JOIN song_research r ON r.song_id = s.id AND r.updated_at = s.updated_at' : ''}
   WHERE t.source_id = 'baidu' AND t.is_deleted = 0 AND t.size > 0 AND t.remote_id IS NOT NULL
     AND length(e.mirror_id) = 36 AND e.mirror_id NOT GLOB '*[^0-9a-f-]*'
     AND substr(t.path, 1, length(?)) = ? ORDER BY t.remote_id`
@@ -49,13 +53,16 @@ export interface CatalogSnapshot {
 function snapshot(database: DatabaseSync, prefix: string): CatalogSnapshot {
   const rows = new Map<string, CatalogData>()
   const entries: CatalogEntry[] = []
-  for (const row of database.prepare(SELECT).iterate(prefix, prefix) as unknown as Iterable<Row>) {
+  const hasResearch = !!database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='song_research'").get()
+  for (const row of database.prepare(selectTracks(hasResearch)).iterate(prefix, prefix) as unknown as Iterable<Row>) {
     const key = catalogKey(row)
     if (!key) continue
     const saved = decode(row.evidenceJson) as Record<string, unknown> | null
-    const lines = decode(row.lines)
-    const sharedInfo = row.infoUpdatedAt == null ? saved?.sharedInfo
-      : { intro: row.intro, lines, updatedAt: row.infoUpdatedAt }
+    const lines = row.manualText == null ? decode(row.lines) : undefined
+    const info = (row.infoUpdatedAt == null ? saved?.sharedInfo
+      : { intro: row.intro, lines, updatedAt: row.infoUpdatedAt, research: decode(row.research ?? null) }) as Record<string, unknown> | undefined
+    const sharedInfo = info && { ...info, lines: row.manualText == null ? info.lines : [],
+      research: visibleResearch(readResearch(info.research), row.manualText, row.kind) }
     const lyrics = row.lyrics ?? (Array.isArray(lines) ? lines.map(line => line?.original).join('\n') : undefined)
     const item = catalogData({ ...row, lyrics, evidence: { ...saved, sharedInfo,
       measured: !!row.actualDuration, soniox: row.manualText == null ? saved?.soniox : saved?.manualTiming } })

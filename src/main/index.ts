@@ -5,11 +5,13 @@ import {
   ipcMain,
   Menu,
   protocol,
+  shell,
   type OpenDialogOptions
 } from 'electron'
 import { readFileSync, writeFileSync } from 'fs'
 import { basename, extname, join } from 'path'
 import { pathToFileURL } from 'node:url'
+import { referenceUrl } from '../shared/song-research'
 import {
   IPC_CHANNELS,
   CLOUD_DELETED_CHANNEL,
@@ -218,6 +220,11 @@ function createWindow(): void {
     }
   })
   const sender = mainWindow.webContents
+  sender.setWindowOpenHandler(({ url }) => {
+    const link = referenceUrl(url) ?? getLibrary().existingMetadataLink(url)
+    if (link) void shell.openExternal(link).catch(() => {})
+    return { action: 'deny' }
+  })
   sender.on('did-start-navigation', details => {
     if (details.isMainFrame && !details.isSameDocument) desktopPlayback.reset(sender)
   })

@@ -4,6 +4,7 @@ import { MAX_TRANSCRIPT, parseTiming, validTiming, type Transcript } from './son
 import { basename, extname } from 'path'
 import { shell } from 'electron'
 import { trustedCoverUrl } from '../shared/cover-url'
+import { readResearch } from '../shared/song-research'
 import { survivingQueuePositions } from '../shared/queue-positions'
 import { KIND_CLUES } from '../shared/ipc'
 import { MANUAL_COVER, hasIdentification, libraryCover, rowToTrack } from './track-summary'
@@ -32,6 +33,7 @@ import type {
   RepeatMode,
   SongInfoTask,
   SongInfoTaskStatus,
+  SongResearch,
   Track,
   TrackDetail,
   TrackEditInput,
@@ -248,6 +250,7 @@ export interface SongLyricsLine {
 }
 
 export interface SongMeta {
+  research?: SongResearch
   id: string
   path: string
   title: string
@@ -265,6 +268,7 @@ export interface SongMeta {
 }
 
 export interface SongMetaInput {
+  research?: SongResearch
   path: string
   title: string
   artist?: string | null
@@ -1085,6 +1089,41 @@ export class LibraryService {
       target.path, target.size, target.modifiedAt).changes === 1
   }
 
+  /** A retired Web pair may borrow lyrics only. Check again after the network
+   * read, including manual clears, known lyrics and a concurrent Baidu rescan. */
+  needsPeerLyrics(t: MetadataTarget, id: string, revision: number): boolean {
+    const row = this.db.prepare(`SELECT 1 FROM library_tracks
+      WHERE id = ? AND source_id = 'baidu' AND is_deleted = 0 AND remote_id = ?
+        AND path = ? AND size = ? AND modified_at = ? AND md5 = ? AND equivalent_content IS NULL
+        AND mirror_id = ? AND json_extract(evidence_json, '$.mirroredContent') = ?
+        AND manual_song_fields = 0 AND manual_lyrics IS NULL AND manual_kind IS NULL
+        AND track_kind != 'instrumental' AND audio_issue IS NULL
+        AND (local_lyrics IS NULL OR (json_extract(evidence_json, '$.lyricPeer.id') = ?
+          AND json_extract(evidence_json, '$.lyricPeer.revision') < ?))`)
+      .get(t.id, t.remoteId, t.path, t.size, t.modifiedAt, t.md5, t.mirrorId, t.mirroredContent ?? null, id, revision)
+    if (!row) return false
+    const saved = this.getSongMeta(t.id)
+    return !saved?.found || !saved.lyrics.length && !saved.lyricsBilingual.length
+  }
+
+  applyPeerLyrics(t: MetadataTarget, peer: WebMetadata): boolean {
+    const text = cleanIdentificationText(peer.lyrics, MAX_TRANSCRIPT)
+    if (!text || peer.kind !== 'song' || peer.audioIssue) return false
+    const timing = peer.evidence?.soniox
+    if (timing != null && !validTiming(timing, text)) return false
+    return runInTransaction(this.db, () => {
+      if (!this.needsPeerLyrics(t, peer.webId, peer.revision)) return false
+      const row = this.getTrackRow(t.id)
+      const duration = row?.actual_duration ?? row?.duration_sec
+      if (!row || duration && peer.durationSec && Math.abs(duration - peer.durationSec) > 1) return false
+      return this.db.prepare(`UPDATE track_enrichment SET local_lyrics = ?,
+        evidence_json = json_set(evidence_json, '$.lyricPeer', json(?), '$.soniox', json(?))
+        WHERE track_id = ? AND size = ? AND modified_at = ?`)
+        .run(text, JSON.stringify({ id: peer.webId, revision: peer.revision }), JSON.stringify(timing ?? null),
+          t.id, t.size, t.modifiedAt).changes === 1
+    })
+  }
+
   applyCloudMetadata(target: MetadataTarget, input: EnrichmentResult, mirror?: WebMetadata): boolean {
     const row = this.getTrackRow(target.id)
     if (!row || row.source_id !== 'baidu' || !row.remote_id || row.remote_id !== target.remoteId ||
@@ -1231,6 +1270,14 @@ export class LibraryService {
       WHERE id = ? AND is_deleted = 0
         AND NOT EXISTS (SELECT 1 FROM local_track_delete_intents WHERE track_id = tracks.id)
     `).run(title, artist, album, cover, now, now, id)
+  }
+
+  /** Keep the existing recognition links working in the system browser without
+   * granting generated references access to every URL on a music provider. */
+  existingMetadataLink(value: string): string | null {
+    const url = metadataLink(value)
+    if (!url) return null
+    return this.db.prepare('SELECT 1 FROM track_enrichment WHERE source_url = ? LIMIT 1').get(url) ? url : null
   }
 
   /** Show filenames and sizes on the current management page, including in mixed playlists. */
@@ -1975,7 +2022,35 @@ export class LibraryService {
       FROM song_meta WHERE path = ? LIMIT 1
     `).get(path) as SongMetaDbRow | undefined
     if (!row) throw new Error('无法保存歌曲信息。')
-    return songMetaFromRow(row)
+    const research = readResearch(input.research)
+    if (research) {
+      // Optional v9 extension. Older applications can still write song_meta,
+      // so only read a companion row with the exact same update timestamp.
+      this.db.exec(`CREATE TABLE IF NOT EXISTS song_research (
+        song_id TEXT PRIMARY KEY REFERENCES song_meta(id) ON DELETE CASCADE,
+        updated_at INTEGER NOT NULL, data TEXT NOT NULL)`)
+      this.db.prepare(`INSERT OR REPLACE INTO song_research(song_id, updated_at, data) VALUES (?, ?, ?)`)
+        .run(row.id, row.updated_at, JSON.stringify(research))
+    } else if (this.hasResearchTable()) {
+      this.db.prepare('DELETE FROM song_research WHERE song_id = ?').run(row.id)
+    }
+    return { ...songMetaFromRow(row), ...(research ? { research } : {}) }
+  }
+
+  private hasResearchTable(): boolean {
+    return !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='song_research'").get()
+  }
+
+  private savedSong(row?: SongMetaDbRow): SongMeta | null {
+    if (!row) return null
+    const meta = songMetaFromRow(row)
+    if (!this.hasResearchTable()) return meta
+    const extra = this.db.prepare('SELECT data FROM song_research WHERE song_id = ? AND updated_at = ?')
+      .get(row.id, row.updated_at) as { data: string } | undefined
+    if (extra) {
+      try { meta.research = readResearch(JSON.parse(extra.data)) } catch { /* Legacy fields remain readable. */ }
+    }
+    return meta
   }
 
   getSongMeta(identifier: string): SongMeta | null {
@@ -1993,7 +2068,7 @@ export class LibraryService {
           typeof line?.original === 'string' && typeof line?.translated === 'string') : []
         return {
           id: track.id, path: track.path, title: track.title, artist: track.artist, album: track.album,
-          coverUrl: trustedCoverUrl(track.cover_url), intro: info.intro,
+          coverUrl: trustedCoverUrl(track.cover_url), intro: info.intro, research: readResearch(info.research),
           lyrics: lines.length ? lines : '', lyricsBilingual: lines,
           source: track.source_id, model: 'Corner Web', found: true, updatedAt: info.updatedAt
         }
@@ -2006,7 +2081,7 @@ export class LibraryService {
       ORDER BY updated_at DESC
       LIMIT 1
     `).get(value, value, value) as SongMetaDbRow | undefined
-    return row ? songMetaFromRow(row) : null
+    return this.savedSong(row)
   }
 
   private getSongMetaByPath(path: string): SongMeta | null {
@@ -2014,7 +2089,7 @@ export class LibraryService {
       SELECT id, path, title, artist, album, cover_url, intro, lyrics, lyrics_bilingual, source, model, found, reason, updated_at
       FROM song_meta WHERE path = ? LIMIT 1
     `).get(path) as SongMetaDbRow | undefined
-    return row ? songMetaFromRow(row) : null
+    return this.savedSong(row)
   }
 
   // ---- 歌曲检索任务（song_info_tasks）持久化 ----
@@ -2131,6 +2206,7 @@ export class LibraryService {
     if (!row?.result_json) return null
     try {
       const parsed = JSON.parse(row.result_json) as SongMeta
+      if (parsed?.research) parsed.research = readResearch(parsed.research)
       return parsed && typeof parsed === 'object' && typeof parsed.title === 'string' ? parsed : null
     } catch {
       return null

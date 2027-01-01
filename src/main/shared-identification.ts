@@ -174,7 +174,7 @@ export class SharedIdentification {
         CREATE TABLE IF NOT EXISTS pending (track_id TEXT PRIMARY KEY, payload TEXT NOT NULL)`)
       if (deps.onMetadataChanged) {
         this.metadata = new MetadataMirror(library, input => this.client!.request(input),
-          deps.dataDir, deps.onMetadataChanged)
+          deps.dataDir, deps.onMetadataChanged, undefined, join(deps.endpointDir, 'enrichment'))
       }
       this.timer = setInterval(() => {
         void this.sync()

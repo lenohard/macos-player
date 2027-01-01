@@ -108,7 +108,6 @@ export default function AiSearchCenter({
   const [resultLoading, setResultLoading] = useState(false)
   const [resultError, setResultError] = useState(false)
   const [resultReload, setResultReload] = useState(0)
-  const resultCache = useRef(new Map<string, SongInfoMeta | null>())
   const runningTabRef = useRef<HTMLButtonElement>(null)
   const historyTabRef = useRef<HTMLButtonElement>(null)
 
@@ -167,20 +166,13 @@ export default function AiSearchCenter({
     }
 
     let active = true
-    if (resultCache.current.has(resultTaskId)) {
-      setResultSnapshot({ taskId: resultTaskId, meta: resultCache.current.get(resultTaskId) ?? null })
-      setResultLoading(false)
-      setResultError(false)
-      return
-    }
-
+    // The search snapshot is immutable, but lyrics can change after sync or a manual edit.
     setResultSnapshot(null)
     setResultLoading(true)
     setResultError(false)
     api.songInfoGetTaskResult(resultTaskId)
       .then(meta => {
         if (!active) return
-        resultCache.current.set(resultTaskId, meta)
         setResultSnapshot({ taskId: resultTaskId, meta })
       })
       .catch(() => {
@@ -222,7 +214,8 @@ export default function AiSearchCenter({
       setNotice({ title: '已重新开始检索', message: '新任务会显示在「进行中」。', tone: 'success' })
       onRefresh()
     } catch {
-      setNotice({ title: '无法重新检索', message: '请稍后重试；原记录和结果不会受影响。', tone: 'error' })
+      setDialog(null)
+      setNotice({ title: '无法重新检索', message: '请稍后重试。已保留原记录和结果。', tone: 'error' })
     } finally {
       setPendingAction(null)
     }
@@ -251,7 +244,6 @@ export default function AiSearchCenter({
     setNotice(null)
     try {
       await api.songInfoDeleteTask(task.id)
-      resultCache.current.delete(task.id)
       setDialog(null)
       setNotice({ title: '检索记录已删除', tone: 'success' })
       onRefresh()
@@ -313,8 +305,8 @@ export default function AiSearchCenter({
           <span>{secondary}</span>
           <span>
             {task.toolCallCount > 0
-              ? `工具 ${task.toolCallCount} 次`
-              : task.status === 'running' ? '尚未调用工具' : '未调用工具'}
+              ? `可见工具调用 ${task.toolCallCount} 次`
+              : '无可见工具记录'}
           </span>
           <time dateTime={new Date(task.startedAt).toISOString()} title={formatFullDate(task.startedAt)}>
             {formatDate(task.startedAt)}
@@ -419,7 +411,7 @@ export default function AiSearchCenter({
             <div><dt>开始时间</dt><dd>{formatFullDate(task.startedAt)}</dd></div>
             <div><dt>结束时间</dt><dd>{formatFullDate(task.finishedAt)}</dd></div>
             <div><dt>耗时</dt><dd>{formatDuration(taskDuration(task, now))}</dd></div>
-            <div><dt>工具调用</dt><dd>{task.toolCallCount} 次{task.currentTool ? ` · ${task.currentTool}` : ''}</dd></div>
+            <div><dt>可见工具调用</dt><dd>{task.toolCallCount} 次{task.currentTool ? ` · ${task.currentTool}` : ''}</dd></div>
           </dl>
           {task.status === 'running' && <div className="ai-task-progress ai-dialog-progress" aria-hidden="true" />}
         </AppDialog>
@@ -429,11 +421,17 @@ export default function AiSearchCenter({
     return (
       <AppDialog
         key={`result-${task.id}`}
-        title={`${task.title} · 检索结果`}
+        title="检索结果"
         onClose={close}
-        footer={<>{openTrackButton}<button type="button" className="primary-button" onClick={close}>关闭</button></>}
+        footer={<>
+          {canRetry(task) && <button type="button" className="quiet-button"
+            disabled={pendingAction !== null} onClick={() => void retryTask(task)}>
+            {busy && pendingAction?.action === 'retry' ? '正在启动…' : '重新检索'}
+          </button>}
+          {openTrackButton}
+          <button type="button" className="primary-button" onClick={close}>关闭</button>
+        </>}
       >
-        <div className="ai-dialog-context">{task.artist ?? '未知艺术家'} · 本次尝试的结果快照</div>
         {resultLoading && (
           <div className="ai-dialog-result-state" role="status">
             <span className="ai-spinner" aria-hidden="true" />

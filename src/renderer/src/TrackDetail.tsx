@@ -17,6 +17,8 @@ import CoverImage from './CoverImage'
 import AppDialog from './AppDialog'
 import MusicBrainzIdentify from './MusicBrainzIdentify'
 import LyricSheet from './LyricSheet'
+import { ResearchDetails, ResearchLinks } from './SongResearch'
+import { isLyricSource, visibleResearch } from '@shared/song-research'
 import MusicGlyph from './MusicGlyph'
 import type { RecordSection, TrackNavigation } from './useTrackNavigation'
 import { trackSourceLabel } from './sourceLabels'
@@ -176,7 +178,9 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
   const kind = detail?.kind ?? track.kind ?? 'unknown'
   const localArt = isLibraryCover(detail?.coverUrl)
   const hasLyrics = !!words.trim()
-  const hasTab = hasLyrics || kind === 'song' || !!detail?.hasLyricDraft
+  const research = visibleResearch(songMeta?.found ? songMeta.research : undefined, manualLyrics, kind)
+  const showLyricLinks = research?.sources.some(isLyricSource)
+  const hasTab = hasLyrics || kind === 'song' || !!detail?.hasLyricDraft || showLyricLinks
   const canSeeLyrics = hasTab || kind === 'unknown' && section === 'lyrics'
   const preferred = (hasLyrics || detail?.transcribing) && !onReviewPending ? 'lyrics' : 'info'
   const selected = section === 'lyrics' && !canSeeLyrics ? 'info' : section ?? preferred
@@ -390,8 +394,9 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
   const missing = [!artist && '艺术家', !album && '专辑', !coverUrl && '封面'].filter(Boolean).join('、')
   const allowLegacy = !!api.trackTranscribe && !!detail?.hasLyricDraft && !unavailable
   const canSubmit = !!api.trackTranscribe && !busy && !!detail?.canTranscribe && !hasLyrics && !unchecked
-  const hasIntro = !!songMeta?.found && !!songMeta.intro.trim()
-  const lyricsState = busy ? '正在转录' : unchecked ? '未听清' : !hasLyrics ? '缺歌词'
+  const hasIntro = !!songMeta?.found && (!!songMeta.intro.trim() || !!research)
+  const lyricsState = busy ? '正在转录' : manualLyrics === '' ? '已手动隐藏' : unchecked ? '未听清'
+    : !hasLyrics ? showLyricLinks ? '查看歌词出处' : '缺歌词'
     : detail?.soniox?.status === 'review' ? '待校对' : source
   const tabs = [
     ...(canSeeLyrics ? [{ id: 'lyrics', title: '歌词', icon: 'words' } as const] : []),
@@ -567,7 +572,8 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
                 <h3>{currentTask ? '正在联网查找资料' : hasIntro ? '曲目介绍' : '联网补充资料'}</h3>
                 <p>{currentTask ? '可以离开此页，完成后自动保存。'
                   : hasIntro ? '更新于 ' + new Date(songMeta!.updatedAt).toLocaleDateString('zh-CN')
-                  : missing ? '查找' + missing + '和曲目介绍' : '查找歌曲背景与发行信息'}</p>
+                  : missing ? '查找' + missing + '和曲目介绍'
+                  : kind === 'instrumental' || manualLyrics === '' ? '查找创作背景与发行信息' : '查找发行信息、创作背景和歌词出处'}</p>
               </div>
               {currentTask
                 ? <button type="button" className="quiet-button" onClick={() => onOpenTasks()}>查看任务</button>
@@ -581,7 +587,8 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
                 message={lastTask.status !== 'not_found' ? lastTask.message ?? undefined : undefined}
                 action={{ label: '查看历史', run: () => onOpenTasks(true) }} onDismiss={() => setDismissedTask(lastTask.id)} />}
             {metaFailed && <ActionNotice title="无法读取已保存的资料" action={{ label: '重试', run: () => setMetaRequest(value => value + 1) }} />}
-            {hasIntro && <p className="record-intro">{songMeta!.intro}</p>}
+            {hasIntro && <ResearchDetails meta={songMeta!} />}
+            {research && <ResearchLinks research={research} />}
             {detail && <dl className="record-facts">
               <div><dt>音乐类型</dt><dd>{KIND_NAMES[kind]}<small>{classification}</small></dd></div>
               {detail.identifiedAt && <div><dt>识别时间</dt><dd>{new Date(detail.identifiedAt).toLocaleString('zh-CN', { dateStyle: 'medium', timeStyle: 'short', hour12: false })}</dd></div>}
@@ -595,6 +602,7 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
               <MusicGlyph name="history" />查看检索历史</button>}
           </section>}
 
+          {selected === 'lyrics' && showLyricLinks && <ResearchLinks research={research} lyricsOnly />}
           {selected === 'lyrics' && canSeeLyrics && (hasLyrics
             ? <LyricSheet title={title} artist={artist} text={words} source={source} timing={detail?.soniox}
                 translation={!hasManualOverride && words === savedLyrics ? songMeta?.lyricsBilingual : undefined}
@@ -604,7 +612,7 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
             : <section className="record-empty-lyrics" aria-label="歌词">
                 <div className="record-empty-icon">{busy ? <span className="notice-spinner" /> : <MusicGlyph name="words" size={24} />}</div>
                 <h3 role="status">{busy ? 'Soniox 正在后台转录' : unchecked ? '没有听清足够的歌词'
-                  : readingMeta ? '正在读取歌词…' : hasManualOverride ? '已隐藏原歌词' : '还没有歌词'}</h3>
+                  : readingMeta ? '正在读取歌词…' : hasManualOverride ? '已隐藏原歌词' : showLyricLinks ? '曲库中还没有歌词' : '还没有歌词'}</h3>
                 {!readingMeta && <p className="music-note">{busy ? '完成后会自动保存，你可以离开这一页。'
                   : unchecked ? '保留为空，避免重复计费。可以手动补充歌词。'
                   : issue ? '问题音频已跳过自动转录。' : canSubmit ? '将向 Soniox 上传去掉文件信息的音频，按时长计费。'

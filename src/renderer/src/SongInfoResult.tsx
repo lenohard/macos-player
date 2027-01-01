@@ -1,93 +1,83 @@
-import type { SongInfoMeta, SongLyricsLine } from '@shared/ipc'
-import { trustedCoverUrl } from '@shared/cover-url'
+import { useState } from 'react'
+import type { SongInfoMeta } from '@shared/ipc'
 import CoverImage from './CoverImage'
+import { ResearchDetails, ResearchLinks } from './SongResearch'
+import { isLyricSource, visibleResearch } from '@shared/song-research'
+import { trackSourceLabel } from './sourceLabels'
 import './ai-search-center.css'
 
-function lyricLines(meta: SongInfoMeta): SongLyricsLine[] {
-  if (meta.lyricsBilingual.length > 0) return meta.lyricsBilingual
-  return Array.isArray(meta.lyrics) ? meta.lyrics : []
+const lyricLabels = {
+  manual: '手动编辑', hidden: '已手动隐藏歌词', soniox: 'Soniox 转录', review: 'Soniox 转录 · 待校对',
+  unclear: 'Soniox 未听清足够的歌词', synced: '从曲库同步', local: '本地歌词', saved: '已保存的歌词',
+  instrumental: '纯音乐', missing: '曲库中还没有歌词'
 }
 
-export default function SongInfoResult({ meta, manualLyrics }: {
-  meta: SongInfoMeta | null
-  manualLyrics?: string | null
-}) {
-  const hasManualOverride = manualLyrics != null
-  if ((!meta || !meta.found) && !hasManualOverride) {
-    return (
-      <div className="song-info-result song-info-result-missing">
-        <span className="song-info-result-missing-icon" aria-hidden="true">♪</span>
-        <h3>没有找到可靠的歌曲信息</h3>
-        <p>{meta?.reason || '可以稍后重试，或调整检索设置后再次搜索。'}</p>
-      </div>
-    )
-  }
-
-  const lines = meta && !hasManualOverride ? lyricLines(meta) : []
-  const plainLyrics = hasManualOverride
-    ? manualLyrics
-    : typeof meta?.lyrics === 'string' ? meta.lyrics : ''
-  const intro = meta?.found ? meta.intro : ''
-  const hasContent = Boolean(intro || lines.length > 0 || plainLyrics)
-  const coverUrl = trustedCoverUrl(meta?.coverUrl)
-  const hasMetadata = Boolean(meta && (meta.title || meta.artist || meta.album || meta.coverUrl))
-
+export default function SongInfoResult({ meta }: { meta: SongInfoMeta }) {
+  const [view, setView] = useState<'info' | 'lyrics' | 'sources'>('info')
+  const library = meta.libraryLyrics
+  const bilingual = meta.lyricsBilingual?.length ? meta.lyricsBilingual
+    : Array.isArray(meta.lyrics) ? meta.lyrics : []
+  const oldText = typeof meta.lyrics === 'string' ? meta.lyrics : ''
+  const state = library?.state ?? (oldText || bilingual.length ? 'saved' : 'missing')
+  const text = library ? library.text : oldText
+  const lines = state === 'saved' && (!library || bilingual.map(line => line.original).join('\n') === text)
+    ? bilingual : []
+  const count = lines.length || text?.split(/\r?\n/).filter(line => line.trim()).length || 0
+  const hidden = state === 'hidden' || state === 'instrumental'
+  const research = visibleResearch(meta.research, state === 'hidden' ? '' : undefined, state)
+  const links = research?.sources ?? []
+  const hasLyricSource = links.some(isLyricSource)
+  const date = new Date(meta.updatedAt)
+  const lyricHint = hidden ? null : hasLyricSource ? count ? '可打开下方出处，对照曲库里的版本。' : '可以在下方网页查看歌词或译文。'
+    : research?.lyricSearch === 'unconfirmed' ? '这次检索未找到可核实的歌词网页。'
+    : !research ? '这次检索没有记录歌词出处。' : '这次检索跳过了歌词。'
   return (
     <article className="song-info-result">
-      {hasMetadata && meta && (
-        <dl className="song-info-result-metadata" aria-label="本次检索结果的歌曲信息">
-          {meta.title && <div><dt>结果标题</dt><dd>{meta.title}</dd></div>}
-          {meta.artist && <div><dt>结果艺术家</dt><dd>{meta.artist}</dd></div>}
-          {meta.album && <div><dt>结果专辑</dt><dd>{meta.album}</dd></div>}
-          {meta.coverUrl && (
-            <div><dt>结果封面</dt><dd>
-              {coverUrl
-                ? <CoverImage className="song-info-result-cover" src={coverUrl} alt="专辑封面" />
-                : <span className="song-info-result-untrusted">外部地址未受信任，未加载图片</span>}
-            </dd></div>
-          )}
-        </dl>
-      )}
-
-      {intro && <p className="song-info-result-intro">{intro}</p>}
-
-      {lines.length > 0 && (
+      <header className="song-info-result-header">
+        <CoverImage className="song-info-result-cover" src={meta.coverUrl} alt="专辑封面" />
+        <div>
+          <h3>{meta.title}</h3>
+          {meta.artist && <p>{meta.artist}</p>}
+          {meta.album && <p className="song-info-result-album">{meta.album}</p>}
+        </div>
+      </header>
+      <div className="song-info-views" role="group" aria-label="检索结果内容">
+        <button type="button" aria-pressed={view === 'info'} onClick={() => setView('info')}>曲目介绍</button>
+        <button type="button" aria-pressed={view === 'lyrics'} onClick={() => setView('lyrics')}>
+          歌词{count > 0 ? <small>{count} 行</small> : hasLyricSource && <small>有出处</small>}
+        </button>
+        {links.length > 0 && <button type="button" aria-pressed={view === 'sources'} onClick={() => setView('sources')}>
+          资料来源<small>{links.length}</small>
+        </button>}
+      </div>
+      {view === 'info' && (meta.found && (meta.intro || research)
+        ? <ResearchDetails meta={meta} />
+        : <p className="song-info-result-empty">{meta.reason || '这次检索没有找到可核实的曲目介绍。'}</p>)}
+      {view === 'info' && meta.found && !research && <p className="song-info-result-legacy">
+        这条记录未保存网页出处。重新检索可查找发行信息、创作背景和歌词来源。
+      </p>}
+      {view === 'sources' && <ResearchLinks research={research} />}
+      {view === 'lyrics' && (
         <section className="song-info-result-section" aria-label="歌词">
-          <h3>歌词</h3>
-          <div className="song-info-result-lyrics bilingual">
+          <h4>{library && count > 0 ? '当前曲库 · ' : ''}{lyricLabels[state]}
+            {!!count && library?.timedLines ? ' · 有时间轴' : ''}</h4>
+          {lyricHint && <p>{lyricHint}</p>}
+          <ResearchLinks research={research} lyricsOnly />
+          {lines.length > 0 ? <div className="song-info-result-lyrics bilingual">
             {lines.map((line, index) => (
-              <p className="song-info-result-lyric-line" key={`${index}-${line.original}`}>
+              <p className="song-info-result-lyric-line" key={index}>
                 <span>{line.original}</span>
                 {line.translated && <span className="translated">{line.translated}</span>}
               </p>
             ))}
-          </div>
+          </div> : text && <pre className="song-info-result-lyrics">{text}</pre>}
         </section>
       )}
-
-      {lines.length === 0 && plainLyrics && (
-        <section className="song-info-result-section" aria-label="歌词">
-          <h3>{hasManualOverride ? '手动歌词' : '歌词'}</h3>
-          <pre className="song-info-result-lyrics">{plainLyrics}</pre>
-        </section>
-      )}
-
-      {!hasContent && (
-        <p className="song-info-result-empty">
-          {manualLyrics === '' ? '歌词已手动清除，暂无其他歌曲介绍。' : '这次检索已完成，但没有可展示的歌曲介绍或歌词。'}
-        </p>
-      )}
-
-      {meta?.found && (
-        <footer className="song-info-result-footer">
-          <span>{meta.model}</span>
-          <span aria-hidden="true">·</span>
-          <time dateTime={new Date(meta.updatedAt).toISOString()}>
-            {new Date(meta.updatedAt).toLocaleString('zh-CN', { hour12: false })}
-          </time>
-          {meta.source && <span className="song-info-result-source">来源 {meta.source}</span>}
-        </footer>
-      )}
+      <footer className="song-info-result-footer">
+        <span>{meta.model}</span>
+        <time dateTime={date.toISOString()}>{date.toLocaleString('zh-CN', { hour12: false })}</time>
+        {meta.source && <span className="song-info-result-source">音源 · {trackSourceLabel(meta.source)}</span>}
+      </footer>
     </article>
   )
 }

@@ -51,7 +51,7 @@ export default function AiTrackPicker({ onClose, onStarted, runningIds, api = wi
         <label className="ai-field-label" htmlFor="ai-track-query">在音乐库中找一首歌</label>
         <input id="ai-track-query" className="app-text-input" type="search" placeholder="输入歌名或歌手"
           value={query} onChange={event => { setQuery(event.target.value); setError(null) }} autoFocus />
-        <span className="ai-field-note">联网核对曲名、艺术家、专辑和封面，补充曲目介绍。关掉窗口也会继续。</span>
+        <span className="ai-field-note">联网核对录音版本，查找封面、创作背景和歌词出处。关闭窗口后会继续检索。</span>
       </div>
       {error && (
         <ActionNotice title={error === 'list' ? '未能载入曲目' : '未能启动检索'}

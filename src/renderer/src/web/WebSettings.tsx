@@ -164,7 +164,7 @@ export default function WebSettings({ api, auto }: {
       <section className="web-settings-section" aria-labelledby="web-model-setting-title">
         <div className="web-settings-section-heading">
           <div><h2 id="web-model-setting-title">联网资料检索模型</h2>
-            <p>用于手动查找曲目、专辑、封面和介绍，不参与歌词转录。</p></div>
+            <p>用于查找发行信息、封面、创作背景和歌词出处。歌词转录由 Soniox 处理。</p></div>
           <button type="button" className="quiet-button" data-testid="song-info-models-retry"
             disabled={modelsLoading} onClick={() => void loadModels()}>
             {modelsLoading ? '加载中…' : '刷新目录'}

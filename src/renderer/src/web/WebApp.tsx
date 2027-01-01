@@ -956,7 +956,7 @@ export default function WebApp() {
     return (
       <section className="web-page" aria-labelledby="web-ai-title">
         <div className="web-page-heading">
-          <div><p className="web-eyebrow">MUSIC LIBRARY</p><h1 id="web-ai-title">曲目资料</h1><p>{overview ? '查看歌词、识别进度和音频问题' : '查找专辑、封面与歌曲介绍'}</p></div>
+          <div><p className="web-eyebrow">MUSIC LIBRARY</p><h1 id="web-ai-title">曲目资料</h1><p>{overview ? '查看歌词、识别进度和音频问题' : '查找发行信息、创作背景和歌词出处'}</p></div>
           <button type="button" className="primary-button web-ai-picker" data-testid="ai-picker"
             onClick={() => setShowTrackPicker(true)}>检索曲目</button>
         </div>
