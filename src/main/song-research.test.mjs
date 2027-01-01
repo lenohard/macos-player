@@ -215,6 +215,46 @@ test('AI lookup saves structured evidence, never sends or generates lyrics and r
   assert.equal(service.getTaskResult(task.id).research.meaning, 'A theme', 'historical snapshot is immutable')
 })
 
+test('a verified local move resolves current lyrics without rewriting the attempt or guessing by title', t => {
+  const { db, library, root } = fixture(t)
+  const service = new SongInfoService(library, () => ({}))
+  const from = join(root, 'before.mp3')
+  const to = join(root, 'after.mp3')
+  const { id } = library.upsertLocalTrack(from)
+  const info = { source: 'local', title: 'Test', artist: 'Test', path: from, model: 'test' }
+  const task = library.insertSongInfoTask({ ...info, trackId: id, prompt: 'test' })
+  const original = JSON.stringify(library.upsertSongMeta({ ...info, found: true,
+    intro: 'Initial introduction', lyrics: 'older', lyricsBilingual: [] }))
+  library.finishSongInfoTask(task.id, 'succeeded', Date.now(), null, original)
+  const result = () => service.getTaskResult(task.id)
+  db.prepare('UPDATE tracks SET path=?, manual_lyrics=? WHERE id=?').run(to, 'newer', id)
+  assert.equal(result().libraryLyrics, undefined, 'track ID alone does not prove a move')
+  db.prepare('UPDATE song_meta SET path=?, updated_at=updated_at+1 WHERE path=?').run(to, from)
+  assert.equal(result().libraryLyrics, undefined, 'task must have moved as well')
+  db.prepare('UPDATE song_info_tasks SET path=? WHERE id=?').run(to, task.id)
+  assert.equal(result().libraryLyrics.text, 'newer')
+  assert.equal(result().path, from)
+  db.prepare("UPDATE tracks SET manual_lyrics='' WHERE id=?").run(id)
+  assert.equal(result().libraryLyrics.state, 'hidden')
+  assert.equal(result().lyrics, '')
+  assert.equal(library.getSongInfoTaskRow(task.id).result_json, original)
+  db.prepare("UPDATE song_meta SET id='different' WHERE path=?").run(to)
+  assert.equal(result().libraryLyrics, undefined, 'a different cache entry cannot inherit the binding')
+  db.prepare('UPDATE song_meta SET id=? WHERE path=?').run(JSON.parse(original).id, to)
+  library.upsertLocalTrack(from)
+  assert.equal(result().libraryLyrics, undefined, 'the old path has been reused')
+})
+
+test('moved cloud paths cannot link an earlier result to current lyrics', async t => {
+  const { db, id, service, run } = testSearch(t)
+  const task = await run()
+  const next = '/another/file.mp3'
+  db.prepare('UPDATE tracks SET path=?, manual_lyrics=? WHERE id=?').run(next, 'changed', id)
+  db.prepare('UPDATE song_meta SET path=?').run(next)
+  db.prepare('UPDATE song_info_tasks SET path=? WHERE id=?').run(next, task.id)
+  assert.equal(service.getTaskResult(task.id).libraryLyrics, undefined)
+})
+
 test('an instrumental skips lyrics, an unverified retry cannot replace a successful record', async t => {
   const { id, library, service, controls, calls, prompts, run } = testSearch(t)
   await library.editTrack(id, { title: identity.title, artist: identity.artist, kind: 'instrumental' })

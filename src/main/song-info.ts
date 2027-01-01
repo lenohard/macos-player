@@ -618,7 +618,7 @@ export class SongInfoService {
     const saved = this.library.getSongMeta(identifier)
     if (!saved) return null
     const track = this.library.getTrackDetail(identifier) ?? this.findTrackForMeta(saved)
-    return this.withLibraryLyrics(saved, track, saved)
+    return this.withLibraryLyrics(saved, track, { current: saved })
   }
 
   // ---- 任务 API（GUI IPC / CLI REST 共用） ----
@@ -636,7 +636,7 @@ export class SongInfoService {
     if (!meta) return null
     const trackId = this.tasks.get(id)?.trackId
     const track = trackId ? this.library.getTrackDetail(trackId) : this.findTrackForMeta(meta)
-    return this.withLibraryLyrics(meta, track)
+    return this.withLibraryLyrics(meta, track, { taskId: id })
   }
 
   private findTrackForMeta(meta: SongInfoMeta): TrackDetail | null {
@@ -646,10 +646,20 @@ export class SongInfoService {
   }
 
   // Keep the attempt immutable. Resolve lyrics again after a sync or manual edit.
-  private withLibraryLyrics(meta: SongInfoMeta, track: TrackDetail | null, current?: SongMeta): SongInfoMeta {
-    if (!track || track.sourceId !== meta.source || track.path !== meta.path) return meta
-    const timing = track.soniox
+  private withLibraryLyrics(meta: SongInfoMeta, track: TrackDetail | null,
+    { current, taskId }: { current?: SongMeta; taskId?: string } = {}): SongInfoMeta {
+    if (!track || track.sourceId !== meta.source) return meta
     const saved = current ?? this.library.getSongMeta(track.id)
+    if (track.path !== meta.path) {
+      // A local library move updates the task and cache paths, but deliberately
+      // leaves the historical result JSON untouched. Require both original IDs.
+      if (!taskId || track.sourceId !== 'local' || typeof meta.path !== 'string' || !isAbsolute(meta.path) ||
+          !meta.id || saved?.id !== meta.id || saved.source !== 'local' || saved.path !== track.path) return meta
+      const task = this.tasks.getRecord(taskId)
+      if (task?.track_id !== track.id || task.source !== 'local' || task.path !== track.path ||
+          this.library.getTrackDetailByPath(meta.path, 'local')) return meta
+    }
+    const timing = track.soniox
     const previous = saved?.found ? typeof saved.lyrics === 'string' ? saved.lyrics :
       saved.lyrics.map(line => line.original).join('\n') : ''
     const text = track.manualLyrics ?? (track.localLyrics || previous)
@@ -903,7 +913,7 @@ export class SongInfoService {
         result.found ? 'succeeded' : 'not_found',
         result.found ? null : '未找到歌曲信息。' // 摘要只写固定通用提示，具体原因仅保留在结果快照/响应中
       )
-      return this.withLibraryLyrics(meta, latest, meta.found ? meta : undefined)
+      return this.withLibraryLyrics(meta, latest, { current: meta.found ? meta : undefined })
     } catch (error) {
       // 取消判定以 run 内存态为准（任务行可能已被删除）；失败摘要只写分类通用提示
       if (error instanceof SongInfoCanceledError || run.canceled) {
