@@ -23,6 +23,7 @@ for resources in deb/opt/corner/resources squashfs-root/resources; do
   grep -qx 'owner: lenohard' "$resources/app-update.yml"
   grep -qx 'repo: macos-player' "$resources/app-update.yml"
   [[ -s "$resources/app.asar" && -s "$resources/corner-cli.mjs" ]]
+  [[ -s "$resources/wma/worker.cjs" && -s "$resources/wma/node_modules/@audio/decode-wma/src/wma.wasm.js" ]]
 done
 # Test the packaged executable and its CLI in a fresh XDG profile without mounting FUSE.
 export APPIMAGE="$image" APPDIR="$work/squashfs-root"

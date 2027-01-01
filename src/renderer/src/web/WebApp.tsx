@@ -4,7 +4,7 @@ import ActionNotice, { problemHint } from '../ActionNotice'
 import AiSearchCenter from '../AiSearchCenter'
 import AiTrackPicker from '../AiTrackPicker'
 import AppDialog from '../AppDialog'
-import { LibraryStatus, filterName, filteredQuery, issueFilter, issueLabel, recognition, unavailable, type LibraryFilter } from '../LibraryStatus'
+import { LibraryStatus, filterName, filteredQuery, indexOnly, isReviewList, issueFilter, issueLabel, recognition, unavailable, type LibraryFilter } from '../LibraryStatus'
 import CoverImage from '../CoverImage'
 import PlayerBar, { type PlayerBarHandle, type PlayerIcon } from '../PlayerBar'
 import TrackDetail from '../TrackDetail'
@@ -17,6 +17,7 @@ import { useLibraryEnrichment } from './LibraryEnrichment'
 import AutoIdentificationReview, { UnmatchedTracks } from './AutoIdentificationReview'
 import useAutoIdentification from './useAutoIdentification'
 import WebSettings from './WebSettings'
+import LocalDeleteDialog from './LocalDeleteDialog'
 
 const PAGE_SIZE = 50
 const KIND_OPTIONS = [['all', '全部'], ['song', '歌曲'], ['instrumental', '纯音乐'], ['unknown', '待判断']] as const
@@ -72,7 +73,12 @@ function sleeveClass(id: string): string {
   return `web-sleeve sleeve-${(hash >>> 0) % 6}`
 }
 
-function TrackList({ tracks, currentTrack, isPlaying, noMatchIds, onPlay, onDetail, queueRows }: {
+function TrackList({ tracks, currentTrack, isPlaying, noMatchIds, onPlay, onDetail, queueRows, review }: {
+  review?: {
+    selected: ReadonlyMap<string, string> | null
+    toggle(track: Track): void
+    remove(track: Track): void
+  }
   tracks: Track[]
   currentTrack?: Track
   queueRows?: { indexes: number[]; currentIndex: number }
@@ -87,7 +93,13 @@ function TrackList({ tracks, currentTrack, isPlaying, noMatchIds, onPlay, onDeta
         const queueIndex = queueRows?.indexes[index]
         const active = queueRows ? queueIndex === queueRows.currentIndex : currentTrack?.id === track.id
         return (
-          <li key={`${track.id}-${queueIndex ?? index}`} className={active ? 'is-current' : ''} aria-current={active || undefined}>
+          <li key={`${track.id}-${queueIndex ?? index}`} className={active ? 'is-current' : ''} aria-current={active || undefined}
+            data-manage={review ? review.selected ? 'select' : 'delete' : undefined}>
+            {review?.selected && <label className="web-choose-track">
+              <input type="checkbox" aria-label={`选择 ${track.title}`}
+                checked={!!track.localDeleteVersion && review.selected.get(track.id) === track.localDeleteVersion}
+                onChange={() => review.toggle(track)} />
+            </label>}
             <button type="button" className="web-track-play" onClick={() => onPlay(index)}
               disabled={unavailable(track)}
               aria-label={`播放 ${track.title}${track.kind === 'instrumental' ? '，纯音乐' : ''}${track.artist ? '，' + track.artist : ''}`}
@@ -116,6 +128,11 @@ function TrackList({ tracks, currentTrack, isPlaying, noMatchIds, onPlay, onDeta
             </button>
             <button type="button" className="web-track-detail" data-info-track={track.id} onClick={() => onDetail(track)}
               aria-label={`查看 ${track.title} 详情`} title="查看详情"><WebIcon name="info" /></button>
+            {review && !review.selected && <button className="web-row-delete" type="button"
+              onClick={() => review.remove(track)} aria-label={indexOnly(track) ? `移除 ${track.title} 的记录` : `删除 ${track.title}`}
+              title={indexOnly(track) ? '仅移除记录' : '删除本地曲目'}>
+              <MusicGlyph name="trash" size={17} /><span>{indexOnly(track) ? '移除' : '删除'}</span>
+            </button>}
           </li>
         )
       })}
@@ -152,7 +169,8 @@ export default function WebApp() {
     const id = new URLSearchParams(window.location.search).get('track')
     return id && /^[a-f0-9-]{36}$/.test(id) ? id : null
   })
-  const [trackDialog, setTrackDialog] = useState<'delete' | null>(null)
+  const [deleting, setDeleting] = useState<Track[] | null>(null)
+  const [selectedForDeletion, setSelectedForDeletion] = useState<Map<string, string> | null>(null)
   const [query, setQuery] = useState('')
   const [identifiedFilter, setIdentifiedFilter] = useState<LibraryFilter>(() =>
     issueFilter(new URLSearchParams(window.location.search).get('issue')) ?? 'all')
@@ -210,8 +228,7 @@ export default function WebApp() {
   const [aiViewKey, setAiViewKey] = useState(0)
   const [notice, setNotice] = useState<Notice | null>(null)
   const [mutationBusy, setMutationBusy] = useState(false)
-  const [trackMutationBusy, setTrackMutationBusy] = useState(false)
-  const [trackMutationError, setTrackMutationError] = useState<string | null>(null)
+  useEffect(() => { setSelectedForDeletion(null) }, [query, kindFilter, identifiedFilter, activeTab])
   const [showRandomPicker, setShowRandomPicker] = useState(false)
   const [autoIdentificationDialog, setAutoIdentificationDialog] = useState<'pending' | 'detail' | 'no-match' | null>(null)
   const [randomCount, setRandomCount] = useState('20')
@@ -637,57 +654,52 @@ export default function WebApp() {
     }
   }
 
-  function openTrackDialog(): void {
-    if (!detailTrack || trackMutationBusy) return
-    setTrackMutationError(null)
-    setTrackDialog('delete')
-  }
-
-  function closeTrackDialog(): void {
-    if (trackMutationBusy) return
-    setTrackDialog(null)
-    setTrackMutationError(null)
-  }
-
-  async function deleteTrack(): Promise<void> {
-    const track = detailTrack
-    if (!track || trackMutationBusy) return
-    setTrackMutationBusy(true)
-    setTrackMutationError(null)
+  async function removeLocal(track: Track): Promise<void> {
+    if (track.sourceId !== 'local' || !track.localDeleteVersion) throw new Error('请刷新后重新选择本地曲目。')
     try {
-      await api.trackDelete(track.id)
-      const removedIndex = queueRef.current.findIndex(item => item.id === track.id)
-      if (removedIndex >= 0) {
-        const nextQueue = queueRef.current.filter(item => item.id !== track.id)
-        const removingCurrent = currentIndexRef.current === removedIndex
-        const nextIndex = removingCurrent
-          ? -1
-          : currentIndexRef.current > removedIndex ? currentIndexRef.current - 1 : currentIndexRef.current
-        const nextPlayOrder = playOrderRef.current
-          .filter(index => index !== removedIndex)
-          .map(index => index > removedIndex ? index - 1 : index)
-        queueRef.current = nextQueue
-        currentIndexRef.current = nextIndex
-        playOrderRef.current = nextPlayOrder
-        setQueue(nextQueue)
-        setCurrentIndex(nextIndex)
-        setPlayOrder(nextPlayOrder)
-        if (removingCurrent) setIsPlaying(false)
-      }
-      setDetailTrack(current => current?.id === track.id ? null : current)
-      setLibraryTracks(tracks => tracks.filter(item => item.id !== track.id))
-      setSelectionTracks(tracks => tracks.filter(item => item.id !== track.id))
-      setLibraryReload(value => value + 1)
-      setSelectionReload(value => value + 1)
-      void refreshMetadata()
-      void autoIdentification.refresh()
-      setTrackDialog(null)
-      setNotice({ title: '曲目已删除', message: 'Mac mini 上的原音频文件已移至废纸篓。', tone: 'success' })
+      await api.trackDelete(track.id, track.localDeleteVersion)
     } catch (error) {
-      setTrackMutationError(readableRequestError(error))
-    } finally {
-      setTrackMutationBusy(false)
+      throw new Error(readableRequestError(error))
     }
+  }
+
+  function afterRemoval(removed: Track[], failed: number) {
+    const ids = new Set(removed.map(t => t.id))
+    const positions = new Map<number, number>()
+    const nextQueue = queueRef.current.filter((item, i) => {
+      if (ids.has(item.id)) return false
+      positions.set(i, positions.size)
+      return true
+    })
+    if (nextQueue.length !== queueRef.current.length) {
+      const nextIndex = positions.get(currentIndexRef.current) ?? -1
+      const order = playOrderRef.current.filter(i => positions.has(i)).map(i => positions.get(i)!)
+      queueRef.current = nextQueue
+      currentIndexRef.current = nextIndex
+      playOrderRef.current = order
+      setQueue(nextQueue)
+      setCurrentIndex(nextIndex)
+      setPlayOrder(order)
+      if (nextIndex < 0) setIsPlaying(false)
+    }
+    setDetailTrack(current => current && ids.has(current.id) ? null : current)
+    setSelectedForDeletion(previous => {
+      if (!previous) return null
+      const rest = new Map([...previous].filter(([id]) => !ids.has(id)))
+      return rest.size ? rest : null
+    })
+    setLibraryTracks(tracks => tracks.filter(t => !ids.has(t.id)))
+    setSelectionTracks(tracks => tracks.filter(t => !ids.has(t.id)))
+    setLibraryReload(v => v + 1)
+    setSelectionReload(v => v + 1)
+    void refreshMetadata()
+    void autoIdentification.refresh()
+    void enrichment.refresh()
+    const records = removed.filter(indexOnly).length
+    if (removed.length && !failed) setNotice({ title: [
+      records < removed.length && `${removed.length - records} 个文件已移至废纸篓`,
+      records > 0 && `已移除 ${records} 条记录，原件保留`
+    ].filter(Boolean).join('，'), tone: 'success' })
   }
 
   async function openTrackById(id: string): Promise<void> {
@@ -707,6 +719,18 @@ export default function WebApp() {
 
   function renderLibrary() {
     const playable = libraryTracks.filter(item => !unavailable(item)).length
+    const canManage = isReviewList(kindFilter, identifiedFilter, query) && !libraryError &&
+      loadedRange.current.filter === JSON.stringify([query.trim(), identifiedFilter, kindFilter])
+    const chosen = selectedForDeletion ? libraryTracks.filter(t => t.localDeleteVersion &&
+      selectedForDeletion.get(t.id) === t.localDeleteVersion) : []
+    const allLoaded = chosen.length === libraryTracks.length
+    const toggleTrack = (track: Track) => {
+      const next = new Map(selectedForDeletion)
+      if (!track.localDeleteVersion) return
+      if (next.get(track.id) === track.localDeleteVersion) next.delete(track.id)
+      else next.set(track.id, track.localDeleteVersion)
+      setSelectedForDeletion(next)
+    }
     return (
       <section className="web-page web-library" aria-labelledby="web-library-title">
         <div className="web-page-heading">
@@ -778,7 +802,26 @@ export default function WebApp() {
           action={{ label: '重试', run: retryConnection }} />}
         {libraryTracks.length > 0 ? (
           <>
+            {canManage && <div className="web-review-tools" role="group" aria-label="管理本地曲目">
+              {selectedForDeletion ? <>
+                <button type="button" className="music-link" onClick={() => setSelectedForDeletion(allLoaded ? new Map() :
+                  new Map(libraryTracks.filter(t => t.localDeleteVersion).map(t => [t.id, t.localDeleteVersion!])))}>
+                  {allLoaded ? '取消全选' : libraryTotal > libraryTracks.length ? `全选已加载 ${libraryTracks.length} 首` : '全选'}
+                </button>
+                <button type="button" className="quiet-button danger" disabled={!chosen.length || libraryLoading}
+                  onClick={() => setDeleting(chosen)}>
+                  {chosen.length && chosen.every(indexOnly) ? '移除记录' : '删除所选'} ({chosen.length})
+                </button>
+                <button type="button" className="quiet-button" onClick={() => setSelectedForDeletion(null)}>取消</button>
+              </> : <>
+                <span>{libraryTracks.every(indexOnly) ? '仅移除记录，保留音频文件' : '仅管理本地曲库，网盘不变'}</span>
+                <button className="quiet-button" type="button" onClick={() => setSelectedForDeletion(new Map())}>
+                  <MusicGlyph name="select" size={16} />{libraryTracks.every(indexOnly) ? '批量移除' : '批量删除'}
+                </button>
+              </>}
+            </div>}
             <TrackList tracks={libraryTracks} currentTrack={currentTrack} isPlaying={isPlaying} noMatchIds={noMatchIds}
+              review={canManage ? { selected: selectedForDeletion, toggle: toggleTrack, remove: t => setDeleting([t]) } : undefined}
               onPlay={index => startQueue(libraryTracks, index)} onDetail={browse.show} />
             {libraryTracks.length < libraryTotal && (
               <button type="button" className="quiet-button web-load-more" data-testid="load-more"
@@ -1014,7 +1057,7 @@ export default function WebApp() {
           <section className="web-page web-track-detail-page">
             <TrackDetail key={detailTrack.id} api={api} navigation={browse.navigation} track={detailTrack} tasks={aiTasks} onOpenAlternate={openTrackById}
               playing={currentTrack?.id === detailTrack.id && isPlaying}
-              onDelete={openTrackDialog}
+              onDelete={() => setDeleting([detailTrack])}
               positionSec={currentTrack?.id === detailTrack.id && currentTrack.id === lastPosition.current.id ? detailPosition : undefined}
               onPlayAt={seconds => {
                 if (currentTrack?.id === detailTrack.id) {
@@ -1181,21 +1224,8 @@ export default function WebApp() {
           </div>
         </AppDialog>
       )}
-      {trackDialog === 'delete' && detailTrack && (
-        <AppDialog title="删除曲目" compact onClose={closeTrackDialog} footer={
-          <>
-            <button type="button" className="quiet-button" disabled={trackMutationBusy} onClick={closeTrackDialog}>取消</button>
-            <button type="button" className="quiet-button danger" disabled={trackMutationBusy} onClick={() => void deleteTrack()}>
-              {trackMutationBusy ? '正在删除…' : '移至废纸篓'}
-            </button>
-          </>
-        }>
-          <div className="web-delete-confirm">
-            <p>将 <strong>{detailTrack.title}</strong> 从音乐库删除，并把 Mac mini 上的原音频文件移至废纸篓？</p>
-            {trackMutationError && <ActionNotice title="未能删除曲目" message={trackMutationError} />}
-          </div>
-        </AppDialog>
-      )}
+      {deleting && <LocalDeleteDialog tracks={deleting} favorites={favoriteIds}
+        remove={removeLocal} onRemoved={afterRemoval} onClose={() => setDeleting(null)} />}
       {(autoIdentificationDialog === 'pending' || autoIdentificationDialog === 'detail') && (
         <AutoIdentificationReview pending={autoIdentificationDialog === 'detail' ? (detailPending ? [detailPending] : []) : pending}
           resolving={autoIdentification.resolving} error={autoIdentification.error}

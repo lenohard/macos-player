@@ -141,6 +141,7 @@ export class BaiduService {
     const token = await this.getValidToken()
     const entries: CloudEntry[] = []
     const limit = 1000
+    const seen = new Set<string>()
 
     for (let start = 0; ; start += limit) {
       const url = new URL(FILE_ENDPOINT)
@@ -157,6 +158,11 @@ export class BaiduService {
       if (!response.ok) throw new Error(`百度网盘请求失败（HTTP ${response.status}）`)
       if (payload.errno !== 0 || !Array.isArray(payload.list)) {
         throw new Error(`百度网盘接口错误（${payload.errno ?? '未知'}）`)
+      }
+      for (const { fs_id } of payload.list) {
+        const id = String(fs_id)
+        if (!/^[1-9]\d*$/.test(id) || seen.has(id)) throw new Error('网盘分页出现重复或无效文件编号，请刷新后重试。')
+        seen.add(id)
       }
 
       entries.push(...payload.list.map(entry => ({

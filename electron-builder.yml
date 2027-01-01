@@ -21,6 +21,10 @@ files:
 extraResources:
   - from: scripts/corner-cli.mjs
     to: corner-cli.mjs
+  - from: scripts/wma-worker.cjs
+    to: wma/worker.cjs
+  - from: node_modules/@audio/decode-wma
+    to: wma/node_modules/@audio/decode-wma
 mac:
   category: public.app-category.music
   icon: build/icon.icns

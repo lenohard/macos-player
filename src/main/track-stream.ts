@@ -2,6 +2,7 @@ import { open } from 'node:fs/promises'
 import { extname } from 'node:path'
 import { inspectPayload } from './audio-payload'
 import { openWma } from './wma-playback'
+import { streamCloudWma } from './cloud-wma'
 import { Readable } from 'node:stream'
 import type { BaiduService } from './baidu'
 import type { LibraryService } from './library'
@@ -89,6 +90,7 @@ export async function streamTrack(
       // A canceled local seek should never trigger a redundant network request.
       request.signal.throwIfAborted()
     }
+    if (extname(source.path).toLowerCase() === '.wma') return streamCloudWma(library, baidu, trackId, source.path, request)
     return baidu.stream(source.path, request)
   }
   if (source.kind === 'webdav') return webdav.stream(source.path, request)

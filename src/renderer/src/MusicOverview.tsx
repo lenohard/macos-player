@@ -46,6 +46,7 @@ function Metric({ label, value, onClick, hint }: { label: string; value: number;
 export default function MusicOverview({ counts: c, status, pending, unmatched, onFilter, onReview, onUnmatched, actions }: Props) {
   const total = c.song + c.instrumental + c.unknown
   const reasons = clues.filter(key => c[key] > 0)
+  const onlyAliases = !!status && !c.problems && c.aliases > 0
   const lyrics = status?.transcription
   const voice = Math.max(0, c.song - c.missingLyrics)
   const ratio = c.song ? 100 * voice / c.song : 0
@@ -102,8 +103,9 @@ export default function MusicOverview({ counts: c, status, pending, unmatched, o
     </div>
     <section className="report-problems">
       <h3><MusicGlyph name="shield" />音频检查
-        <button type="button" className="music-link" disabled={!c.problems} onClick={() => onFilter('all','problems')}>
-          全部问题 {n(c.problems)} <MusicGlyph name="next" size={14} />
+        <button type="button" className="music-link" disabled={!c.problems && !onlyAliases}
+          onClick={() => onlyAliases ? onFilter('all', 'all', '重复路径') : onFilter('all', 'problems')}>
+          {onlyAliases ? '管理重复路径' : status ? '管理与删除' : '全部问题'} {n(onlyAliases ? c.aliases : c.problems)} <MusicGlyph name="next" size={14} />
         </button></h3>
       <div>
         {details.map(([key, label]) => <Metric key={key} label={label} value={c[key]}
@@ -112,17 +114,18 @@ export default function MusicOverview({ counts: c, status, pending, unmatched, o
         {!!c.missing && <Metric label="失效路径" value={c.missing} onClick={() => onFilter('all','all','失效路径')} />}
         {!!c.aliases && <Metric label="重复路径" value={c.aliases} onClick={() => onFilter('all','all','重复路径')} />}
       </div>
+      {status && <p className="music-note">点选类别可试听、单首或批量删除。移除重复路径只清理记录，保留原件。</p>}
     </section>
     {reasons.length > 0 && <section className="report-problems">
       <h3><MusicGlyph name="info" />待判断的录音
         <button type="button" className="music-link" onClick={() => onFilter('unknown')}>
-          全部待判断 {n(c.unknown)} <MusicGlyph name="next" size={14} />
+          {status ? '管理与删除' : '全部待判断'} {n(c.unknown)} <MusicGlyph name="next" size={14} />
         </button></h3>
       <div>
         {reasons.map(key => <Metric key={key} label={KIND_CLUES[key]} value={c[key]}
           onClick={() => onFilter('all', key)} />)}
       </div>
-      <p className="music-note">点选原因可逐首试听。空文件、失效路径和未检查的录音没有分类线索。</p>
+      <p className="music-note">{status ? '点选原因可试听、修改分类或删除。' : '点选原因可逐首试听。'}空文件、失效路径和未检查的录音没有分类线索。</p>
     </section>}
   </section>
 }

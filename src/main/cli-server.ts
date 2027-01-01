@@ -180,9 +180,9 @@ function taskErrorStatus(message: string): number {
 function localTrackMutationErrorStatus(error: unknown): number {
   if (error instanceof LocalTrackFileError) return error.statusCode
   const message = error instanceof Error ? error.message : String(error)
+  if (/已变化|已更新|正在移入|废纸篓|重新扫描|重复路径|重新打开歌曲/.test(message)) return 409
   if (message.includes('不存在')) return 404
   if (/标题|艺术家|专辑|封面地址|歌词/.test(message)) return 400
-  if (message.includes('正在移入') || message.includes('已变化')) return 409
   return 500
 }
 
@@ -518,8 +518,13 @@ async function handleRequest(
       }
       if (!trackMatch[2] && method === 'DELETE') {
         try {
-          const deleted = await ctx.library.deleteLocalTrack(track.id)
-          return jsonReply(res, 200, { ok: true, deleted: true, track: deleted })
+          const version = url.searchParams.get('version')
+          if (!version || version !== track.localDeleteVersion) {
+            return jsonReply(res, 409, { error: '缺少曲目版本或内容已变化，请刷新后重新确认。' })
+          }
+          const deleted = await ctx.library.deleteLocalTrack(track.id, version)
+          const indexOnly = deleted.audioIssue === 'duplicate' || deleted.audioIssue === 'missing'
+          return jsonReply(res, 200, { ok: true, deleted: true, indexOnly, track: deleted })
         } catch (error) {
           return jsonReply(res, localTrackMutationErrorStatus(error), {
             error: error instanceof Error ? error.message : '曲目删除失败。'

@@ -81,6 +81,9 @@ export function catalogData(input: CatalogData): CatalogData | null {
   const lyrics = safeString(input.lyrics, MAX_TRANSCRIPT)
   const e = input.evidence ?? {}
   const evidence: Record<string, unknown> = { measured: e.measured === true }
+  if (Number.isSafeInteger(e.nameConfirmedAt) && Number(e.nameConfirmedAt) > 0 && input.source === 'catalog') {
+    evidence.nameConfirmedAt = e.nameConfirmedAt
+  }
   const timing = e.soniox
   if (validTiming(timing, lyrics ?? '')) {
     const { status, starts, language, confidence, recordedAt, corrected } = timing

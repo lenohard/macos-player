@@ -21,7 +21,7 @@ export function safeAudioPath(path: string): boolean {
   return typeof path === 'string' && path.length <= 4096 && path.startsWith('/') &&
     !/[\x00-\x1f\x7f\\\u202a-\u202e\u2066-\u2069]/.test(path) &&
     path.slice(1).split('/').every(s => s && s !== '.' && s !== '..') &&
-    /\/[^/]+\.(?:aac|flac|m4a|mp3|ogg|opus|wav)$/i.test(path)
+    /\/[^/]+\.(?:aac|flac|m4a|mp3|ogg|opus|wav|wma)$/i.test(path)
 }
 
 function validFile(file: CloudDeleteFile): boolean {

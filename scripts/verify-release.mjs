@@ -24,6 +24,13 @@ function checkFile(name) {
   assert(entry.isFile() && entry.size > 0, 'Invalid file ' + name)
   return entry.size
 }
+// Check the Windows resources before NSIS build output is discarded on CI.
+// macOS and Linux additionally inspect the actual packaged distributions.
+if (!platform && process.platform === 'win32') {
+  for (const name of ['worker.cjs', 'node_modules/@audio/decode-wma/src/wma.wasm.js']) {
+    checkFile(join('win-unpacked', 'resources', 'wma', name))
+  }
+}
 for (const os of platform === 'all' ? Object.keys(targets) : [platform || process.platform]) {
   assert(Object.hasOwn(targets, os), 'Unknown release target')
   const [config, installers, extras] = targets[os]

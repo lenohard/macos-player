@@ -1,4 +1,4 @@
-import { randomUUID } from 'crypto'
+import { createHash, randomUUID } from 'crypto'
 import { CATALOG_PREFIX } from './catalog-protocol'
 import { MAX_TRANSCRIPT, parseTiming, validTiming, type Transcript } from './soniox-lyrics'
 import { basename, extname } from 'path'
@@ -14,11 +14,13 @@ import {
   canRestoreLocalTrackFile,
   sameLocalTrackFile,
   validateLocalTrackFile,
-  validateLocalTrackFileSync
+  validateLocalTrackFileSync,
+  verifyMissingLocalTrack
 } from './local-track-file'
 import type {
   AudioProblem,
   AudioReason,
+  BaiduImportResult,
   CloudDeleteFile,
   CloudFileRow,
   CloudEntry,
@@ -34,6 +36,7 @@ import type {
   SongInfoTask,
   SongInfoTaskStatus,
   SongResearch,
+  SyncTrackDetail,
   Track,
   TrackDetail,
   TrackEditInput,
@@ -85,6 +88,7 @@ export interface TrackRow {
   checked_at: number | null
   local_lyrics: string | null
   soniox_json?: string | null
+  name_confirmed_at?: number | null
   actual_duration: number | null
   audio_issue: AudioProblem | null
   issue_reason?: AudioReason | null
@@ -283,7 +287,19 @@ export interface SongMetaInput {
   reason?: string
 }
 
+function reviewVersion(row: TrackRow, kind: 'names' | 'lyrics'): string | undefined {
+  if (kind === 'names') {
+    if (hasIdentification(row) || !row.artist?.trim() || !row.title.trim() || !row.size ||
+        row.audio_issue === 'unplayable' || row.is_alias || row.missing_file) return
+  } else if (row.manual_lyrics != null || !row.local_lyrics || !row.soniox_json) return
+  return createHash('sha256').update(JSON.stringify([
+    kind, row.id, row.source_id, row.path, row.remote_id, row.size, row.modified_at, row.md5,
+    row.title, row.artist, ...(kind === 'lyrics' ? [row.local_lyrics, row.soniox_json] : [])
+  ])).digest('hex')
+}
+
 export function rowToTrackDetail(row: TrackRow): TrackDetail {
+  const soniox = parseTiming(row.soniox_json, row.manual_lyrics ?? row.local_lyrics)
   return {
     ...rowToTrack(row),
     path: row.path,
@@ -305,13 +321,16 @@ export function rowToTrackDetail(row: TrackRow): TrackDetail {
     sampleCount: row.sample_count ?? 0,
     metadataUrl: row.mb_recording_id || row.ai_identified_at != null ? null : row.metadata_url ?? null,
     localLyrics: row.local_lyrics ?? null,
-    ...(row.soniox_json ? { soniox: parseTiming(row.soniox_json, row.manual_lyrics ?? row.local_lyrics) } : {}),
+    ...(soniox ? { soniox } : {}),
+    ...(soniox?.status === 'review' ? { lyricReviewVersion: reviewVersion(row, 'lyrics') } : {}),
+    ...(!hasIdentification(row) ? { nameReviewVersion: reviewVersion(row, 'names') } : {}),
     mbRecordingId: row.mb_recording_id ?? null,
     mbReleaseId: row.mb_release_id ?? null,
     mbArtistId: row.mb_artist_id ?? null,
     mbScore: row.mb_score ?? null,
-    identifiedAt: row.mb_identified_at ?? row.ai_identified_at ?? (hasIdentification(row) ? row.checked_at : null),
-    identificationSource: row.mb_recording_id ? 'musicbrainz' : row.ai_identified_at != null ? 'ai' : row.enriched_source ?? null,
+    identifiedAt: row.mb_identified_at ?? row.name_confirmed_at ?? row.ai_identified_at ?? (hasIdentification(row) ? row.checked_at : null),
+    identificationSource: row.mb_recording_id ? 'musicbrainz' : row.name_confirmed_at ? 'confirmed'
+      : row.ai_identified_at != null ? 'ai' : row.enriched_source ?? null,
     manualLyrics: row.manual_lyrics ?? null
   }
 }
@@ -466,6 +485,37 @@ function searchText(text: string): string {
     .replace(/[’‘]/g, "'").replace(/[–—]/g, '-').normalize('NFC')
 }
 
+// A legacy ID3 reader may have treated GBK or UTF-8 bytes as Latin-1. A possible
+// decoding alone is not evidence: require an entire name or parenthesized alias
+// in the incoming result, and corroborate it with the other identity field.
+function decodedNameMatches(current: string | null, candidate?: string): boolean {
+  if (!current || !candidate || current === candidate || current.length > 500 || candidate.length > 500) return false
+  const raw = current.trim().normalize('NFC')
+  if (!/[\x80-\xff]{2}/.test(raw) || /[^\x20-\xff]/.test(raw)) return false
+  const names = candidate.normalize('NFKC').split(/[()[\]【】]/).map(name => name.trim())
+  const bytes = Buffer.from(raw, 'latin1')
+  for (const encoding of ['utf-8', 'gb18030']) {
+    try {
+      const decoded = new TextDecoder(encoding, { fatal: true }).decode(bytes).normalize('NFKC')
+      if (/\p{Script=Han}/u.test(decoded) && names.includes(decoded)) return true
+    } catch { /* Invalid byte stream or unsupported encoding. */ }
+  }
+  return false
+}
+
+function tagRepairs(row: TrackRow, next: { title?: string; artist?: string; album?: string }): number {
+  if (row.mb_recording_id || !next.title || !row.artist || !next.artist) return 0
+  const title = decodedNameMatches(row.title, next.title)
+  const artist = decodedNameMatches(row.artist, next.artist)
+  if (!title && searchText(row.title) !== searchText(next.title) ||
+      !artist && searchText(row.artist) !== searchText(next.artist)) return 0
+  // For a title track the search can give a translated alias only on the song.
+  const titleTrack = title && row.album === row.title && !!next.album &&
+    next.title.normalize('NFKC').split(/[([【]/, 1)[0].trim() === next.album.trim()
+  const album = titleTrack || decodedNameMatches(row.album, next.album)
+  return (title ? MANUAL_TITLE : 0) | (artist ? MANUAL_ARTIST : 0) | (album ? MANUAL_ALBUM : 0)
+}
+
 function trackSearchText(title: string, artist: string | null, album: string | null, path: string, aliases: string | null): string {
   return searchText([title, artist, album, basename(path, extname(path)), aliases].join(' '))
 }
@@ -475,6 +525,10 @@ export class LibraryService {
   private readonly pendingLocalDeletes = new Set<string>()
 
   constructor(private readonly db: LibraryDatabase) {
+    this.db.exec(`CREATE TABLE IF NOT EXISTS baidu_song_moves (
+      track_id TEXT NOT NULL, remote_id TEXT NOT NULL, song_id TEXT NOT NULL,
+      old_path TEXT NOT NULL, current_path TEXT NOT NULL, size INTEGER NOT NULL, modified_at INTEGER NOT NULL,
+      PRIMARY KEY(track_id, song_id, old_path))`)
     this.db.exec(`CREATE TABLE IF NOT EXISTS local_track_delete_intents (track_id TEXT PRIMARY KEY, path TEXT NOT NULL, created_at INTEGER NOT NULL)`)
     this.db.exec(`CREATE TEMP TABLE IF NOT EXISTS local_file_issues (
       track_id TEXT PRIMARY KEY, missing_file INTEGER NOT NULL, alternate_id TEXT, is_alias INTEGER NOT NULL)`)
@@ -572,6 +626,7 @@ export class LibraryService {
                AND other.md5 = json_extract(t.evidence_json, '$.longerMd5')
              ) END) AS alternate_id, updated_at,
              mirror_revision, mirrored_values, search_aliases,
+             json_extract(evidence_json, '$.nameConfirmedAt') AS name_confirmed_at,
              CASE WHEN source_id='local' THEN ${WEB_REVISION} END AS web_revision,
              CASE WHEN mirror_id IS NOT NULL THEN json_extract(evidence_json, '$.sharedInfo') END AS shared_info,
              CASE WHEN manual_lyrics IS NULL THEN json_extract(evidence_json, '$.soniox')
@@ -924,23 +979,57 @@ export class LibraryService {
     const coverInput = input.coverUrl === undefined ? undefined : field(input.coverUrl, '封面地址', 2000)
     const coverUrl = trustedCoverUrl(coverInput)
     if (coverInput && !coverUrl) throw new Error('封面地址须为受支持站点的 HTTPS 图片链接。')
-    const lyrics = input.lyrics === undefined ? undefined : field(input.lyrics, '歌词', MAX_MANUAL_LYRICS) ?? ''
+    let lyrics = input.lyrics === undefined ? undefined : field(input.lyrics, '歌词', MAX_MANUAL_LYRICS) ?? ''
     if (input.kind !== undefined && input.kind !== null && !['song', 'instrumental', 'unknown'].includes(input.kind)) {
       throw new Error('音乐类型无效。')
     }
     const before = this.getTrackRow(id)
     if (!before || (validateWebFile && before.source_id !== 'local')) throw new Error('曲目不存在或已被删除。')
-    if (validateWebFile) await validateLocalTrackFile(before.path, false)
+    const checkedFile = validateWebFile ? await validateLocalTrackFile(before.path, false) : null
     const row = this.getTrackRow(id)
     if (!row) throw new Error('曲目不存在或已被删除。')
     if (this.pendingLocalDeletes.has(row.path)) throw new Error('该曲目正在移入废纸篓，不能同时编辑。')
+    const confirming = input.confirmLyricReview !== undefined
+    const confirmNames = input.confirmNames !== undefined
+    if ((confirming || confirmNames) && checkedFile &&
+        (before.path !== row.path || checkedFile.size !== row.size || Math.trunc(checkedFile.mtimeMs) !== row.modified_at)) {
+      throw new Error('音频文件已更换，请重新打开歌曲核对。')
+    }
+    if (confirmNames && (input.confirmNames !== reviewVersion(row, 'names') || title !== row.title ||
+        artist !== row.artist || confirming || lyrics !== undefined || album !== undefined ||
+        coverInput !== undefined || input.kind !== undefined)) {
+      throw new Error('曲名或歌手已更新，请重新打开歌曲核对。')
+    }
+    if (confirming) {
+      if (input.confirmLyricReview !== reviewVersion(row, 'lyrics') || !row.local_lyrics ||
+          parseTiming(row.soniox_json, row.local_lyrics)?.status !== 'review') {
+        throw new Error('音频或歌词已更新，请重新打开歌曲核对。')
+      }
+      if (lyrics === '') throw new Error('不能确认空白歌词。')
+      // Promote the exact stored text. Avoid resending or truncating a long transcript.
+      lyrics ??= row.local_lyrics
+    }
     const nextCover = coverInput === undefined ? row.cover_url : coverUrl
     const nextAlbum = album === undefined ? row.album : album
-    const edited = (title !== before.title ? MANUAL_TITLE : 0) |
-      (artist !== before.artist ? MANUAL_ARTIST : 0) |
+    const edited = (confirmNames || title !== before.title ? MANUAL_TITLE : 0) |
+      (confirmNames || artist !== before.artist ? MANUAL_ARTIST : 0) |
       (album !== undefined && album !== before.album ? MANUAL_ALBUM : 0) |
       (coverInput !== undefined && (nextCover !== before.cover_url || !!before.cover_key) ? MANUAL_COVER : 0)
     runInTransaction(this.db, () => {
+      if (confirmNames || confirming) {
+        const current = this.getTrackRow(id)
+        if (!current || (input.confirmNames ?? input.confirmLyricReview) !== reviewVersion(current, confirmNames ? 'names' : 'lyrics')) {
+          throw new Error('资料有更新，请重新打开歌曲核对。')
+        }
+      }
+      if (confirmNames) {
+        // This is a user-confirmed library entry. It has no external provider ID.
+        this.removeStaleEvidence(row)
+        this.db.prepare(`INSERT INTO track_enrichment(track_id, size, modified_at, source, evidence_json)
+          VALUES(?, ?, ?, 'catalog', json_object('nameConfirmedAt', ?)) ON CONFLICT(track_id) DO UPDATE SET
+            source='catalog', evidence_json=json_set(evidence_json, '$.nameConfirmedAt', json_extract(excluded.evidence_json, '$.nameConfirmedAt'))`)
+          .run(id, row.size, row.modified_at, Date.now())
+      }
       this.db.prepare(`
         UPDATE tracks SET title = ?, artist = ?, album = ?, cover_url = ?, manual_lyrics = ?,
             manual_song_fields = manual_song_fields | ?, updated_at = ?
@@ -950,7 +1039,9 @@ export class LibraryService {
         coverInput !== undefined && nextCover === before.cover_url ? row.cover_url : nextCover,
         lyrics === undefined ? row.manual_lyrics : lyrics, edited, Date.now(), id)
       if (lyrics !== undefined) {
-        const timing = input.keepLyricTiming === true && lyrics ? parseTiming(row.soniox_json, lyrics) : undefined
+        const keepTiming = input.keepLyricTiming === true || (confirming && input.lyrics === undefined)
+        const timing = keepTiming && lyrics ? parseTiming(row.soniox_json, lyrics) : undefined
+        if (confirming && keepTiming && !timing) throw new Error('行数与原时间轴不一致，请检查后再保存。')
         if (timing && timing.status !== 'unclear') {
           const corrected = { ...timing, status: 'ready', corrected: true, confidence: null }
           this.db.prepare(`UPDATE track_enrichment SET evidence_json = json_set(evidence_json, '$.manualTiming', json(?))
@@ -1028,7 +1119,7 @@ export class LibraryService {
       COUNT(*) FILTER (WHERE t.checked_at IS NOT NULL AND t.missing_file IS NOT 1 AND t.size > 0) AS checked,
       COUNT(*) FILTER (WHERE t.source_id = 'local' AND t.size = 0 AND t.missing_file IS NOT 1) AS empty,
       COUNT(*) FILTER (WHERE t.missing_file = 1) AS missing,
-      (SELECT COUNT(*) FROM local_file_issues WHERE is_alias = 1) AS aliases,
+      (SELECT COUNT(*) FROM local_file_issues i JOIN tracks a ON a.id = i.track_id WHERE i.is_alias = 1 AND a.is_deleted = 0) AS aliases,
       COUNT(*) FILTER (WHERE t.audio_issue IS NOT NULL OR (t.source_id = 'local' AND t.size = 0) OR t.missing_file = 1) AS problems,
       COUNT(*) FILTER (WHERE t.audio_issue = 'shortened' AND t.missing_file IS NOT 1) AS shortened,
       COUNT(*) FILTER (WHERE t.audio_issue = 'preview' AND t.missing_file IS NOT 1) AS preview,
@@ -1148,29 +1239,38 @@ export class LibraryService {
 
   private writeEnrichment(row: TrackRow, target: EnrichmentTarget, input: EnrichmentResult, mirror?: WebMetadata): boolean {
     const priorId = row.mb_recording_id || row.ai_identified_at != null
-    // Mirror only values still owned by the preceding sync. Desktop edits and other
-    // identification results always take priority, even if the Web copy is newer.
+    // Ordinarily only values owned by the preceding sync can be replaced.
+    // Older searches could mark an entire track identified after only filling
+    // its cover. Allow proven encoding repairs on the same recording, per field.
+    // A verified Baidu rename can change the catalog key because it includes
+    // mtime. writeCloudTrack discards the previous analysis on replacements.
     const sameSource = mirror && (row.mirror_id === mirror.webId ||
-      (row.mirror_id && row.mirror_id.startsWith(CATALOG_PREFIX) !== mirror.webId.startsWith(CATALOG_PREFIX)))
+      (row.mirror_id && row.mirror_id.startsWith(CATALOG_PREFIX) !== mirror.webId.startsWith(CATALOG_PREFIX)) ||
+      (row.mirror_id?.startsWith(CATALOG_PREFIX) && mirror.webId.startsWith(CATALOG_PREFIX) &&
+        input.evidence?.sameAudio === true))
     const prior = (sameSource && !priorId && row.mirrored_values
       ? JSON.parse(row.mirrored_values) : {}) as Partial<Record<number, string | null>>
     const owned: Record<number, string | null> = {}
     const locked = (flag: number): boolean => Boolean(row.manual_song_fields & flag)
+    const repairs = mirror && (sameSource || input.evidence?.sameAudio === true)
+      ? tagRepairs(row, input) & ~row.manual_song_fields : 0
     const sameIdentity = target.title === row.title && target.artist === row.artist && target.album === row.album &&
       target.mbRecordingId === row.mb_recording_id && target.identifiedAt === (row.mb_identified_at ?? row.ai_identified_at)
     const differs = (before: string | null, after?: string): boolean =>
       Boolean(before && after && searchText(before).trim() !== searchText(after).trim())
     const conflict = row.source_id === 'baidu' && priorId &&
-      (differs(row.title, input.title) || differs(row.artist, input.artist))
+      (!(repairs & MANUAL_TITLE) && differs(row.title, input.title) ||
+       !(repairs & MANUAL_ARTIST) && differs(row.artist, input.artist))
     const fill = (current: string | null, mask: number, next?: string): string | null => {
-      if (!sameIdentity || conflict || locked(mask) || current && prior[mask] !== current) return current
+      if (!sameIdentity || conflict || locked(mask) || current && prior[mask] !== current && !(repairs & mask)) return current
       const value = cleanIdentificationText(next, mask === MANUAL_COVER ? 2000 : 500)
         ?? (mirror && prior[mask] === current ? null : current)
       if (mirror) owned[mask] = value
       return value
     }
-    const replaceTitle = sameIdentity && !priorId && !locked(MANUAL_TITLE) &&
-      (row.title === basename(row.path, extname(row.path)) || prior[MANUAL_TITLE] === row.title)
+    const replaceTitle = sameIdentity && !conflict && !locked(MANUAL_TITLE) &&
+      (repairs & MANUAL_TITLE || !priorId &&
+        (row.title === basename(row.path, extname(row.path)) || prior[MANUAL_TITLE] === row.title))
     const title = replaceTitle ? cleanIdentificationText(input.title) ?? row.title : row.title
     if (mirror && replaceTitle) owned[MANUAL_TITLE] = title
     const artist = fill(row.artist, MANUAL_ARTIST, input.artist)
@@ -1195,12 +1295,18 @@ export class LibraryService {
       !!duration && !!row.duration_sec && Math.abs(row.duration_sec - duration) < 1)
     const omitLyrics = hasOwnLyrics || (conflict && !sameRecording)
     const evidence = { ...input.evidence }
+    // A locally confirmed pair survives analysis and mirror refresh. Do not
+    // attach a remote confirmation to different, locally edited names.
+    if (row.name_confirmed_at && (row.manual_song_fields & 3) === 3) evidence.nameConfirmedAt = row.name_confirmed_at
+    else if (!mirror || !Number.isSafeInteger(evidence.nameConfirmedAt) || Number(evidence.nameConfirmedAt) <= 0 ||
+      title !== input.title || artist !== input.artist) delete evidence.nameConfirmedAt
     // Only the local scanner may authorize a replacement for automatic billing.
     delete evidence.clipReplacement
     if (omitLyrics) delete evidence.soniox
     if (conflict && !sameRecording) delete evidence.sharedInfo
     const known = !mirror && row.enriched_source && row.enriched_source !== 'tags'
-    const source = !sameIdentity || known ? row.enriched_source : input.source ?? row.enriched_source
+    const source = evidence.nameConfirmedAt ? 'catalog'
+      : !sameIdentity || known ? row.enriched_source : input.source ?? row.enriched_source
     const link = !sameIdentity || known ? row.metadata_url : metadataLink(input.url)
     const original = JSON.stringify({ title: row.title, artist: row.artist, album: row.album, coverUrl: row.cover_url, durationSec: row.duration_sec })
     const now = Date.now()
@@ -1259,10 +1365,14 @@ export class LibraryService {
     const isManual = (mask: number): boolean => Boolean(row.manual_song_fields & mask)
     // Keep previously curated fields and confirmed MusicBrainz metadata. AI can
     // fill missing fields independently; absent search values never clear them.
-    const title = !isManual(MANUAL_TITLE) && !row.mb_recording_id && row.title === basename(row.path, extname(row.path))
+    const repairs = tagRepairs(row, result)
+    const title = !isManual(MANUAL_TITLE) && !row.mb_recording_id &&
+      (row.title === basename(row.path, extname(row.path)) || repairs & MANUAL_TITLE)
       ? cleanIdentificationText(result.title) ?? row.title : row.title
-    const artist = !isManual(MANUAL_ARTIST) && !row.artist ? cleanIdentificationText(result.artist) : row.artist
-    const album = !isManual(MANUAL_ALBUM) && !row.album ? cleanIdentificationText(result.album) : row.album
+    const artist = !isManual(MANUAL_ARTIST) && (!row.artist || repairs & MANUAL_ARTIST)
+      ? cleanIdentificationText(result.artist) ?? row.artist : row.artist
+    const album = !isManual(MANUAL_ALBUM) && (!row.album || repairs & MANUAL_ALBUM)
+      ? cleanIdentificationText(result.album) ?? row.album : row.album
     const cover = !isManual(MANUAL_COVER) && !row.cover_url ? trustedCoverUrl(result.coverUrl) : row.cover_url
     const now = Date.now()
     this.db.prepare(`
@@ -1319,9 +1429,41 @@ export class LibraryService {
     return changed
   }
 
-  async deleteLocalTrack(id: string): Promise<TrackDetail> {
+  private removeLocalIndex(row: TrackRow): TrackDetail {
+    return runInTransaction(this.db, () => {
+      if (row.is_alias) {
+        const other = row.alternate_id && this.getTrackRow(row.alternate_id)
+        if (!other || other.id === row.id || other.source_id !== 'local' || other.is_alias || other.missing_file ||
+            this.pendingLocalDeletes.has(other.path) || row.path.normalize('NFC') !== other.path.normalize('NFC')) {
+          throw new Error('找不到保留的原件，请重新扫描音乐库。')
+        }
+        const a = validateLocalTrackFileSync(row.path)
+        const b = validateLocalTrackFileSync(other.path)
+        if (a.dev !== b.dev || a.ino !== b.ino || a.size !== row.size || b.size !== other.size) {
+          throw new Error('两条路径已不再指向同一份音频，请重新扫描音乐库。')
+        }
+        // Keep personal lists on the surviving spelling. Never trash a shared file.
+        this.db.prepare('INSERT OR IGNORE INTO favorites SELECT ?, added_at FROM favorites WHERE track_id = ?').run(other.id, row.id)
+        this.db.prepare(`INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position, added_at)
+          SELECT playlist_id, ?, position, added_at FROM playlist_tracks WHERE track_id = ?`).run(other.id, row.id)
+        this.db.prepare('UPDATE queue_tracks SET track_id = ? WHERE track_id = ?').run(other.id, row.id)
+      } else {
+        verifyMissingLocalTrack(row.path)
+      }
+      const changed = this.db.prepare(`UPDATE tracks SET is_deleted = 1, updated_at = ?
+        WHERE id = ? AND source_id = 'local' AND is_deleted = 0 AND path = ? AND size = ? AND modified_at = ?`)
+        .run(Date.now(), row.id, row.path, row.size, row.modified_at)
+      if (!changed.changes) throw new Error('曲目已变化，请刷新后重试。')
+      this.db.prepare('DELETE FROM local_file_issues WHERE track_id = ?').run(row.id)
+      return rowToTrackDetail(row)
+    })
+  }
+
+  async deleteLocalTrack(id: string, version: string): Promise<TrackDetail> {
     const row = this.getTrackRow(id)
     if (!row || row.source_id !== 'local') throw new Error('本地曲目不存在或已被删除。')
+    if (!version || version !== rowToTrack(row).localDeleteVersion) throw new Error('曲目已变化，请刷新后重新确认。')
+    if (row.is_alias || row.missing_file) return this.removeLocalIndex(row)
     if (this.pendingLocalDeletes.has(row.path)) {
       throw new Error('该曲目正在移入废纸篓，请稍后重试。')
     }
@@ -1334,8 +1476,14 @@ export class LibraryService {
       // Close the async validation window: do not trash a replaced or modified
       // file based on stale metadata from the first check.
       const current = validateLocalTrackFileSync(row.path, false)
-      if (!sameLocalTrackFile(before, current)) {
+      const latest = this.getTrackRow(id)
+      if (!sameLocalTrackFile(before, current) || !latest || rowToTrack(latest).localDeleteVersion !== version ||
+          current.size !== row.size || Math.trunc(current.mtimeMs) !== row.modified_at) {
         throw new Error('本地音频文件在操作期间已变化，请刷新后重试。')
+      }
+      if (this.db.prepare(`SELECT 1 FROM local_file_issues i JOIN tracks a ON i.track_id = a.id
+          WHERE i.alternate_id = ? AND i.is_alias = 1 AND a.is_deleted = 0`).get(id)) {
+        throw new Error('此文件还有重复路径，请先从「重复路径」列表移除多余记录。')
       }
 
       // Intent and tombstone are committed together; an interrupted operation
@@ -1393,7 +1541,46 @@ export class LibraryService {
     this.db.prepare('DELETE FROM track_enrichment WHERE track_id = ?').run(id)
   }
 
+  /** Only an observed move of the same Baidu object may rebind a historical search. */
+  verifiedBaiduMove(track: TrackDetail, songId: string, previous: string): boolean {
+    return track.sourceId === 'baidu' && !!track.remoteId && !!this.db.prepare(`SELECT 1 FROM baidu_song_moves
+      WHERE track_id = ? AND remote_id = ? AND song_id = ? AND old_path = ? AND current_path = ?
+        AND size = ? AND modified_at = ?`).get(track.id, track.remoteId, songId, previous, track.path, track.size, track.modifiedAt)
+  }
+
+  private moveBaiduInfo(id: string, from: string, to: string, verified?: CloudEntry): void {
+    const meta = this.db.prepare("SELECT id FROM song_meta WHERE source='baidu' AND path=?").get(from)
+    if (!meta) return
+    this.db.prepare("UPDATE song_meta SET path=? WHERE source='baidu' AND path=?").run(to, from)
+    this.db.prepare("UPDATE song_info_tasks SET path=? WHERE source='baidu' AND track_id=? AND path=?")
+      .run(to, id, from)
+    if (!verified) return
+    this.db.prepare(`UPDATE baidu_song_moves SET current_path=?, modified_at=?
+      WHERE track_id=? AND remote_id=? AND song_id=? AND size=?`)
+      .run(to, verified.modifiedAt, id, verified.id, meta.id, verified.size)
+    if (from.startsWith('/')) this.db.prepare('INSERT OR REPLACE INTO baidu_song_moves VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(id, verified.id, meta.id, from, to, verified.size, verified.modifiedAt)
+  }
+
+  /** Free a reused path without giving the new file the previous recording's ID, likes or edits. */
+  private reserveBaiduPath(entry: CloudEntry): void {
+    const occupied = this.db.prepare(`SELECT id FROM tracks WHERE source_id='baidu' AND path=?
+      AND remote_id IS NOT NULL AND remote_id<>?`).get(entry.path, entry.id) as { id: string } | undefined
+    if (!occupied) return
+    // Private tombstone, outside every absolute import root. A later listing
+    // can still recover this identity by fs_id (including an A/B path swap).
+    const retired = 'corner-retired:' + occupied.id
+    this.moveBaiduInfo(occupied.id, entry.path, retired)
+    this.db.prepare('UPDATE tracks SET path=?, is_deleted=1, updated_at=? WHERE id=?')
+      .run(retired, Date.now(), occupied.id)
+  }
+
   upsertCloudTrack(sourceId: 'baidu' | 'quark', entry: CloudEntry, syncToken: number): CloudUpsertResult {
+    if (sourceId === 'baidu') return this.upsertBaiduTrack(entry, syncToken)
+    return this.writeCloudTrack(sourceId, entry, syncToken)
+  }
+
+  private writeCloudTrack(sourceId: 'baidu' | 'quark', entry: CloudEntry, syncToken: number): CloudUpsertResult {
     const now = Date.now()
     const remoteId = entry.id
     const digest = sourceId === 'baidu' && typeof entry.md5 === 'string' && /^[a-f0-9]{32}$/i.test(entry.md5)
@@ -1401,19 +1588,35 @@ export class LibraryService {
     const title = basename(entry.name, extname(entry.name))
 
     const byRemote = this.db.prepare(`
-      SELECT id, path, title, size, modified_at, is_deleted, mb_recording_id, ai_identified_at, manual_song_fields, checked_at, md5
+      SELECT id, path, title, size, modified_at, is_deleted, mb_recording_id, ai_identified_at, manual_song_fields, checked_at, md5, listed_md5
       FROM library_tracks
       WHERE source_id = ? AND remote_id = ? LIMIT 1
     `).get(sourceId, remoteId) as
-      Pick<TrackRow, 'id' | 'path' | 'title' | 'size' | 'modified_at' | 'is_deleted' | 'mb_recording_id' |
-        'ai_identified_at' | 'manual_song_fields' | 'checked_at' | 'md5'> | undefined
+      (Pick<TrackRow, 'id' | 'path' | 'title' | 'size' | 'modified_at' | 'is_deleted' | 'mb_recording_id' |
+        'ai_identified_at' | 'manual_song_fields' | 'checked_at' | 'md5'> & { listed_md5: string | null }) | undefined
 
     if (byRemote) {
-      const same = byRemote.size === entry.size && byRemote.modified_at === entry.modifiedAt
-      if (!same) this.invalidateFileAnalysis(byRemote.id)
-      const nextTitle = (same && byRemote.checked_at || byRemote.mb_recording_id || byRemote.ai_identified_at != null || (byRemote.manual_song_fields & MANUAL_TITLE)) ? byRemote.title : title
       const pathChanged = byRemote.path !== entry.path
-      const changed = pathChanged ||
+      const conflict = !!(digest && byRemote.listed_md5 && digest !== byRemote.listed_md5)
+      // A Baidu move can advance the timestamp without changing a single audio byte.
+      const same = byRemote.size === entry.size && !conflict && (byRemote.modified_at === entry.modifiedAt ||
+        (pathChanged && !!digest && (digest === byRemote.listed_md5 || digest === byRemote.md5)))
+      if (!same) {
+        this.invalidateFileAnalysis(byRemote.id)
+        if (sourceId === 'baidu') this.db.prepare('DELETE FROM baidu_song_moves WHERE track_id=?').run(byRemote.id)
+      } else if (pathChanged && sourceId === 'baidu') {
+        this.db.prepare(`UPDATE track_enrichment SET modified_at=?, search_text=NULL
+          WHERE track_id=? AND size=? AND modified_at=?`).run(entry.modifiedAt, byRemote.id, entry.size, byRemote.modified_at)
+      }
+      if (sourceId === 'baidu' && pathChanged) {
+        // Preserve the saved result for an ID+size rename even on older clients
+        // without a listing digest. Only a verified version may overlay current lyrics.
+        const compatible = !conflict && byRemote.size === entry.size
+        this.moveBaiduInfo(byRemote.id, byRemote.path, compatible ? entry.path : 'corner-previous:' + randomUUID(),
+          same ? entry : undefined)
+      }
+      const nextTitle = (same && byRemote.checked_at || byRemote.mb_recording_id || byRemote.ai_identified_at != null || (byRemote.manual_song_fields & MANUAL_TITLE)) ? byRemote.title : title
+      const changed = pathChanged || conflict ||
         byRemote.title !== nextTitle ||
         byRemote.size !== entry.size ||
         byRemote.modified_at !== entry.modifiedAt
@@ -1470,7 +1673,44 @@ export class LibraryService {
   }
 
   upsertBaiduTrack(entry: CloudEntry, syncToken: number): CloudUpsertResult {
-    return this.upsertCloudTrack('baidu', entry, syncToken)
+    const write = () => {
+      this.reserveBaiduPath(entry)
+      return this.writeCloudTrack('baidu', entry, syncToken)
+    }
+    return this.db.isTransaction ? write() : runInTransaction(this.db, write)
+  }
+
+  /** Commit a complete listing at once. Failed pagination cannot orphan an existing playlist. */
+  applyBaiduListing(rootPath: string, entries: CloudEntry[], playlistName?: string): BaiduImportResult {
+    return runInTransaction(this.db, () => {
+      const token = this.createSyncToken()
+      const playlistId = playlistName ? this.createPlaylist(playlistName).id : this.ensurePlaylistForRoot('baidu', rootPath)
+      const root = rootPathFilter(rootPath)
+      const previous = this.db.prepare(`SELECT id, path, title, artist FROM tracks
+        WHERE source_id='baidu' AND is_deleted=0 AND ${root.sql}`).all(...root.params) as unknown as SyncTrackDetail[]
+      const prior = new Map(previous.map(t => [t.id, t]))
+      const active = new Set<string>()
+      const addedTracks: SyncTrackDetail[] = [], updatedTracks: SyncTrackDetail[] = []
+      this.markBaiduRootStale(rootPath, token)
+      for (const entry of entries) {
+        const outcome = this.upsertBaiduTrack(entry, token)
+        const id = outcome.trackId
+        if (active.has(id)) throw new Error('网盘目录在读取期间有变化，请重新同步。')
+        active.add(id)
+        if (outcome.status === 'unchanged') continue
+        const row = this.getTrackRow(id)!
+        const detail = { id, title: row.title, artist: row.artist, path: row.path }
+        const old = prior.get(id)
+        if (!old && outcome.status === 'added') addedTracks.push(detail)
+        else updatedTracks.push({ ...detail, previousPath: old && old.path !== row.path ? old.path : outcome.previousPath ?? undefined })
+      }
+      this.finalizeBaiduRootSync(rootPath, token)
+      const removedTracks = previous.filter(t => !active.has(t.id))
+      this.replacePlaylistTracks(playlistId, [...active])
+      this.upsertLibraryRoot('baidu', rootPath, playlistId)
+      return { rootPath, playlistId, scanned: entries.length, added: addedTracks.length,
+        updated: updatedTracks.length, removed: removedTracks.length, addedTracks, updatedTracks, removedTracks }
+    })
   }
 
   markCloudRootStale(sourceId: 'baidu' | 'quark', rootPath: string, syncToken: number): void {
@@ -2215,13 +2455,13 @@ export class LibraryService {
 }
 
 function runInTransaction<T>(db: LibraryDatabase, fn: () => T): T {
-  db.exec('BEGIN')
+  db.exec('SAVEPOINT corner_write')
   try {
     const result = fn()
-    db.exec('COMMIT')
+    db.exec('RELEASE corner_write')
     return result
   } catch (error) {
-    db.exec('ROLLBACK')
+    db.exec('ROLLBACK TO corner_write; RELEASE corner_write')
     throw error
   }
 }

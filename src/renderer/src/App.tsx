@@ -686,7 +686,7 @@ export default function App() {
     [activePlaylistId, playlists]
   )
   const visibleBaiduEntries = useMemo(
-    () => baiduEntries.filter(entry => entry.isDirectory || isAudioFile(entry.name)),
+    () => baiduEntries.filter(entry => entry.isDirectory || isAudioFile(entry.name) || /\.wma$/i.test(entry.name)),
     [baiduEntries]
   )
   const visibleWebdavEntries = useMemo(

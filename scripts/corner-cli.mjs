@@ -492,7 +492,9 @@ Both targets (desktop by default; add --web for the Web library):
   corner --web track transcribe <trackId>  queue paid Soniox transcription for an eligible song
   corner track edit <trackId> [--kind song|instrumental|unknown|auto] [--title <title>] [--artist <artist>|--clear-artist] [--album <album>|--clear-album] [--cover-url <url>|--clear-cover] [--lyrics-file <path>|--clear-lyrics]
                                           edit library metadata (does not write file tags)
-  corner track delete <trackId> --yes     move local file to Trash and soft-delete index
+  corner track confirm-names <trackId>    confirm the existing title and artist (also --web)
+  corner track confirm-lyrics <trackId>   approve a pending transcript with its timing (also --web)
+  corner track delete <id> [id...] --yes  move local originals to Trash, remove duplicate/missing path records only
   corner download <trackId> [--out <path>] download track audio to local disk
   corner song-info --track <trackId>       start the complete AI lookup for a library track
   corner song-info --prompt <text>        query and save complete song information
@@ -844,10 +846,21 @@ async function main() {
       case 'track': {
         const [sub, ...subArgs] = flags
         const trackId = subArgs[0]
-        const usage = 'Usage: corner track <identify|apply-identification|transcribe|edit|delete> <trackId> ...'
+        const usage = 'Usage: corner track <identify|apply-identification|transcribe|edit|confirm-names|confirm-lyrics|delete> <trackId> ...'
         if (!trackId || trackId.startsWith('--')) throw new Error(usage)
         const trackUrl = `/tracks/${encodeURIComponent(trackId)}`
-        if (sub === 'transcribe') {
+        if (sub === 'confirm-lyrics' || sub === 'confirm-names') {
+          if (subArgs.length !== 1) throw new Error(usage)
+          const current = await request(trackUrl)
+          const names = sub === 'confirm-names'
+          const token = names ? current.nameReviewVersion : current.lyricReviewVersion
+          if (!token) throw new Error(names ? '没有可确认的曲名和歌手。' : '没有待校对的歌词。')
+          const data = await request(trackUrl, 'PATCH', { title: current.title, artist: current.artist,
+            [names ? 'confirmNames' : 'confirmLyricReview']: token })
+          if (names ? data.identificationSource !== 'confirmed' : !data.soniox?.corrected) throw new Error('确认未生效，请刷新后核对。')
+          if (useJson) print(data, true)
+          else console.log(`${names ? '已确认资料' : '已校对歌词'} · ${data.title} — ${data.artist || '未知歌手'}`)
+        } else if (sub === 'transcribe') {
           if (!leadingWeb || subArgs.length !== 1) throw new Error('Usage: corner --web track transcribe <trackId>')
           const job = await request(`${trackUrl}/transcribe`, 'POST', { provider: 'soniox' })
           if (useJson) print(job, true)
@@ -918,9 +931,28 @@ async function main() {
             console.error('Refusing to delete without explicit confirmation. Re-run with --yes to move the original file to Trash.')
             process.exit(1)
           }
-          const data = await request(trackUrl, 'DELETE')
-          if (useJson) print(data, true)
-          else console.log(`Moved to Trash: ${data.track.title} — ${data.track.artist || 'unknown'}\n${data.track.path}`)
+          const ids = [...new Set(subArgs.filter(a => a !== '--yes'))]
+          if (!ids.length || ids.some(id => !/^[0-9a-f-]{36}$/i.test(id))) throw new Error(usage)
+          const snapshots = []
+          for (const id of ids) {
+            const path = `/tracks/${encodeURIComponent(id)}`
+            const row = await request(path)
+            if (row.sourceId !== 'local' || !row.localDeleteVersion) throw new Error('请先更新 Corner，只能删除本机曲库中的曲目。')
+            snapshots.push({ id, path, version: row.localDeleteVersion })
+          }
+          const results = []
+          for (const { id, path, version } of snapshots) {
+            try {
+              const data = await request(`${path}?version=${encodeURIComponent(version)}`, 'DELETE')
+              results.push(data)
+              if (!useJson) console.log(`${data.indexOnly ? 'Removed index entry' : 'Moved to Trash'}: ${data.track.title}\n${data.track.path}`)
+            } catch (error) {
+              results.push({ id, ok: false, error: error.message })
+              if (!useJson) console.error(id, error.message)
+              process.exitCode = 1
+            }
+          }
+          if (useJson) print(results.length === 1 ? results[0] : results, true)
         } else {
           throw new Error(usage)
         }

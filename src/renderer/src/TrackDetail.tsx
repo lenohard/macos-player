@@ -53,6 +53,7 @@ const NOTE_NAMES = { speech: '以说话声为主', nature: '以自然声为主',
   short: '可分析的音频较短', conflict: '人声证据不足' }
 const KIND_NAMES = { song: '歌曲', instrumental: '纯音乐', unknown: '待判断' } satisfies Record<TrackKind, string>
 type EditDraft = {
+  lyricVersion?: string
   kind: TrackKind | 'auto'
   initialKind: TrackKind | 'auto'
   clearLocalCover: boolean
@@ -131,7 +132,8 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
   const transcription = useRef<AbortController | null>(null)
   useEffect(() => () => { transcription.current?.abort() }, [track.id])
   const [editError, setEditError] = useState<string | null>(null)
-  const [editSaved, setEditSaved] = useState(false)
+  const [editSaved, setEditSaved] = useState('')
+  const [confirmError, setConfirmError] = useState('')
 
   const currentTask = tasks.find(task => task.trackId === track.id && task.status === 'running')
   const lastTask = tasks.find(task => task.trackId === track.id && task.status !== 'running')
@@ -186,11 +188,16 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
   const selected = section === 'lyrics' && !canSeeLyrics ? 'info' : section ?? preferred
   const manualTime = !!detail?.soniox?.starts.length && keepTiming
   const timingMatches = !!editDraft && editDraft.lyrics.trim().split('\n').length === detail?.soniox?.starts.length
-  const source = detail?.soniox?.corrected ? '手动校对' : hasManualOverride ? '手动填写' :
+  const lyricsChanged = editDraft?.lyrics !== editDraft?.initialLyrics
+  const approveEdit = !!editDraft?.lyricVersion && !!editDraft.lyrics.trim() && (editLyrics || lyricsChanged)
+  const source = detail?.soniox?.corrected ? '已校对' : hasManualOverride ? '手动填写' :
     detail?.soniox?.starts.length ? 'Soniox 转录' : localLyrics ? (detail?.fromWeb ? '来自 Corner Web' : '本地歌词') :
     songMeta?.lyricsBilingual.length ? '双语歌词' : '已保存歌词'
   const unchecked = detail?.soniox?.status === 'unclear'
   const identifying = detail?.identified || track.identified
+  const suggested = detail && songMeta?.found && !currentTask && !readingMeta &&
+    [songMeta.title && songMeta.title !== title, songMeta.artist && songMeta.artist !== artist,
+      songMeta.album && songMeta.album !== album].some(Boolean) ? songMeta : undefined
   const busy = sending || !!detail?.transcribing
   const displayError = transcriptionError || detail?.transcriptionError
   const classification = detail?.kindSource === 'manual' ? '手动标记' :
@@ -256,7 +263,7 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
       const updated = await api.trackEdit(track.id, { title: fresh.title, artist: fresh.artist, lyrics: draftLyrics.trim() })
       setDetail(updated)
       setDraftLyrics(null)
-      setEditSaved(true)
+      setEditSaved('已采用歌词草稿')
       onLibraryChanged?.(updated)
     } catch (error) {
       setTranscriptionError(error instanceof Error ? error.message : '未能保存歌词。')
@@ -277,19 +284,47 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
     }
   }
 
-  function openEditor(lyricsFirst = false): void {
-    if (!detail || readingMeta) return
+  async function confirmExisting(names: boolean): Promise<void> {
+    const version = names ? detail?.nameReviewVersion : detail?.lyricReviewVersion
+    if (!version || !detail || editBusy) return
+    setEditBusy(true)
+    setConfirmError('')
+    setEditSaved('')
+    try {
+      const updated = await api.trackEdit(detail.id, {
+        title: detail.title, artist: detail.artist,
+        ...(names ? { confirmNames: version } : { confirmLyricReview: version })
+      })
+      if (names ? updated.identificationSource !== 'confirmed' : !updated.soniox?.corrected) {
+        throw new Error('确认未生效，请更新 Corner 后重试。')
+      }
+      setDetail(updated)
+      setDetailRequest(key => key + 1)
+      setEditSaved(names ? '已确认曲名和歌手' : '歌词已校对，已保留时间轴')
+      onLibraryChanged?.(updated)
+    } catch (error) {
+      setConfirmError(error instanceof Error ? error.message : '请刷新后重新核对。')
+    } finally {
+      setEditBusy(false)
+    }
+  }
+
+  function openEditor(lyricsFirst = false, fromLookup = false): void {
+    if (!detail || readingMeta || editBusy) return
+    const names = fromLookup ? suggested : undefined
+    setConfirmError('')
     setEditLyrics(lyricsFirst)
     setKeepTiming(true)
     const lyrics = detail.manualLyrics ?? cachedLyrics
     const selection = detail.kindSource === 'manual' ? detail.kind ?? 'unknown' : 'auto'
     setEditDraft({
+      lyricVersion: detail.lyricReviewVersion,
       kind: selection,
       initialKind: selection,
       clearLocalCover: false,
-      title: detail.title,
-      artist: detail.artist ?? '',
-      album: detail.album ?? '',
+      title: names?.title || detail.title,
+      artist: names?.artist || detail.artist || '',
+      album: names?.album || detail.album || '',
       coverUrl: localArt ? '' : detail.coverUrl ?? '',
       lyrics,
       initialTitle: detail.title,
@@ -299,7 +334,7 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
       initialLyrics: lyrics
     })
     setEditError(null)
-    setEditSaved(false)
+    setEditSaved('')
   }
 
   function updateEdit(field: EditableField, value: string): void {
@@ -322,7 +357,8 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
     if (editDraft.album !== editDraft.initialAlbum) input.album = editDraft.album.trim() || null
     if (editDraft.kind !== editDraft.initialKind) input.kind = editDraft.kind === 'auto' ? null : editDraft.kind
     if (editDraft.clearLocalCover || editDraft.coverUrl !== editDraft.initialCoverUrl) input.coverUrl = editDraft.coverUrl.trim() || null
-    if (editDraft.lyrics !== editDraft.initialLyrics) {
+    if (approveEdit) input.confirmLyricReview = editDraft.lyricVersion
+    if (lyricsChanged) {
       input.lyrics = editDraft.lyrics === '' ? null : editDraft.lyrics
       if (manualTime && timingMatches) input.keepLyricTiming = true
     }
@@ -331,6 +367,7 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
     try {
       const fresh = await api.trackGetDetail(detail.id)
       if (!fresh || fresh.modifiedAt !== detail.modifiedAt || fresh.size !== detail.size ||
+          (approveEdit && fresh.lyricReviewVersion !== editDraft.lyricVersion) ||
           fresh.title !== editDraft.initialTitle || (fresh.artist || '') !== editDraft.initialArtist ||
           (input.album !== undefined && (fresh.album || '') !== editDraft.initialAlbum) ||
           (input.coverUrl !== undefined && fresh.coverUrl !== detail.coverUrl) ||
@@ -343,7 +380,7 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
       setDetail(updated)
       setDetailRequest(value => value + 1)
       setEditDraft(null)
-      setEditSaved(true)
+      setEditSaved(approveEdit ? updated.soniox?.corrected ? '歌词已校对，已保留时间轴' : '歌词已校对，已保存为纯文本' : '曲目信息已更新')
       onLibraryChanged?.(updated)
     } catch (error) {
       setEditError(problemHint(error))
@@ -492,8 +529,10 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
               tone={downloadStatus.ok ? 'success' : 'error'} onDismiss={() => setDownloadStatus(null)} />
           )}
           {editSaved && (
-            <ActionNotice title="曲目信息已更新" tone="success" onDismiss={() => setEditSaved(false)} />
+            <ActionNotice title={editSaved} tone="success" onDismiss={() => setEditSaved('')} />
           )}
+          {confirmError && <ActionNotice title="暂时无法确认" message={confirmError}
+            action={{ label: '刷新资料', run: () => { setConfirmError(''); setDetailRequest(key => key + 1) } }} />}
           {detailFailed && <ActionNotice title="无法读取曲目资料" action={{ label: '重试', run: () => { setDetailFailed(false); setDetailRequest(key => key + 1) } }} />}
           {selected === 'file' && detail && <section className="record-file" aria-label="文件资料">
             <dl className="detail-meta">
@@ -555,7 +594,7 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
             </div>
             </dl>
             {onDelete && <button type="button" className="quiet-button danger" onClick={onDelete}>
-              {track.sourceId === 'local' ? '删除本地曲目' : '删除网盘文件…'}
+              {track.sourceId !== 'local' ? '删除网盘文件…' : issue === 'duplicate' || issue === 'missing' ? '仅移除记录' : '删除本地曲目'}
             </button>}
           </section>}
 
@@ -566,6 +605,11 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
               setDetailRequest(key => key + 1)
               onLibraryChanged?.(updated)
             }} />
+            {detail?.nameReviewVersion && <div className="record-review">
+              <p>曲名和歌手都正确？确认后将标为已识别。</p>
+              <button type="button" className="quiet-button" disabled={editBusy}
+                onClick={() => void confirmExisting(true)}>确认现有资料</button>
+            </div>}
             {detail && <div className="record-operation">
               <span className="record-operation-sign"><MusicGlyph name="search" /></span>
               <div>
@@ -579,6 +623,11 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
                 ? <button type="button" className="quiet-button" onClick={() => onOpenTasks()}>查看任务</button>
                 : <button type="button" className="quiet-button" disabled={startingLookup}
                    onClick={() => void startLookup()}>{startingLookup ? '启动中…' : hasIntro ? '更新资料' : '查找资料'}</button>}
+            </div>}
+            {suggested && <div className="record-review">
+              <p><b>检索结果与曲库不同</b><br />{[suggested.title, suggested.artist, suggested.album].filter(Boolean).join(' · ')}</p>
+              <button type="button" className="quiet-button" disabled={editBusy}
+                onClick={() => openEditor(false, true)}>核对并采用</button>
             </div>}
             {lookupError && <ActionNotice title="未能启动检索" message="检查曲目是否仍在库中，或稍后重试。"
               onDismiss={() => setLookupError(false)} />}
@@ -608,6 +657,8 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
                 translation={!hasManualOverride && words === savedLyrics ? songMeta?.lyricsBilingual : undefined}
                 positionSec={positionSec} playing={playing} onPlayAt={unavailable ? undefined : onPlayAt}
                 onEdit={() => openEditor(true)}
+                confirming={editBusy}
+                onConfirm={detail?.lyricReviewVersion ? () => void confirmExisting(false) : undefined}
                 onLegacy={allowLegacy ? () => void startTranscription('legacy') : undefined} />
             : <section className="record-empty-lyrics" aria-label="歌词">
                 <div className="record-empty-icon">{busy ? <span className="notice-spinner" /> : <MusicGlyph name="words" size={24} />}</div>
@@ -649,7 +700,8 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
           <>
             <button type="button" className="quiet-button" disabled={editBusy} onClick={() => setEditDraft(null)}>取消</button>
             <button type="submit" form="track-edit-form" className="primary-button"
-              disabled={editBusy || !editDraft.title.trim()}>{editBusy ? '保存中…' : '保存'}</button>
+              disabled={editBusy || !editDraft.title.trim()}>{editBusy ? '保存中…' :
+                approveEdit ? lyricsChanged ? '保存并确认' : '确认无误' : '保存'}</button>
           </>
         }>
           <div className="music-segments editor-choice" role="group" aria-label="编辑内容">
@@ -690,7 +742,7 @@ export default function TrackDetail({ track, tasks, onOpenTasks, onRefreshTasks,
             <textarea id="track-edit-lyrics" className="track-edit-lyrics" value={editDraft.lyrics} rows={13} maxLength={16000} autoFocus
               placeholder="输入纯文本歌词" disabled={editBusy} onChange={event => updateEdit('lyrics', event.target.value)} />
             {!!detail?.soniox?.starts.length && <label className="music-switch-line">
-              <input type="checkbox" checked={keepTiming && timingMatches} disabled={!timingMatches || editBusy}
+              <input type="checkbox" checked={(!lyricsChanged || keepTiming) && timingMatches} disabled={!lyricsChanged || !timingMatches || editBusy}
                 onChange={event => setKeepTiming(event.target.checked)} />
               {timingMatches ? '保留逐行时间轴' : '行数有变化，保存后按纯文本显示'}
             </label>}

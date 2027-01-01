@@ -22,6 +22,8 @@ verify() {
   grep -q 'flags=.*runtime' "$work/signature"
   [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info") == 'com.lenohard.corner.desktop' ]]
   [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info") == "$version" ]]
+  local wma="$app/Contents/Resources/wma"
+  [[ -s "$wma/worker.cjs" && -s "$wma/node_modules/@audio/decode-wma/src/wma.wasm.js" ]]
   grep -qx 'provider: github' "$config"
   grep -qx 'owner: lenohard' "$config"
   grep -qx 'repo: macos-player' "$config"

@@ -82,6 +82,17 @@ export function matchFiles(web: FileHint[], desktop: FileHint[]): Map<string, Fi
         matches.set(item.id, prior)
         continue
       }
+      // APFS can enumerate a different Unicode spelling after a rescan. The
+      // former Web row then disappears from the manifest. An unchanged cloud
+      // version can follow its unique, byte-identical canonical row. A multipart
+      // listing checksum by itself is not a digest of the complete file.
+      if (!prior && !item.content && !byContent.has(item.listed ?? '')) {
+        const canonical = byContent.get(item.previous.content)
+        if (canonical?.length === 1 && canonical[0].name === item.name) {
+          matches.set(item.id, canonical[0])
+          continue
+        }
+      }
       // A replaced file must not inherit the mapping just because its size
       // and display name happen to match. Require independent byte evidence.
       if (!byContent.has(item.content ?? item.listed ?? '') && !byContent.has(item.equivalent ?? '')) continue
@@ -125,10 +136,10 @@ async function exportMetadata(library: LibraryService, id: string): Promise<WebM
     coverUrl: trustedCoverUrl(row.cover_url) ?? undefined,
     coverKey: !manualCover && row.cover_key || undefined,
     kind: row.track_kind, kindSource: 'web', sampleCount: row.sample_count ?? 0,
-    source: row.enriched_source ?? (row.mb_recording_id || row.ai_identified_at ? 'catalog' : 'tags'),
+    source: row.mb_recording_id || row.ai_identified_at ? 'catalog' : row.enriched_source ?? 'tags',
     url: row.metadata_url ?? undefined, searchAliases: row.search_aliases ?? undefined,
     lyrics: text || undefined,
-    evidence: { soniox: parseTiming(row.soniox_json, text),
+    evidence: { soniox: parseTiming(row.soniox_json, text), nameConfirmedAt: row.name_confirmed_at ?? undefined,
       sharedInfo: saved?.found ? { intro: saved.intro, lines, updatedAt: saved.updatedAt,
         research: visibleResearch(saved.research, row.manual_lyrics, row.track_kind) } : undefined,
       headerDuration: row.header_duration ?? undefined, classification: row.classification ?? undefined,

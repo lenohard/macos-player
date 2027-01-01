@@ -13,6 +13,8 @@ interface Props {
   playing?: boolean
   onPlayAt?(sec: number): void
   onEdit(): void
+  onConfirm?(): void
+  confirming?: boolean
   onLegacy?: () => void
 }
 function clock(ms: number, precise = false): string {
@@ -33,7 +35,7 @@ function activeLine(starts: number[] | undefined, time: number | undefined): num
 
 /** Only the lyric pane follows playback. Scrolling, selecting text or using keys pauses following. */
 export default function LyricSheet({ title, artist, text, translation, timing, source, positionSec,
-  playing, onPlayAt, onEdit, onLegacy }: Props) {
+  playing, onPlayAt, onEdit, onConfirm, confirming, onLegacy }: Props) {
   const list = useRef<HTMLDivElement>(null)
   const [following, setFollowing] = useState(true)
   const [showTimes, setShowTimes] = useState(true)
@@ -80,10 +82,18 @@ export default function LyricSheet({ title, artist, text, translation, timing, s
           aria-pressed={showTimes} onClick={() => setShowTimes(!showTimes)}><MusicGlyph name="clock" /></button>}
         <button type="button" aria-label={starts ? '下载 LRC 歌词' : '下载 TXT 歌词'}
           title={starts ? '下载 LRC 歌词' : '下载 TXT 歌词'} onClick={download}><MusicGlyph name="download" /></button>
-        <button type="button" onClick={onEdit} aria-label="编辑歌词" title="编辑歌词"><MusicGlyph name="edit" /></button>
+        {!(review && onConfirm) && <button type="button" onClick={onEdit} aria-label="编辑歌词" title="编辑歌词"><MusicGlyph name="edit" /></button>}
       </div>
     </div>
-    {review && <p className="music-note">有些句子可能没听清。点时间试听，改词时保留行数即可沿用时间轴。</p>}
+    {review && <div className="record-review">
+      <p>点选歌词逐句试听。直接确认或只改字词、保留行数，都能沿用时间轴。</p>
+      {onConfirm && <div>
+        <button type="button" className="quiet-button" onClick={onEdit} disabled={confirming}>修改歌词</button>
+        <button type="button" className="primary-button" onClick={onConfirm} disabled={confirming}>
+          <MusicGlyph name="check" size={16} />{confirming ? '确认中…' : '确认无误'}
+        </button>
+      </div>}
+    </div>}
     <div className="lyric-stage">
       <div ref={list} className="lyric-viewport" data-timed={!!starts} data-show-time={showTimes}
         tabIndex={0} aria-label={starts && onPlayAt ? '歌词，点选一行从该句播放' : '歌词正文'}

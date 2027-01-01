@@ -54,7 +54,7 @@ export type CornerWebApi = Pick<IPCApi,
   enrichment(action?: 'start' | 'retry' | 'pause'): Promise<EnrichmentStatus>
   setAutoLyrics(enabled: boolean): Promise<EnrichmentStatus>
   trackTranscribe(id: string, provider: LyricRequest, signal: AbortSignal): Promise<LyricResponse>
-  trackDelete(id: string): Promise<{ ok: true }>
+  trackDelete(id: string, version: string): Promise<{ ok: true; indexOnly: boolean }>
   trackIdentify(id: string, method?: TrackIdentificationMethod): Promise<TrackIdentificationResult>
   rescanLibrary(): Promise<LocalLibraryScanSummary>
   getAutoIdentification(): Promise<AutoIdentificationState>
@@ -178,9 +178,9 @@ export function createCornerWebApi(onConnection: ConnectionListener): CornerWebA
       return withAudio(track)
     },
 
-    async trackDelete(id) {
-      return request<{ ok: true }>(
-        `./api/tracks/${encodeURIComponent(id)}`,
+    async trackDelete(id, version) {
+      return request<{ ok: true; indexOnly: boolean }>(
+        `./api/tracks/${encodeURIComponent(id)}?version=${encodeURIComponent(version)}`,
         mutation('DELETE')
       )
     },

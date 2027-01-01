@@ -29,7 +29,8 @@ const selectTracks = (hasResearch: boolean): string => `SELECT t.remote_id AS re
     t.manual_lyrics AS manualText, COALESCE(t.manual_lyrics, e.local_lyrics, NULLIF(s.lyrics, '')) AS lyrics,
     COALESCE(e.actual_duration, t.duration_sec) AS durationSec, e.actual_duration AS actualDuration,
     COALESCE(e.manual_kind, e.detected_kind, 'unknown') AS kind, COALESCE(e.sample_count, 0) AS sampleCount,
-    COALESCE(e.source, 'tags') AS source, e.audio_issue AS audioIssue, e.evidence_json AS evidenceJson,
+    CASE WHEN t.mb_recording_id IS NOT NULL OR t.ai_identified_at IS NOT NULL THEN 'catalog'
+      ELSE COALESCE(e.source, 'tags') END AS source, e.audio_issue AS audioIssue, e.evidence_json AS evidenceJson,
     CASE WHEN (t.manual_song_fields & 7) = 0 THEN e.search_aliases END AS searchAliases,
     s.intro, s.lyrics_bilingual AS lines, s.updated_at AS infoUpdatedAt
   FROM tracks t JOIN track_enrichment e ON e.track_id = t.id AND e.size = t.size AND e.modified_at = t.modified_at

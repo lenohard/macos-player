@@ -13,6 +13,15 @@ const filters = { ...audio, ...lyrics, ...missing, ...KIND_CLUES }
 type Recognition = 'all' | 'identified' | 'unidentified'
 export type LibraryFilter = Recognition | keyof typeof filters
 
+export function isReviewList(kind: string, filter: LibraryFilter, query: string): boolean {
+  return kind === 'unknown' || Object.hasOwn(audio, filter) || Object.hasOwn(KIND_CLUES, filter) ||
+    /(?:^|\s)(空文件|重复路径|失效路径)(?:\s|$)/.test(query)
+}
+
+export function indexOnly(track: Track): boolean {
+  return track.audioIssue === 'missing' || track.audioIssue === 'duplicate'
+}
+
 export const issueLabel = {
   empty: '空文件', missing: '路径失效', duplicate: '重复路径',
   shortened: '片段', preview: '疑似试听', damaged: '解码异常', unplayable: '无法播放'

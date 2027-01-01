@@ -909,7 +909,60 @@ button.web-connection {
 .web-identify-meta { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; color: var(--muted); font-size: 11px; }
 .web-identify-list .quiet-button { width: 100%; margin-top: 10px; }
 .web-delete-confirm { display: flex; flex-direction: column; gap: 10px; }
+.web-shell .app-dialog-compact:has(.web-delete-confirm) {
+  --dialog-height: min(650px, calc(100dvh - 24px));
+  height: fit-content;
+  max-width: 480px;
+}
+.web-shell .app-dialog:has(.web-delete-confirm) .app-dialog-body { flex: 1 1 auto; }
 .web-delete-confirm strong { color: var(--danger-text); font-weight: 650; overflow-wrap: anywhere; }
+.web-review-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 12px;
+}
+.web-review-tools > :first-child { margin-right: auto; }
+.web-review-tools .quiet-button { min-height: 36px; padding-inline: 11px; gap: 6px; }
+.web-track-list li[data-manage="delete"] { grid-template-columns: minmax(0,1fr) 44px 72px; }
+.web-track-list li[data-manage="select"] { grid-template-columns: 40px minmax(0,1fr) 44px; }
+.web-row-delete, .web-choose-track {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 5px;
+  background: transparent;
+  border-radius: 9px;
+  color: var(--danger-text, var(--accent));
+  font-size: 13px;
+  cursor: pointer;
+  min-height: 44px;
+}
+.web-row-delete:hover, .web-choose-track:hover { background: var(--accent-soft); }
+.web-choose-track input { width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; }
+.web-delete-items {
+  max-height: min(36vh, 290px);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  border-block: 1px solid var(--border);
+}
+.web-delete-items li { display: grid; gap: 3px; padding: 10px 2px; overflow-wrap: anywhere; font-size: 13px; }
+.web-delete-items li + li { border-top: 1px solid var(--border); }
+.web-delete-items span { color: var(--muted); font-size: 12px; }
+@media (max-width: 680px) {
+  .web-track-list li[data-manage="delete"] { grid-template-columns: minmax(0,1fr) 44px 44px; }
+  .web-row-delete span { display: none; }
+  .web-review-tools .quiet-button { padding-inline: 8px; }
+  .web-track-list li[data-manage] .web-track-play { gap: 7px; }
+  .web-track-list li[data-manage] .web-album-inline { display: none; }
+  .web-track-list li[data-manage] .web-artwork { width: 36px; height: 36px; }
+}
 .web-shell .ai-track-picker-list li { min-height: 60px; }
 
 @media (min-width: 560px) {

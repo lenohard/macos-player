@@ -203,6 +203,8 @@ export interface Track {
   album?: string | null
   kind?: TrackKind
   audioIssue?: AudioIssue
+  /** Snapshot of a local recording and its deletion mode, never a cloud path. */
+  localDeleteVersion?: string
   /** 与 Corner Web 本机录音匹配，由桌面音乐库保存。 */
   fromWeb?: boolean
   viaTailscale?: boolean
@@ -221,7 +223,9 @@ export interface TrackDetail extends Track {
   album: string | null
   /** 受信任的封面链接或本机生成的缩略图地址。 */
   coverUrl: string | null
-  identificationSource?: 'ai' | 'musicbrainz' | MetadataSource | null
+  identificationSource?: 'ai' | 'musicbrainz' | 'confirmed' | MetadataSource | null
+  /** Present only when the current track and artist can be confirmed as displayed. */
+  nameReviewVersion?: string
   kindSource?: KindEvidence | null
   detectedKind?: TrackKind
   kindNote?: KindClue | null
@@ -236,6 +240,8 @@ export interface TrackDetail extends Track {
   /** 旧版草稿仅在主动对照时读取，跟随当前音频版本。 */
   hasLyricDraft?: boolean
   soniox?: SonioxLyrics
+  /** Opaque revision for the currently displayed, unreviewed transcript only. */
+  lyricReviewVersion?: string
   canTranscribe?: boolean
   transcribing?: boolean
   transcriptionError?: string
@@ -260,6 +266,9 @@ export interface TrackEditInput {
   coverUrl?: string | null
   lyrics?: string | null
   keepLyricTiming?: boolean
+  /** Confirm this version, optionally supplying corrections. Omit lyrics to keep every line and timestamp. */
+  confirmLyricReview?: string
+  confirmNames?: string
 }
 
 /** MusicBrainz 单曲候选（由主进程 musicbrainz.ts 生成）。 */
@@ -616,7 +625,7 @@ export interface SongInfoMeta {
   research?: SongResearch
   /** Computed on read, never part of a stored search snapshot or model input. */
   libraryLyrics?: {
-    state: 'manual' | 'hidden' | 'soniox' | 'review' | 'unclear' | 'synced' | 'local' | 'saved' | 'instrumental' | 'missing'
+    state: 'manual' | 'hidden' | 'soniox' | 'review' | 'confirmed' | 'unclear' | 'synced' | 'local' | 'saved' | 'instrumental' | 'missing'
     text?: string
     timedLines?: number
   }

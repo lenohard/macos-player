@@ -7,7 +7,7 @@ import { trackSourceLabel } from './sourceLabels'
 import './ai-search-center.css'
 
 const lyricLabels = {
-  manual: '手动编辑', hidden: '已手动隐藏歌词', soniox: 'Soniox 转录', review: 'Soniox 转录 · 待校对',
+  manual: '手动编辑', hidden: '已手动隐藏歌词', soniox: 'Soniox 转录', review: 'Soniox 转录 · 待校对', confirmed: '已校对',
   unclear: 'Soniox 未听清足够的歌词', synced: '从曲库同步', local: '本地歌词', saved: '已保存的歌词',
   instrumental: '纯音乐', missing: '曲库中还没有歌词'
 }

@@ -117,6 +117,7 @@ Endpoints (all JSON):
 | GET/PATCH/DELETE | `/playlists/:id` | get / rename / delete |
 | GET/POST | `/playlists/:id/tracks` | list / add (`{trackId}` or `{trackIds}`) |
 | DELETE | `/playlists/:id/tracks/:trackId` | remove track |
+| DELETE | `/tracks/:id?version=<localDeleteVersion>` | Local files only. Fetch the review snapshot first. Stale requests return 409. Duplicate or missing paths are index-only. |
 | GET | `/search?q=&limit=` | search tracks |
 | POST | `/play` | `{playlistId\|trackId\|query\|random}` |
 | POST | `/queue/append` | desktop-only: append `{random:1..10}` tracks to the end of the current queue without interrupting playback → `{ok, appended}` |
@@ -207,6 +208,8 @@ Detailed checklist and decisions: `local/task/progress.md` (may be gitignored by
 
 ### Agent / workflow pitfalls
 
+- **0.0.39**。百度目录整体移动后优先更新原导入根目录。目录列表必须分页读完并检查文件编号、路径冲突后再整批写入。改名可能推进修改时间，只有相同文件编号、大小和已验证的摘要才能在时间变化时复用原分析。多分块文件的列表摘要可能与整文件 MD5 不同。桌面 WMA 解码用独立资源目录 `wma/`，校验各平台产物时保留解码器及许可文件。
+- **曲库确认**。CLI 用 `track confirm-names` 和 `track confirm-lyrics` 确认当前内容。网页本地文件删除用 `--web track delete <id> [id...] --yes`，仅在用户已核对删除范围后执行。只想管理网盘文件时走现有 cloud delete 预览与确认流程。
 - 多个 pi/Cursor 会话 **共用同一 repo cwd** 时，主任务 commit 后 **陈旧 subagent 仍可能改工作树** 或留下未跟踪文件；大改后尽快 typecheck + commit，或 subagent 用 **git worktree**。
 - **发布版本必须在任何 dist 之前锁定**：先同步 `package.json`、`package-lock.json` 的版本并检查 package root 版本，再运行 `typecheck`/`build`/`dist`；不要在 electron-builder 运行期间修改版本。提交和 tag 后缀必须与版本一致。
 - 推荐发布顺序为完成代码 → 更新并校验版本 → `typecheck` / `build` / 测试 → commit → 创建 tag → push tag → CI 构建、验签、生成草稿 → 复核并发布 → 验证更新和 ShareHub 下载。

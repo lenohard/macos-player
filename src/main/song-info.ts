@@ -651,19 +651,20 @@ export class SongInfoService {
     if (!track || track.sourceId !== meta.source) return meta
     const saved = current ?? this.library.getSongMeta(track.id)
     if (track.path !== meta.path) {
-      // A local library move updates the task and cache paths, but deliberately
-      // leaves the historical result JSON untouched. Require both original IDs.
-      if (!taskId || track.sourceId !== 'local' || typeof meta.path !== 'string' || !isAbsolute(meta.path) ||
-          !meta.id || saved?.id !== meta.id || saved.source !== 'local' || saved.path !== track.path) return meta
+      // A move updates the task and cache paths but leaves the result snapshot
+      // untouched. Cloud moves additionally require the verified fs_id binding.
+      if (!taskId || typeof meta.path !== 'string' || !isAbsolute(meta.path) ||
+          !meta.id || saved?.id !== meta.id || saved.source !== track.sourceId || saved.path !== track.path ||
+          (track.sourceId !== 'local' && !this.library.verifiedBaiduMove(track, meta.id, meta.path))) return meta
       const task = this.tasks.getRecord(taskId)
-      if (task?.track_id !== track.id || task.source !== 'local' || task.path !== track.path ||
-          this.library.getTrackDetailByPath(meta.path, 'local')) return meta
+      if (task?.track_id !== track.id || task.source !== track.sourceId || task.path !== track.path ||
+          this.library.getTrackDetailByPath(meta.path, track.sourceId)) return meta
     }
     const timing = track.soniox
     const previous = saved?.found ? typeof saved.lyrics === 'string' ? saved.lyrics :
       saved.lyrics.map(line => line.original).join('\n') : ''
     const text = track.manualLyrics ?? (track.localLyrics || previous)
-    const state = track.manualLyrics != null ? text ? 'manual' : 'hidden'
+    const state = text && timing?.corrected ? 'confirmed' : track.manualLyrics != null ? text ? 'manual' : 'hidden'
       : text ? timing?.starts.length ? timing.status === 'review' ? 'review' : 'soniox'
         : track.localLyrics ? track.fromWeb ? 'synced' : 'local' : 'saved'
       : track.kind === 'instrumental' ? 'instrumental' : timing?.status === 'unclear' ? 'unclear' : 'missing'

@@ -350,7 +350,8 @@ test('retired duplicate borrows time-coded lyrics only, respects future manual c
   const next = library.getTrackDetail(id)
   assert.equal(next.localLyrics, peerData.lyrics)
   assert.deepEqual(next.soniox, peerData.evidence.soniox)
-  const strip = ({ localLyrics, soniox, ...rest }) => rest
+  assert.match(next.lyricReviewVersion, /^[a-f0-9]{64}$/)
+  const strip = ({ localLyrics, soniox, lyricReviewVersion, ...rest }) => rest
   assert.deepEqual(strip(next), strip(snapshot))
   assert.equal(library.getSongMeta(id).intro, 'Old introduction')
   assert.equal(target().mirrorId, first)
@@ -394,4 +395,25 @@ test('old music provider links remain available only when present in the library
   assert.equal(library.existingMetadataLink(source), source)
   assert.equal(library.existingMetadataLink(source + '?next=other'), null)
   assert.equal(library.existingMetadataLink('file:///Users/private'), null)
+})
+
+test('a verified Baidu rename keeps a search and its history until the old path is reused', async t => {
+  const { library, id, service, run } = testSearch(t)
+  const task = await run()
+  const old = library.getTrackDetail(id)
+  const result = () => service.getTaskResult(task.id)
+  const snapshot = library.getSongInfoTaskRow(task.id).result_json
+  const digest = 'd'.repeat(32)
+  const file = { id: '301', name: 'Halo.mp3', path: '/auto/Halo.mp3', size: old.size,
+    modifiedAt: old.modifiedAt + 1000, md5: digest }
+  assert(library.recordCloudDigest(library.metadataTargets('desktop')[0], digest))
+  await library.editTrack(id, { title: old.title, artist: old.artist, lyrics: 'a local edit' })
+  assert.equal(library.upsertBaiduTrack(file, 2).trackId, id)
+  assert.equal(library.getSongMeta(id).path, file.path)
+  assert.equal(library.getSongMeta(id).id, result().id)
+  assert.equal(result().path, old.path)
+  assert.equal(result().libraryLyrics.text, 'a local edit')
+  assert.equal(library.getSongInfoTaskRow(task.id).result_json, snapshot)
+  library.upsertBaiduTrack({ ...file, id: '302', path: old.path }, 3)
+  assert.equal(result().libraryLyrics, undefined)
 })

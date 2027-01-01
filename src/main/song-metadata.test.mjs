@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { linkSync } from 'node:fs'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { registerHooks } from 'node:module'
@@ -14,7 +15,7 @@ registerHooks({
     if (specifier === 'electron') {
       const stub = `
 export const app = { getPath: () => process.env.CORNER_DATA_DIR, setName() {}, whenReady: async () => {} }
-export const shell = new Proxy({}, { get: () => () => Promise.resolve('') })
+export const shell = { trashItem: path => globalThis.mockTrash(path) }
 `
       return { url: `data:text/javascript,${encodeURIComponent(stub)}`, shortCircuit: true }
     }
@@ -483,6 +484,19 @@ test('a saved pairing follows the very same local recording across renames, not 
   assert.equal(matchFiles([namesake], [fileHint(desktop)]).size, 0)
   assert.equal(matchFiles([fileHint({ ...local, md5: 'b'.repeat(32) })], [fileHint(desktop)]).size, 0)
   assert.equal(matchFiles([moved, namesake], [fileHint({ ...desktop, md5: 'b'.repeat(32) })]).get('target')?.id, namesake.id)
+})
+
+test('a retired Unicode alias can only rebind to a unique Web row with the saved bytes', () => {
+  const row = { id: 'new', path: '/web/café.mp3', md5: 'a'.repeat(32), size: 8000000, revision: 1 }
+  const canonical = fileHint(row)
+  const old = { id: 'target', path: '/cloud/cafe\u0301.mp3', size: row.size, revision: 1,
+    mirrorId: 'retired', mirroredContent: canonical.content, listedMd5: 'b'.repeat(32) }
+  const cloud = fileHint(old)
+  assert.equal(matchFiles([canonical], [cloud]).get(old.id)?.id, row.id)
+  assert.equal(matchFiles([canonical, { ...canonical, id: 'copy' }], [cloud]).size, 0)
+  assert.equal(matchFiles([canonical], [fileHint({ ...old, md5: 'c'.repeat(32) })]).size, 0)
+  assert.equal(matchFiles([fileHint({ ...row, md5: 'c'.repeat(32) })], [cloud]).size, 0)
+  assert.equal(matchFiles([fileHint({ ...row, path: '/web/else.mp3' })], [cloud]).size, 0)
 })
 
 test('Desktop syncs only verified Web files, updates owned metadata, keeps edits, and caches art offline', async t => {
@@ -1074,4 +1088,240 @@ test('confidence alone cannot certify sparse, interrupted or repetitive lyrics',
   assert.equal(result.info.status, 'review')
   assert.equal(result.info.starts.length, 20)
   assert.equal(fromTokens(tokens, 60000, 1).info.status, 'ready')
+})
+
+test('Web removal is bound to the displayed file and rolls back a failed trash operation', async t => {
+  const { library, add } = localFixture(t)
+  const original = add('Checked')
+  const empty = add('Empty', '')
+  const paths = []
+  globalThis.mockTrash = async path => { paths.push(path); throw new Error('read only') }
+  t.after(() => { delete globalThis.mockTrash })
+  const del = item => library.deleteLocalTrack(item.id, item.localDeleteVersion)
+  await assert.rejects(library.deleteLocalTrack(original.id, ''), /刷新/)
+  await assert.rejects(del(empty), /未删除/)
+  assert.equal(library.getTrackDetail(empty.id).audioIssue, 'empty')
+  assert.deepEqual(paths, [empty.path])
+  writeFileSync(original.path, 'a replacement')
+  await assert.rejects(del(original), /变化/)
+  globalThis.mockTrash = async path => { paths.push(path); rmSync(path) }
+  await del(empty)
+  assert.deepEqual(paths, [empty.path, empty.path])
+  assert(!library.getTrackDetail(empty.id))
+  assert.equal(library.enrichmentCounts().empty, 0)
+  assert(existsSync(original.path))
+})
+
+test('Web missing paths and Unicode aliases never trash a shared or restored file', async t => {
+  const { library, db, add } = localFixture(t)
+  const file = add('Songs')
+  const hidden = add('Absent')
+  const keeper = add('Cafe\u0301')
+  const aliasPath = keeper.path.normalize('NFC')
+  if (!existsSync(aliasPath)) linkSync(keeper.path, aliasPath)
+  library.upsertLocalTracksBatch([{ path: aliasPath, size: keeper.size, modifiedAt: keeper.modifiedAt }])
+  const alias = library.getTrackDetailByPath(aliasPath)
+  rmSync(file.path)
+  rmSync(hidden.path)
+  library.updateLocalAvailability(new Set([keeper.path]))
+  const del = id => library.deleteLocalTrack(id, library.getTrackDetail(id).localDeleteVersion)
+  await assert.rejects(library.deleteLocalTrack(alias.id, alias.localDeleteVersion), /刷新/)
+  assert.equal(library.getTrackDetail(alias.id).audioIssue, 'duplicate')
+  assert.equal(library.enrichmentCounts().aliases, 1)
+  await assert.rejects(del(keeper.id), /重复路径/)
+  db.prepare('INSERT INTO favorites VALUES (?, 100)').run(alias.id)
+  await del(alias.id)
+  assert.equal(library.enrichmentCounts().aliases, 0)
+  assert.ok(db.prepare('SELECT * FROM favorites WHERE track_id = ?').get(keeper.id))
+  assert(existsSync(keeper.path))
+  assert(library.getTrackDetail(keeper.id))
+  assert(!library.getTrackDetail(alias.id))
+  writeFileSync(file.path, 'is back')
+  await assert.rejects(del(file.id), /已恢复/)
+  assert(existsSync(file.path))
+  assert.equal(library.getTrackDetail(hidden.id).audioIssue, 'missing')
+  await del(hidden.id)
+  assert(!library.getTrackDetail(hidden.id))
+  assert.equal(library.enrichmentCounts().missing, 1)
+})
+
+test('pending transcript accepts the displayed version once and preserves timing and original evidence', async t => {
+  const web = localFixture(t)
+  const { library } = web
+  const { id } = makeSong(web, 'approve')
+  const transcript = fromTokens(syntheticTokens(), 120_000, 100)
+  assert(library.applyTranscription(library.transcriptionTargets(0, id)[0], transcript))
+  const { title, artist, lyricReviewVersion } = library.getTrackDetail(id)
+  const confirm = (input = {}) => library.editTrack(id, { title, artist, confirmLyricReview: lyricReviewVersion, ...input }, true)
+  await assert.rejects(confirm({ confirmLyricReview: 'stale' }), /核对/)
+  await assert.rejects(confirm({ lyrics: '', keepLyricTiming: true }), /空白/)
+  await assert.rejects(confirm({ lyrics: 'single line', keepLyricTiming: true }), /行数/)
+  assert.equal(library.enrichmentCounts().reviewLyrics, 1)
+  const next = await confirm()
+  assert.equal(next.lyricReviewVersion, undefined)
+  assert.equal(next.manualLyrics, transcript.text)
+  assert.equal(next.localLyrics, transcript.text)
+  assert.deepEqual(next.soniox.starts, transcript.info.starts)
+  assert.equal(next.soniox.status, 'ready')
+  assert(next.soniox.corrected)
+  assert.equal(library.enrichmentCounts().reviewLyrics, 0)
+  await assert.rejects(confirm(), /核对/)
+  assert.equal(library.transcriptionTargets(0).length, 0)
+})
+
+test('user-confirmed names leave no invented recording ID and survive background work', async t => {
+  const { library, add } = localFixture(t)
+  const { id } = add('copy')
+  assert(library.applyEnrichment(library.enrichmentTargets(false)[0], { ...enrichment, source: 'tags', url: undefined }))
+  const row = library.getTrackDetail(id)
+  const input = { title: row.title, artist: row.artist, confirmNames: row.nameReviewVersion }
+  assert(input.confirmNames)
+  await assert.rejects(library.editTrack(id, { ...input, artist: 'different' }, true), /核对/)
+  const next = await library.editTrack(id, input, true)
+  assert.equal(next.identificationSource, 'confirmed')
+  assert(next.identified)
+  assert.equal(next.mbRecordingId, null)
+  assert.equal(next.nameReviewVersion, undefined)
+  assert.equal(library.listTracksPage('local', 0, 10, '', 'unidentified').total, 0)
+  assert(library.applyEnrichment(next, { ...enrichment, source: 'tags', title: 'incorrect', artist: 'x' }))
+  const after = library.getTrackDetail(id)
+  assert.equal(after.title, row.title)
+  assert.equal(after.artist, row.artist)
+  assert.equal(after.identificationSource, 'confirmed')
+  assert(after.identified)
+})
+
+test('AI only repairs legacy encoded fields with a corroborated title and artist, respecting edits', async t => {
+  const { library, db, track } = fixture(t)
+  track('legacy', '/music/legacy.mp3', 'baidu')
+  const result = { title: 'Bleeding Wolves (狼)', album: 'Bleeding Wolves', artist: 'Matthew Lien', coverUrl: cover }
+  const reset = () => db.exec("UPDATE tracks SET title='ÀÇ', album='ÀÇ', artist='Matthew Lien', ai_identified_at=123 WHERE id='legacy'")
+  reset()
+  library.applyAiIdentification('legacy', { ...result, artist: 'Unrelated' })
+  assert.equal(library.getTrackDetail('legacy').title, 'ÀÇ')
+  library.applyAiIdentification('legacy', result)
+  assert.equal(library.getTrackDetail('legacy').title, result.title)
+  assert.equal(library.getTrackDetail('legacy').album, result.album)
+  await library.editTrack('legacy', { title: 'ÀÇ', artist: result.artist, album: 'ÀÇ' })
+  library.applyAiIdentification('legacy', result)
+  assert.equal(library.getTrackDetail('legacy').title, 'ÀÇ')
+  assert.equal(library.getTrackDetail('legacy').album, 'ÀÇ')
+})
+
+test('Baidu commits one complete tree, including WMA, without confusing moved and replaced tracks', async t => {
+  const { library, db } = fixture(t)
+  const { syncBaiduDirectory, resyncBaiduDirectory } = await import('./baidu-sync.ts')
+  const file = (id, name) => ({ id, name, path: '/auto/' + name, isDirectory: false, size: 8000,
+    modifiedAt: 1100, md5: id.padStart(32, 'a') })
+  const a = file('1', 'A.WMA'), b = file('2', 'B.mp3')
+  let current = [a, b, file('3', 'C.jpg')]
+  const cloud = { listDirectory: async () => current }
+  const first = await syncBaiduDirectory(cloud, library, '/auto/', 'Collection', () => {})
+  assert.equal(first.added, 2)
+  const [ta, tb] = first.addedTracks
+  db.prepare('INSERT INTO favorites VALUES (?,100)').run(ta.id)
+  await library.editTrack(ta.id, { title: 'Edited A', artist: 'Performer', lyrics: 'note' })
+  library.recordCloudDigest(library.metadataTargets('desktop').find(x => x.id === ta.id), a.md5)
+  const refresh = () => resyncBaiduDirectory(cloud, library, '/auto', () => {})
+  current = [{ ...a, path: b.path, name: b.name, modifiedAt: 1200 }, { ...b, path: a.path, name: a.name, modifiedAt: 1300 }]
+  const swapped = await refresh()
+  assert.equal(swapped.playlistId, first.playlistId)
+  assert.deepEqual([swapped.updated, swapped.added, swapped.removed], [2, 0, 0])
+  assert.equal(library.getTrackDetail(ta.id).path, b.path)
+  assert.equal(library.getTrackDetail(ta.id).md5, a.md5)
+  assert.equal(library.getTrackDetail(tb.id).path, a.path)
+  assert.equal(library.getTrackDetail(ta.id).manualLyrics, 'note')
+  assert.equal(library.getTrackDetail(tb.id).manualLyrics, null)
+  assert.equal(library.getTrackDetail(ta.id).title, 'Edited A')
+  current = [file('8', b.name)]
+  const replaced = await refresh()
+  assert.equal(replaced.added, 1)
+  assert.equal(replaced.removed, 2)
+  const newId = replaced.addedTracks[0].id
+  assert.notEqual(newId, ta.id)
+  assert(!library.getTrackDetail(ta.id))
+  assert.equal(library.getTrackDetail(newId).manualLyrics, null)
+  assert(!db.prepare('SELECT * FROM favorites WHERE track_id=?').get(newId))
+  current = [file('9', 'one.mp3'), file('9', 'two.mp3')]
+  await assert.rejects(refresh(), /重复/)
+  assert.equal(library.listPlaylistTracks(first.playlistId)[0].id, newId)
+  assert.throws(() => library.applyBaiduListing('/auto', current), /变化/)
+  assert.equal(library.listPlaylistTracks(first.playlistId)[0].id, newId)
+  assert.equal(library.listTracksPage('baidu', 0, 10).total, 1)
+  const provider = { listDirectory: async dir => {
+    if (dir === '/auto') return [a, { ...file('99', 'inner'), isDirectory: true }]
+    throw Error('offline')
+  } }
+  await assert.rejects(resyncBaiduDirectory(provider, library, '/auto', () => {}), /offline/)
+  assert.equal(library.listTracksPage('baidu', 0, 10).total, 1)
+  assert.equal(library.listPlaylistTracks(first.playlistId)[0].id, newId)
+})
+
+test('an authenticated catalog key rotation on a verified Baidu move refreshes only mirror-owned labels', async t => {
+  const { library } = fixture(t)
+  const a = { id: '812', name: 'Original.mp3', path: '/auto/Original.mp3', size: 9600, modifiedAt: 100, md5: 'a'.repeat(32) }
+  const { trackId } = library.upsertBaiduTrack(a, 1)
+  const apply = (key, title) => {
+    const meta = { ...enrichment, webId: 'ts1:' + key.repeat(64), revision: 1, title, artist: 'Artist ' + title,
+      kindSource: 'web', evidence: { sameAudio: true } }
+    return library.applyCloudMetadata(library.metadataTargets('desktop')[0], meta, meta)
+  }
+  assert(apply('a', 'First'))
+  await library.editTrack(trackId, { title: 'First', artist: 'My artist' })
+  const moved = { ...a, name: 'Renamed.mp3', path: '/auto/Renamed.mp3', modifiedAt: 250 }
+  assert.equal(library.upsertBaiduTrack(moved, 2).trackId, trackId)
+  assert(apply('b', 'Second'))
+  const detail = library.getTrackDetail(trackId)
+  assert.equal(detail.title, 'Second')
+  assert.equal(detail.artist, 'My artist')
+})
+
+test('Baidu WMA coalesces range probes, preserves decoded seeks, and rejects changed or oversized inputs', async t => {
+  const { streamTrack } = await import('./track-stream.ts')
+  let bytes
+  const folder = mkdtempSync(join(tmpdir(), 'corner-wma-test-'))
+  const path = join(folder, 'silence.wma')
+  t.after(() => rmSync(folder, { recursive: true, force: true }))
+  // ASF muxed to a pipe is a broadcast stream with no packet count. Use a
+  // seekable target to exercise the finite file format stored on the drive.
+  try {
+    execFileSync('ffmpeg', ['-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i',
+      'anullsrc=r=44100:cl=stereo', '-t', '1', '-c:a', 'wmav2', '-f', 'asf', path])
+    bytes = readFileSync(path)
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+    t.skip('ffmpeg is required only to generate the silent fixture')
+    return
+  }
+  const { library } = fixture(t)
+  const file = { id: '841', path: '/auto/Example.wma', name: 'Example.wma', size: bytes.length, modifiedAt: 33 }
+  const { trackId } = library.upsertBaiduTrack(file, 1)
+  let count = 0
+  const provider = { async stream(path, request) {
+    count++
+    assert.equal(request.headers.get('range'), null)
+    return new Response(bytes)
+  } }
+  const read = (range, method = 'GET') => streamTrack(library, provider, null, trackId, new Request('https://example.invalid', {
+    method, headers: range ? { range } : {}
+  }))
+  const [head, first] = await Promise.all([read(null, 'HEAD'), read('bytes=0-43')])
+  assert.equal(head.status, 200)
+  assert.equal(head.headers.get('content-type'), 'audio/wav')
+  assert.equal(head.body, null)
+  const size = Number(head.headers.get('content-length'))
+  assert.equal(first.status, 206)
+  assert.equal(first.headers.get('content-range'), 'bytes 0-43/' + size)
+  const wave = Buffer.from(await first.arrayBuffer())
+  assert.equal(wave.toString('ascii', 0, 4), 'RIFF')
+  assert.equal(wave.readUInt32LE(40), size - 44)
+  assert.equal((await (await read('bytes=-17')).arrayBuffer()).byteLength, 17)
+  assert.equal((await read('bytes=' + size + '-')).status, 416)
+  assert.equal(count, 1)
+  library.upsertBaiduTrack({ ...file, modifiedAt: 44, size: file.size - 1 }, 2)
+  assert.equal((await read()).status, 415)
+  assert.equal(count, 2)
+  library.upsertBaiduTrack({ ...file, modifiedAt: 55, size: 40 * 1024 * 1024 }, 3)
+  assert.equal((await read()).status, 413)
+  assert.equal(count, 2)
 })

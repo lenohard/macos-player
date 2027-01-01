@@ -118,6 +118,25 @@ span.record-art:not([class*="sleeve-"]) {
 .record-body > .action-notice { margin-top: 12px; }
 .record-body > .ai-field-note { margin-top: 15px; font-size: 13px; }
 .record-info > .music-note { margin: 16px 0; }
+.record-review {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  background: var(--record-subtle);
+  margin-block: 10px 14px;
+  padding: 12px 14px;
+  border-radius: 12px;
+}
+.record-review p { flex: 1 1 210px; margin: 0; font-size: 13px; color: var(--muted); line-height: 1.6; overflow-wrap: anywhere; }
+.record-review b { font-weight: 620; color: var(--record-ink); }
+.record-review > div { display: flex; gap: 8px; flex-wrap: wrap; }
+.record-review :is(.quiet-button, .primary-button) { min-height: 36px; gap: 5px; font-size: 13px; padding-inline: 12px; }
+@container (max-width: 550px) {
+  .record-review > div { width: 100%; }
+  .record-review button { flex: 1 0 auto; min-height: 42px; }
+}
 .record-operation {
   display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 14px; align-items: center;
   min-height: 83px; padding: 18px 0; border-bottom: 1px solid var(--border);

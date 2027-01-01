@@ -221,7 +221,7 @@ export default function MusicBrainzIdentify({ detail, applySingle = false, api =
   }
 
   if (!detail) return null
-  const names = { ai: '联网检索', musicbrainz: 'MusicBrainz', catalog: '音乐目录',
+  const names = { ai: '联网检索', musicbrainz: 'MusicBrainz', catalog: '音乐目录', confirmed: '已人工确认曲名和歌手',
     tags: '文件标签', luna: '联网核对', fingerprint: '音频指纹' }
   const source = detail.identificationSource && names[detail.identificationSource]
   const blocked = ['unplayable', 'empty', 'missing', 'duplicate'].includes(detail.audioIssue ?? '')

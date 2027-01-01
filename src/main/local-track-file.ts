@@ -63,6 +63,21 @@ function validateRootSync(): string {
   }
 }
 
+/** Only an absent path under the mounted root can be forgotten without touching disk. */
+export function verifyMissingLocalTrack(trackPath: string): void {
+  const root = validateRootSync()
+  if (resolve(trackPath) !== trackPath || !isInsideRoot(root, trackPath)) {
+    throw new LocalTrackFileError('失效路径超出音乐目录，未移除记录。', 403)
+  }
+  try {
+    lstatSync(trackPath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw fileUnavailable(trackPath, error)
+  }
+  throw new LocalTrackFileError('文件已恢复，请先重新扫描音乐库。', 409)
+}
+
 function validateFileSync(trackPath: string, rootPath: string, requireNonEmpty: boolean): LocalTrackFileSnapshot {
   if (!trackPath.trim() || !isAbsolute(trackPath)) {
     throw new LocalTrackFileError('本地曲目路径必须是绝对路径。', 403)
